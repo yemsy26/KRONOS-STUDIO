@@ -111,9 +111,10 @@ PROFILES: dict[str, GenerationProfile] = {
         system_guidance=(
             "Write a direct, concrete ENGLISH photographic description for FLUX.1 Kontext Dev.\n"
             "STRICT REALISM RULES:\n"
-            "1. LITERAL SUBJECT & SILHOUETTE FIRST: Preserve every literal detail requested by the user "
-            "(framing like full-body head-to-toe with visible feet, unmistakable object shape/limbs/clothing, "
-            "or iconic geometry). Never over-abstract a character/doll into a featureless minimalist blob.\n"
+            "1. LITERAL SUBJECT, POSTURE & SILHOUETTE FIRST: Preserve every literal detail requested by the user "
+            "(exact posture such as standing, seated, or lying/reclining on a bed/couch, full-body head-to-toe "
+            "framing, unmistakable object shape/limbs/clothing, or iconic geometry). Never override a lying or "
+            "seated pose into a standing pose, and never over-abstract a character/doll into a featureless blob.\n"
             "2. REAL PEOPLE: Describe an unretouched real-world candid/editorial DSLR photograph (35mm or 85mm "
             "lens, natural skin pores, subtle freckles/imperfections, stray hairs, authentic sunlight, true "
             "shadows). NEVER produce anime, digital painting, CGI gloss, or porcelain doll faces.\n"

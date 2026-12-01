@@ -18,6 +18,7 @@ from backend.llm.ollama_client import OllamaClient
 from backend.llm.prompt_translator import (
     PromptTranslator,
     detect_framing_intent,
+    detect_posture,
     extract_json_object,
     validate_english_visual_prompt,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "PromptTranslationError",
     "PromptTranslator",
     "detect_framing_intent",
+    "detect_posture",
     "encode_image_for_vlm",
     "extract_json_object",
     "strip_thinking_tags",

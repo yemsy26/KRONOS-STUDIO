@@ -42,26 +42,6 @@ FULL_BODY_PATTERNS = (
     "head-to-toe",
     "standing full",
 )
-PORTRAIT_PATTERNS = (
-    *FULL_BODY_PATTERNS,
-    "vertical",
-    "retrato vertical",
-    "9:16",
-    "2:3",
-    "3:4",
-    "portrait orientation",
-)
-LANDSCAPE_PATTERNS = (
-    "panorámica",
-    "panoramica",
-    "horizontal",
-    "paisaje amplio",
-    "widescreen",
-    "landscape",
-    "16:9",
-    "3:2",
-    "21:9",
-)
 
 SPANISH_META_OPENERS = (
     "generaré",
@@ -117,10 +97,75 @@ PHOTO_REALISM_CUES = (
     "documentary",
     "photorealistic",
 )
+PostureKind = Literal["standing", "lying", "seated"]
+
+LYING_PATTERNS = (
+    "acostada",
+    "acostado",
+    "tumbada",
+    "tumbado",
+    "recostada",
+    "recostado",
+    "echada",
+    "echado",
+    "en la cama",
+    "sobre la cama",
+    "en una cama",
+    "en el colchón",
+    "en el colchon",
+    "lying",
+    "laying",
+    "reclining",
+    "on a bed",
+    "on the bed",
+    "in bed",
+)
+SEATED_PATTERNS = (
+    "sentada",
+    "sentado",
+    "arrodillada",
+    "arrodillado",
+    "agachada",
+    "agachado",
+    "en una silla",
+    "en un sofá",
+    "en un sofa",
+    "en el sillón",
+    "en el sillon",
+    "en un banco",
+    "sitting",
+    "seated",
+    "kneeling",
+    "crouching",
+    "on a chair",
+    "on a couch",
+    "on a sofa",
+    "on a bench",
+)
+EXPLICIT_VERTICAL_PATTERNS = (
+    "vertical",
+    "retrato vertical",
+    "9:16",
+    "2:3",
+    "3:4",
+    "portrait orientation",
+)
+EXPLICIT_LANDSCAPE_PATTERNS = (
+    "panorámica",
+    "panoramica",
+    "horizontal",
+    "paisaje amplio",
+    "widescreen",
+    "landscape",
+    "16:9",
+    "3:2",
+    "21:9",
+)
 FULL_BODY_FRONT_CUES = (
     "wide-angle",
     "wide angle",
     "wide full-length",
+    "wide full-body",
     "distant full-length",
     "full-length",
     "full length",
@@ -132,6 +177,7 @@ FULL_BODY_FRONT_CUES = (
 FLOOR_FEET_CUES = (
     "feet",
     "foot",
+    "toes",
     "barefoot",
     "shoes",
     "sneakers",
@@ -145,16 +191,36 @@ FLOOR_FEET_CUES = (
 )
 
 
+def detect_posture(text: str) -> PostureKind:
+    """Detect whether the prompt specifies a lying/reclining, seated, or standing pose."""
+    lowered = text.lower()
+    if any(p in lowered for p in LYING_PATTERNS):
+        return "lying"
+    if any(p in lowered for p in SEATED_PATTERNS):
+        return "seated"
+    return "standing"
+
+
 def detect_framing_intent(user_prompt: str) -> tuple[AspectKind, bool]:
-    """Infer optimal aspect ratio (`square`/`portrait`/`full_body`/`landscape`) and full-body flag."""
+    """Infer optimal aspect ratio (`square`/`portrait`/`full_body`/`landscape`) coherent with posture."""
     lowered = user_prompt.lower()
     is_full_body = any(p in lowered for p in FULL_BODY_PATTERNS)
+    explicit_vertical = any(p in lowered for p in EXPLICIT_VERTICAL_PATTERNS)
+    explicit_landscape = any(p in lowered for p in EXPLICIT_LANDSCAPE_PATTERNS)
+
+    if explicit_landscape:
+        return "landscape", is_full_body
+    if explicit_vertical:
+        return ("full_body" if is_full_body else "portrait"), is_full_body
+
     if is_full_body:
+        posture = detect_posture(user_prompt)
+        if posture == "lying":
+            return "landscape", True
+        if posture == "seated":
+            return "portrait", True
         return "full_body", True
-    if any(p in lowered for p in PORTRAIT_PATTERNS):
-        return "portrait", False
-    if any(p in lowered for p in LANDSCAPE_PATTERNS):
-        return "landscape", False
+
     return "square", False
 
 
@@ -246,6 +312,7 @@ class PromptTranslator:
         mode: Literal["t2i", "edit"],
         has_vision: bool,
         is_full_body: bool,
+        posture: PostureKind,
         target_width: int,
         target_height: int,
     ) -> str:
@@ -268,17 +335,34 @@ class PromptTranslator:
             "- Leave `edit_instruction` as an empty string `\"\"`.\n"
         )
 
-        full_body_rule = (
-            "\nMANDATORY FULL-BODY FRAMING REQUIREMENT (9:16 TALL CANVAS):\n"
-            "- The user explicitly requested FULL BODY ('cuerpo completo').\n"
-            "- START `positive_prompt` immediately with a wide-angle distant full-length framing "
-            "(e.g. 'Wide-angle 24mm distant full-length photograph showing the entire standing figure "
-            "from head to feet...') so CLIP-L prioritizes the wide composition first.\n"
-            "- Explicitly describe the subject's feet/footwear resting on the visible floor or ground "
-            "near the bottom edge of the frame, with ceiling/sky margin above the head.\n"
-            if is_full_body
-            else ""
-        )
+        if is_full_body and posture == "lying":
+            full_body_rule = (
+                "\nMANDATORY FULL-BODY RECLINING FRAMING REQUIREMENT:\n"
+                "- The user requested FULL BODY in a lying/reclining pose (e.g. on a bed).\n"
+                "- START `positive_prompt` immediately with a wide full-length composition showing the "
+                "ENTIRE reclining body from head to toes completely visible on the bed/surface.\n"
+                "- NEVER describe the subject as standing or placing feet on the floor.\n"
+            )
+        elif is_full_body and posture == "seated":
+            full_body_rule = (
+                "\nMANDATORY FULL-BODY SEATED FRAMING REQUIREMENT:\n"
+                "- The user requested FULL BODY in a seated/kneeling pose.\n"
+                "- START `positive_prompt` immediately with a wide full-length shot showing the ENTIRE "
+                "seated body from head to feet/footwear completely visible inside the frame.\n"
+                "- NEVER convert the seated pose into a standing pose.\n"
+            )
+        elif is_full_body:
+            full_body_rule = (
+                "\nMANDATORY FULL-BODY STANDING FRAMING REQUIREMENT (9:16 TALL CANVAS):\n"
+                "- The user explicitly requested FULL BODY ('cuerpo completo') standing.\n"
+                "- START `positive_prompt` immediately with a wide-angle distant full-length framing "
+                "(e.g. 'Wide-angle 24mm distant full-length photograph showing the entire standing figure "
+                "from head to feet...') so CLIP-L prioritizes the wide composition first.\n"
+                "- Explicitly describe the subject's feet/footwear resting on the visible floor or ground "
+                "near the bottom edge of the frame, with ceiling/sky margin above the head.\n"
+            )
+        else:
+            full_body_rule = ""
 
         format_contract = (
             "\nPOSITIVE PHRASING & SCENE FIDELITY RULES:\n"
@@ -334,6 +418,7 @@ class PromptTranslator:
         profile = get_profile(profile_id)
         preset = get_quality_preset(quality_preset)
         mode: Literal["t2i", "edit"] = "edit" if input_image_path is not None else "t2i"
+        posture = detect_posture(clean_prompt)
         aspect_kind, is_full_body = detect_framing_intent(clean_prompt)
         default_w, default_h = preset.resolutions[aspect_kind]
 
@@ -352,6 +437,7 @@ class PromptTranslator:
             mode=mode,
             has_vision=has_vision,
             is_full_body=is_full_body,
+            posture=posture,
             target_width=target_w,
             target_height=target_h,
         )
@@ -405,6 +491,7 @@ class PromptTranslator:
                 default_height=default_h,
                 mode=mode,
                 is_full_body=is_full_body,
+                posture=posture,
                 has_vision=has_vision,
                 client_provider=client.provider,
                 model_id=model_id,
@@ -455,6 +542,7 @@ class PromptTranslator:
                     default_height=default_h,
                     mode=mode,
                     is_full_body=is_full_body,
+                    posture=posture,
                     has_vision=has_vision,
                     client_provider=client.provider,
                     model_id=model_id,
@@ -479,6 +567,7 @@ class PromptTranslator:
         default_height: int,
         mode: Literal["t2i", "edit"],
         is_full_body: bool,
+        posture: PostureKind,
         has_vision: bool,
         client_provider: Literal["lmstudio", "ollama"],
         model_id: str,
@@ -495,22 +584,36 @@ class PromptTranslator:
         if lang_issue is not None:
             raise PromptTranslationError(lang_issue)
 
-        # Deterministic reinforcement for full-body framing (front-loaded for CLIP-L) and photographic realism
+        # Posture-coherent reinforcement for full-body framing (front-loaded for CLIP-L)
         lowered_pos = positive.lower()
+        effective_posture = posture if posture != "standing" else detect_posture(positive)
         first_chunk = " ".join(lowered_pos.split()[:22])
         if is_full_body:
             has_front_wide = any(cue in first_chunk for cue in FULL_BODY_FRONT_CUES)
             has_floor_feet = any(cue in lowered_pos for cue in FLOOR_FEET_CUES)
-            if not has_front_wide:
-                positive = (
-                    "Wide-angle 24mm distant full-length head-to-toe shot showing the entire standing "
-                    f"figure with feet firmly planted on the visible floor near the bottom edge, {positive}"
-                )
-            elif not has_floor_feet:
-                positive = (
-                    f"{positive.rstrip('.')}. Full standing body framed from head to feet resting on the "
-                    "visible floor near the bottom of the 9:16 vertical frame."
-                )
+            if effective_posture == "lying":
+                if not has_front_wide:
+                    positive = (
+                        "Wide full-length photograph capturing the entire reclining body from head to "
+                        f"toes completely visible inside the frame, {positive}"
+                    )
+            elif effective_posture == "seated":
+                if not has_front_wide:
+                    positive = (
+                        "Wide full-length photograph showing the entire seated figure from head to "
+                        f"feet completely visible inside the frame, {positive}"
+                    )
+            else:
+                if not has_front_wide:
+                    positive = (
+                        "Wide-angle 24mm distant full-length head-to-toe shot showing the entire standing "
+                        f"figure with feet firmly planted on the visible floor near the bottom edge, {positive}"
+                    )
+                elif not has_floor_feet:
+                    positive = (
+                        f"{positive.rstrip('.')}. Full standing body framed from head to feet resting on the "
+                        "visible floor near the bottom of the 9:16 vertical frame."
+                    )
             lowered_pos = positive.lower()
 
         if (

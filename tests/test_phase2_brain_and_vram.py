@@ -31,6 +31,7 @@ from backend.llm import (
     PromptTranslationError,
     PromptTranslator,
     detect_framing_intent,
+    detect_posture,
     encode_image_for_vlm,
     extract_json_object,
     strip_thinking_tags,
@@ -389,6 +390,83 @@ async def test_rejects_spanish_meta_prompt_and_enforces_portrait_full_body() -> 
     )
     assert (plan_q.params.width, plan_q.params.height) == (768, 1344)
     assert plan_q.params.steps == 24
+
+
+async def test_full_body_posture_coherence_for_lying_and_seated() -> None:
+    # Lying / bed full-body -> landscape aspect + NO "standing" or "visible floor" contradiction
+    assert detect_posture("una mujer cuerpo completo acostada en la cama") == "lying"
+    assert detect_framing_intent("una mujer cuerpo completo acostada en la cama") == ("landscape", True)
+
+    fake_bed = FakeLLMClient(
+        responses=[
+            (
+                '{"positive_prompt": "Candid photograph of an Asian woman lying relaxed on a sunlit white linen bed '
+                'inside a minimalist bedroom, warm morning light through sheer curtains, natural skin texture.", '
+                '"negative_prompt": "anime, cropped", "edit_instruction": "", '
+                '"assistant_reply": "Generando fotografía de cuerpo completo recostada en la cama.", '
+                '"reasoning": "Encuadre horizontal acorde a postura recostada."}'
+            )
+        ]
+    )
+    translator = PromptTranslator()
+    plan_bed = await translator.translate(
+        client=fake_bed,
+        model_id="mock-vlm",
+        user_prompt="mujer asiatica cuerpo completo en la cama",
+        profile_id="realism",
+        quality_preset="fast",
+    )
+    assert (plan_bed.params.width, plan_bed.params.height) == (1152, 768)
+    assert "standing" not in plan_bed.positive_prompt.lower()
+    assert "visible floor" not in plan_bed.positive_prompt.lower()
+    assert "reclining" in plan_bed.positive_prompt.lower()
+
+    # Seated full-body -> portrait aspect (768x1152) + NO "standing"
+    assert detect_posture("una mujer cuerpo completo sentada en un sofá") == "seated"
+    assert detect_framing_intent("una mujer cuerpo completo sentada en un sofá") == ("portrait", True)
+
+    fake_seat = FakeLLMClient(
+        responses=[
+            (
+                '{"positive_prompt": "Natural DSLR photograph of a woman sitting comfortably on a leather sofa '
+                'reading a book inside a warm living room.", '
+                '"negative_prompt": "anime, cropped", "edit_instruction": "", '
+                '"assistant_reply": "Generando fotografía sentada de cuerpo completo.", '
+                '"reasoning": "Encuadre vertical 2:3 para postura sentada."}'
+            )
+        ]
+    )
+    plan_seat = await translator.translate(
+        client=fake_seat,
+        model_id="mock-vlm",
+        user_prompt="una mujer cuerpo completo sentada en un sofá",
+        profile_id="realism",
+        quality_preset="fast",
+    )
+    assert (plan_seat.params.width, plan_seat.params.height) == (768, 1152)
+    assert "standing" not in plan_seat.positive_prompt.lower()
+    assert "seated" in plan_seat.positive_prompt.lower()
+
+    # Explicit vertical + lying keeps vertical canvas without injecting "standing"
+    assert detect_framing_intent("mujer cuerpo completo en la cama vertical") == ("full_body", True)
+    fake_vert_bed = FakeLLMClient(
+        responses=[
+            (
+                '{"positive_prompt": "Natural DSLR photograph of a woman lying on a bed seen from above.", '
+                '"negative_prompt": "anime", "edit_instruction": "", '
+                '"assistant_reply": "Generando escena vertical recostada.", "reasoning": "Vertical explícito."}'
+            )
+        ]
+    )
+    plan_vb = await translator.translate(
+        client=fake_vert_bed,
+        model_id="mock-vlm",
+        user_prompt="mujer cuerpo completo en la cama vertical",
+        profile_id="realism",
+        quality_preset="fast",
+    )
+    assert (plan_vb.params.width, plan_vb.params.height) == (704, 1280)
+    assert "standing" not in plan_vb.positive_prompt.lower()
 
 
 async def _async_return(val: Any) -> Any:
