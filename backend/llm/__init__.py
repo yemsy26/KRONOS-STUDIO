@@ -15,7 +15,12 @@ from backend.llm.base import (
 )
 from backend.llm.lmstudio_client import LMStudioClient
 from backend.llm.ollama_client import OllamaClient
-from backend.llm.prompt_translator import PromptTranslator, extract_json_object
+from backend.llm.prompt_translator import (
+    PromptTranslator,
+    detect_framing_intent,
+    extract_json_object,
+    validate_english_visual_prompt,
+)
 
 __all__ = [
     "BaseLLMClient",
@@ -30,7 +35,9 @@ __all__ = [
     "PromptPlan",
     "PromptTranslationError",
     "PromptTranslator",
+    "detect_framing_intent",
     "encode_image_for_vlm",
     "extract_json_object",
     "strip_thinking_tags",
+    "validate_english_visual_prompt",
 ]

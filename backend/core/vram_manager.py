@@ -309,8 +309,13 @@ class VRAMManager:
                     json={"unload_models": True, "free_memory": True},
                 )
                 resp.raise_for_status()
-            await asyncio.sleep(0.5)
+            # Poll briefly so async CUDA allocator release reflects accurately in telemetry
             after = await self.get_snapshot()
+            for _ in range(5):
+                if after.gpu.vram_used_mb < before.gpu.vram_used_mb or after.gpu.vram_used_mb <= 512:
+                    break
+                await asyncio.sleep(0.45)
+                after = await self.get_snapshot()
             return MemoryReleaseResult(
                 target="comfyui",
                 released=True,

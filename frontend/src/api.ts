@@ -7,6 +7,8 @@ import type {
   GenerationParamsOverride,
   GenerationProfile,
   ModelsResponse,
+  QualityPreset,
+  QualityPresetId,
   SystemStatus,
   TelemetryPayload,
 } from "./types";
@@ -32,9 +34,18 @@ export const api = {
   getSystemStatus: () => requestJson<SystemStatus>("/api/system/status"),
   getTelemetry: () => requestJson<TelemetryPayload>("/api/system/telemetry"),
   getModels: () => requestJson<ModelsResponse>("/api/system/models"),
-  getProfiles: async (): Promise<GenerationProfile[]> => {
-    const data = await requestJson<{ profiles: GenerationProfile[] }>("/api/system/profiles");
-    return data.profiles;
+  getProfiles: async (): Promise<{
+    profiles: GenerationProfile[];
+    qualityPresets: QualityPreset[];
+  }> => {
+    const data = await requestJson<{
+      profiles: GenerationProfile[];
+      quality_presets?: QualityPreset[];
+    }>("/api/system/profiles");
+    return {
+      profiles: data.profiles,
+      qualityPresets: data.quality_presets ?? [],
+    };
   },
   freeVram: () =>
     requestJson<Record<string, unknown>>("/api/system/vram/free", {
@@ -99,6 +110,7 @@ export const api = {
       brain_provider?: BrainProvider;
       brain_model?: string;
       profile_id?: string;
+      quality_preset?: QualityPresetId;
       input_asset_id?: string | null;
       params?: GenerationParamsOverride;
     },

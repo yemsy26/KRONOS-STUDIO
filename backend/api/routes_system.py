@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 
 from backend.api.deps import ContainerDep
-from backend.core.profiles import list_profiles
+from backend.core.profiles import list_profiles, list_quality_presets
 from backend.llm import LLMError
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -102,8 +102,11 @@ async def list_available_models(container: ContainerDep) -> dict[str, Any]:
 
 @router.get("/profiles")
 async def get_profiles() -> dict[str, Any]:
-    """Return specialized V1 image generation and editing profiles."""
-    return {"profiles": [p.model_dump() for p in list_profiles()]}
+    """Return specialized V1 image generation profiles and speed/quality presets."""
+    return {
+        "profiles": [p.model_dump() for p in list_profiles()],
+        "quality_presets": [q.model_dump() for q in list_quality_presets()],
+    }
 
 
 @router.post("/vram/free")

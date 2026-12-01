@@ -15,6 +15,7 @@ import type {
   GenerationProfile,
   ModelsResponse,
   PipelineProgressEvent,
+  QualityPresetId,
   SystemStatus,
   TelemetryPayload,
 } from "./types";
@@ -34,6 +35,7 @@ export function App() {
   const [provider, setProvider] = useState<BrainProvider>("lmstudio");
   const [modelId, setModelId] = useState("");
   const [profileId, setProfileId] = useState("realism");
+  const [qualityPreset, setQualityPreset] = useState<QualityPresetId>("fast");
   const [prompt, setPrompt] = useState("");
   const [attachedAsset, setAttachedAsset] = useState<AssetRecord | null>(null);
   const [paramsOverride, setParamsOverride] = useState<GenerationParamsOverride>({});
@@ -70,14 +72,14 @@ export function App() {
   }, []);
 
   const refreshSystem = useCallback(async () => {
-    const [status, models, profs] = await Promise.all([
+    const [status, models, profData] = await Promise.all([
       api.getSystemStatus(),
       api.getModels(),
       api.getProfiles(),
     ]);
     setSystemStatus(status);
     setModelsData(models);
-    setProfiles(profs);
+    setProfiles(profData.profiles);
     return { status, models };
   }, []);
 
@@ -322,6 +324,7 @@ export function App() {
         brain_provider: provider,
         brain_model: modelId,
         profile_id: profileId,
+        quality_preset: qualityPreset,
         input_asset_id: currentAsset?.id ?? null,
         params: Object.keys(paramsOverride).length > 0 ? paramsOverride : undefined,
       });
@@ -461,6 +464,7 @@ export function App() {
           provider={provider}
           modelId={modelId}
           profileId={profileId}
+          qualityPreset={qualityPreset}
           lmstudioModels={modelsData?.lmstudio ?? []}
           ollamaModels={modelsData?.ollama ?? []}
           profiles={profiles}
@@ -472,6 +476,7 @@ export function App() {
           onProviderChange={(p) => void handleProviderChange(p)}
           onModelChange={(m) => void handleModelChange(m)}
           onProfileChange={(p) => void handleProfileChange(p)}
+          onQualityPresetChange={setQualityPreset}
           onParamsChange={setParamsOverride}
           onFileSelected={(f) => void handleFileUpload(f)}
           onRemoveAttachment={() => setAttachedAsset(null)}

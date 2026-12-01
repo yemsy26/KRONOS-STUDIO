@@ -1,6 +1,7 @@
 import {
   Brain,
   Eye,
+  Gauge,
   Paperclip,
   Send,
   SlidersHorizontal,
@@ -15,13 +16,21 @@ import type {
   GenerationParamsOverride,
   GenerationProfile,
   LLMModelInfo,
+  QualityPresetId,
 } from "../types";
 
-const ASPECT_PRESETS: Array<{ label: string; width: number; height: number }> = [
+const QUALITY_OPTIONS: Array<{ id: QualityPresetId; label: string; hint: string }> = [
+  { id: "fast", label: "Ágil", hint: "16 pasos · 896px / 768×1152 (~40% más rápido)" },
+  { id: "balanced", label: "Estándar", hint: "20 pasos · 1024px / 832×1216 (1 MP nativo)" },
+  { id: "quality", label: "Máxima", hint: "24 pasos · máximo detalle fino" },
+];
+
+const ASPECT_PRESETS: Array<{ label: string; width?: number; height?: number }> = [
+  { label: "Auto (encuadre)", width: undefined, height: undefined },
+  { label: "1:1 (896)", width: 896, height: 896 },
   { label: "1:1 (1024)", width: 1024, height: 1024 },
-  { label: "Retrato (832×1216)", width: 832, height: 1216 },
-  { label: "Paisaje (1216×832)", width: 1216, height: 832 },
-  { label: "Rápido (768)", width: 768, height: 768 },
+  { label: "Retrato (768×1152)", width: 768, height: 1152 },
+  { label: "Paisaje (1152×768)", width: 1152, height: 768 },
 ];
 
 interface ComposerProps {
@@ -29,6 +38,7 @@ interface ComposerProps {
   provider: BrainProvider;
   modelId: string;
   profileId: string;
+  qualityPreset: QualityPresetId;
   lmstudioModels: LLMModelInfo[];
   ollamaModels: LLMModelInfo[];
   profiles: GenerationProfile[];
@@ -40,6 +50,7 @@ interface ComposerProps {
   onProviderChange: (p: BrainProvider) => void;
   onModelChange: (m: string) => void;
   onProfileChange: (p: string) => void;
+  onQualityPresetChange: (q: QualityPresetId) => void;
   onParamsChange: (next: GenerationParamsOverride) => void;
   onFileSelected: (file: File) => void;
   onRemoveAttachment: () => void;
@@ -51,6 +62,7 @@ export function Composer({
   provider,
   modelId,
   profileId,
+  qualityPreset,
   lmstudioModels,
   ollamaModels,
   profiles,
@@ -62,6 +74,7 @@ export function Composer({
   onProviderChange,
   onModelChange,
   onProfileChange,
+  onQualityPresetChange,
   onParamsChange,
   onFileSelected,
   onRemoveAttachment,
@@ -146,18 +159,44 @@ export function Composer({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowAdvanced((v) => !v)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition ${
-              showAdvanced
-                ? "border-amber-500/50 bg-amber-500/10 text-amber-200"
-                : "border-slate-800 bg-[#090b10] text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            Parámetros
-          </button>
+          <div className="flex items-center gap-1.5">
+            {/* Speed / Quality Preset Selector */}
+            <div
+              className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
+              title="Velocidad y calidad de muestreo"
+            >
+              <Gauge className="mx-1.5 h-3 w-3 text-slate-500" />
+              {QUALITY_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={isGenerating}
+                  title={opt.hint}
+                  onClick={() => onQualityPresetChange(opt.id)}
+                  className={`rounded-md px-2 py-0.5 font-medium transition ${
+                    qualityPreset === opt.id
+                      ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/35"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition ${
+                showAdvanced
+                  ? "border-amber-500/50 bg-amber-500/10 text-amber-200"
+                  : "border-slate-800 bg-[#090b10] text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              Parámetros
+            </button>
+          </div>
         </div>
 
         {/* Specialized Profiles Pills */}
@@ -225,35 +264,37 @@ export function Composer({
 
             <div>
               <label className="block text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
-                Pasos ({paramsOverride.steps ?? 20}) · Guía ({paramsOverride.guidance ?? 2.5})
+                Pasos · Guía (opcional)
               </label>
               <div className="mt-1.5 flex items-center gap-2">
                 <input
                   type="number"
                   min={8}
                   max={40}
-                  value={paramsOverride.steps ?? 20}
+                  placeholder={qualityPreset === "fast" ? "16" : qualityPreset === "balanced" ? "20" : "24"}
+                  value={paramsOverride.steps ?? ""}
                   onChange={(e) =>
                     onParamsChange({
                       ...paramsOverride,
-                      steps: Number(e.target.value) || 20,
+                      steps: e.target.value ? Number(e.target.value) : undefined,
                     })
                   }
-                  className="w-16 rounded border border-slate-800 bg-[#10141d] px-2 py-1 font-mono text-xs text-slate-200 outline-none focus:border-amber-500/60"
+                  className="w-16 rounded border border-slate-800 bg-[#10141d] px-2 py-1 font-mono text-xs text-slate-200 placeholder-slate-500 outline-none focus:border-amber-500/60"
                 />
                 <input
                   type="number"
                   step={0.1}
                   min={1}
                   max={7}
-                  value={paramsOverride.guidance ?? 2.5}
+                  placeholder={attachedAsset ? "2.5" : "3.3"}
+                  value={paramsOverride.guidance ?? ""}
                   onChange={(e) =>
                     onParamsChange({
                       ...paramsOverride,
-                      guidance: Number(e.target.value) || 2.5,
+                      guidance: e.target.value ? Number(e.target.value) : undefined,
                     })
                   }
-                  className="w-16 rounded border border-slate-800 bg-[#10141d] px-2 py-1 font-mono text-xs text-slate-200 outline-none focus:border-amber-500/60"
+                  className="w-16 rounded border border-slate-800 bg-[#10141d] px-2 py-1 font-mono text-xs text-slate-200 placeholder-slate-500 outline-none focus:border-amber-500/60"
                 />
               </div>
             </div>

@@ -1,4 +1,17 @@
 export type BrainProvider = "lmstudio" | "ollama";
+export type QualityPresetId = "fast" | "balanced" | "quality";
+
+export interface QualityPreset {
+  id: QualityPresetId;
+  label: string;
+  description: string;
+  steps: number;
+  resolutions: {
+    square: [number, number];
+    portrait: [number, number];
+    landscape: [number, number];
+  };
+}
 
 export interface GpuTelemetry {
   available: boolean;

@@ -1,4 +1,4 @@
-"""Specialized creative and editing profiles tuned for FLUX.1 Kontext Dev (Q4_K_M)."""
+"""Specialized creative profiles and RTX 4060 speed/quality presets tuned for FLUX.1 Kontext Dev."""
 
 from __future__ import annotations
 
@@ -6,12 +6,75 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+QualityPresetId = Literal["fast", "balanced", "quality"]
+AspectKind = Literal["square", "portrait", "landscape"]
+
+
+class QualityPreset(BaseModel):
+    id: QualityPresetId
+    label: str
+    description: str
+    steps: int
+    resolutions: dict[AspectKind, tuple[int, int]]
+
+
+QUALITY_PRESETS: dict[QualityPresetId, QualityPreset] = {
+    "fast": QualityPreset(
+        id="fast",
+        label="Ágil",
+        description="16 pasos · ~0.82 MP (óptimo en RTX 4060 8 GB, ~40% más rápido)",
+        steps=16,
+        resolutions={
+            "square": (896, 896),
+            "portrait": (768, 1152),
+            "landscape": (1152, 768),
+        },
+    ),
+    "balanced": QualityPreset(
+        id="balanced",
+        label="Estándar",
+        description="20 pasos · 1 MP nativo FLUX.1",
+        steps=20,
+        resolutions={
+            "square": (1024, 1024),
+            "portrait": (832, 1216),
+            "landscape": (1216, 832),
+        },
+    ),
+    "quality": QualityPreset(
+        id="quality",
+        label="Máxima",
+        description="24 pasos · máximo detalle fino",
+        steps=24,
+        resolutions={
+            "square": (1024, 1024),
+            "portrait": (896, 1280),
+            "landscape": (1280, 896),
+        },
+    ),
+}
+
+
+def list_quality_presets() -> list[QualityPreset]:
+    return list(QUALITY_PRESETS.values())
+
+
+def get_quality_preset(preset_id: str | None) -> QualityPreset:
+    if not preset_id:
+        return QUALITY_PRESETS["fast"]
+    if preset_id not in QUALITY_PRESETS:
+        valid = ", ".join(QUALITY_PRESETS.keys())
+        raise ValueError(f"Unknown quality_preset '{preset_id}'. Valid: {valid}")
+    return QUALITY_PRESETS[preset_id]  # type: ignore[index]
+
 
 class ProfileDefaults(BaseModel):
-    width: int = 1024
-    height: int = 1024
-    steps: int = 20
-    guidance: float = 2.5
+    width: int = 896
+    height: int = 896
+    steps: int = 16
+    guidance_t2i: float = 3.2
+    guidance_edit: float = 2.5
+    guidance: float = 3.2
     sampler_name: str = "euler"
     scheduler: str = "simple"
     denoise: float = 1.0
@@ -27,6 +90,7 @@ class GenerationProfile(BaseModel):
     supports_edit: bool = True
     system_guidance: str
     style_directives: str
+    realism_anchor: str = ""
     negative_directives: str
     defaults: ProfileDefaults
 
@@ -37,25 +101,50 @@ PROFILES: dict[str, GenerationProfile] = {
         name="Realismo Fotográfico",
         short_label="Realismo",
         description=(
-            "Fotografía realista de alta fidelidad con iluminación natural o cinematográfica, "
-            "texturas auténticas de piel/materiales y óptica real."
+            "Fotografía real cruda con óptica auténtica, texturas orgánicas reales "
+            "y respeto estricto al encuadre e intención literal del usuario."
         ),
         recommended_mode="auto",
         system_guidance=(
-            "Write natural, concrete photographic prompts in English tailored to FLUX.1 Kontext Dev. "
-            "Specify subject, expression, wardrobe, environment, camera lens (e.g. 35mm, 50mm, 85mm), "
-            "depth of field, lighting direction, color grading, and authentic material textures. "
-            "Avoid buzzword soup like '8k masterpiece ultra hd'."
+            "Write a direct, concrete ENGLISH photographic description for FLUX.1 Kontext Dev.\n"
+            "STRICT REALISM RULES:\n"
+            "1. LITERAL SUBJECT & SILHOUETTE FIRST: Preserve every literal detail requested by the user "
+            "(framing like full-body head-to-toe with visible feet, unmistakable object shape/limbs/clothing, "
+            "or iconic geometry). Never over-abstract a character/doll into a featureless minimalist blob.\n"
+            "2. REAL PEOPLE: Describe an unretouched real-world candid/editorial DSLR photograph (35mm or 85mm "
+            "lens, natural skin pores, subtle freckles/imperfections, stray hairs, authentic sunlight, true "
+            "shadows). NEVER produce anime, digital painting, CGI gloss, or porcelain doll faces.\n"
+            "3. REALISTIC ADAPTATION OF FICTIONAL/CARTOON CHARACTERS (e.g. realistic SpongeBob): Do NOT make a "
+            "cute smooth 3D Pixar vinyl toy! Reimagine it as a gritty, raw live-action/BBC-documentary real-world "
+            "creature or physical subject with genuine biological/organic textures (e.g. actual rectangular porous "
+            "marine sea sponge with irregular cavities and wet fibers, weathered real fabric, harsh natural "
+            "underwater light, candid DSLR film grain) while preserving its iconic unmistakable shape.\n"
+            "4. MODERN TOYS/FIGURINES (e.g. modern banana doll): Describe a clear, instantly recognizable upright "
+            "character silhouette (clearly curved bright yellow banana shape with peeled crown, expressive face, "
+            "articulated arms and legs, modern streetwear like sneakers/hoodie/sunglasses) photographed as a real "
+            "tactile studio photograph."
         ),
         style_directives=(
-            "Photorealistic candid or editorial photography, natural skin pores and fabric weave, "
-            "physically accurate shadows and specular highlights, balanced exposure, true-to-life colors."
+            "Raw unretouched live-action photograph captured on full-frame DSLR camera, natural daylight or "
+            "authentic documentary lighting, realistic micro-textures, organic surface imperfections, subtle "
+            "natural film grain, physically accurate depth of field and shadows."
+        ),
+        realism_anchor=(
+            "Raw unretouched candid DSLR photograph, real-world natural lighting, authentic organic textures "
+            "and micro-imperfections, true photographic optics, not an illustration or CGI render."
         ),
         negative_directives=(
-            "plastic skin, waxy texture, CGI render, cartoon, oversaturated HDR, deformed hands, "
-            "extra fingers, asymmetrical eyes, blurry artifacts, watermark, text overlay"
+            "anime, illustration, digital painting, 3d cgi render, pixar toy, plastic doll skin, "
+            "airbrushed face, cropped body, cut-off legs, deformed hands, extra fingers, watermark, text"
         ),
-        defaults=ProfileDefaults(width=1024, height=1024, steps=20, guidance=2.5),
+        defaults=ProfileDefaults(
+            width=896,
+            height=896,
+            steps=16,
+            guidance_t2i=3.3,
+            guidance_edit=2.5,
+            guidance=3.3,
+        ),
     ),
     "anime": GenerationProfile(
         id="anime",
@@ -63,23 +152,30 @@ PROFILES: dict[str, GenerationProfile] = {
         short_label="Anime",
         description=(
             "Ilustración estilo anime japonés moderno con lineart limpio, sombreado cel o pictórico "
-            "y composición dinámica."
+            "y composición fiel al encuadre solicitado."
         ),
         recommended_mode="auto",
         system_guidance=(
-            "Craft vivid English prompts for modern high-production Japanese anime illustration. "
-            "Describe character design, hair, eyes, outfit, pose, camera angle, atmospheric lighting, "
-            "clean ink linework, cel shading or Makoto Shinkai / studio-grade painterly background detail."
+            "Craft vivid ENGLISH prompts for modern high-production Japanese anime illustration. "
+            "Honor exact framing (full-body head-to-toe if requested), character silhouette, hair, eyes, "
+            "outfit, pose, camera angle, atmospheric lighting, clean ink linework, and refined cel shading."
         ),
         style_directives=(
-            "High-budget modern anime illustration, crisp clean lineart, expressive anime eyes, "
+            "High-budget modern Japanese anime illustration, crisp clean lineart, expressive anime eyes, "
             "refined cel shading with soft atmospheric rim lighting, rich harmonious colors."
         ),
         negative_directives=(
             "3D CGI look, muddy lineart, bad anatomy, extra limbs, distorted fingers, flat amateur sketch, "
             "low resolution blur, watermark, signature"
         ),
-        defaults=ProfileDefaults(width=1024, height=1024, steps=20, guidance=2.5),
+        defaults=ProfileDefaults(
+            width=896,
+            height=896,
+            steps=16,
+            guidance_t2i=3.0,
+            guidance_edit=2.5,
+            guidance=3.0,
+        ),
     ),
     "real_to_anime": GenerationProfile(
         id="real_to_anime",
@@ -91,10 +187,9 @@ PROFILES: dict[str, GenerationProfile] = {
         ),
         recommended_mode="edit",
         system_guidance=(
-            "You are preparing a FLUX.1 Kontext Dev style-transfer edit instruction from a real photo "
-            "into anime. Explicitly command Kontext to convert the entire image into high-quality modern "
-            "Japanese anime illustration while STRICTLY preserving the person's facial features, hair "
-            "silhouette, expression, pose, clothing design, and background composition."
+            "Write a FLUX.1 Kontext Dev ENGLISH style-transfer edit instruction converting the attached real "
+            "photograph into high-quality modern Japanese anime illustration while STRICTLY preserving the "
+            "subject's facial identity, expression, hairstyle, pose, clothing, and background composition."
         ),
         style_directives=(
             "Transform the photograph into a high-detail modern Japanese anime illustration with clean "
@@ -104,7 +199,14 @@ PROFILES: dict[str, GenerationProfile] = {
             "photorealistic skin pores, altered identity, changed pose, different clothing, "
             "deformed face, messy linework, watermark"
         ),
-        defaults=ProfileDefaults(width=1024, height=1024, steps=20, guidance=2.5),
+        defaults=ProfileDefaults(
+            width=896,
+            height=896,
+            steps=16,
+            guidance_t2i=3.0,
+            guidance_edit=2.5,
+            guidance=2.5,
+        ),
     ),
     "anime_to_real": GenerationProfile(
         id="anime_to_real",
@@ -116,22 +218,28 @@ PROFILES: dict[str, GenerationProfile] = {
         ),
         recommended_mode="edit",
         system_guidance=(
-            "You are preparing a FLUX.1 Kontext Dev translation instruction from anime/illustration into "
-            "photorealism. Explicitly command Kontext to re-render the character and scene as a real-life "
-            "photograph shot on a 50mm lens with realistic skin texture, real hair strands, natural fabrics, "
-            "and physically plausible lighting, while strictly keeping the original character's identity, "
-            "hairstyle, outfit, pose, and framing."
+            "Write a FLUX.1 Kontext Dev ENGLISH translation instruction converting the anime/illustration "
+            "into a candid raw live-action photograph shot on a 50mm lens with realistic human skin pores, "
+            "real hair strands, natural woven fabrics, and physically plausible natural lighting, while "
+            "strictly preserving character identity, hairstyle, outfit, pose, and framing."
         ),
         style_directives=(
-            "Transform the anime illustration into a cinematic photorealistic live-action photograph, "
-            "natural human skin and eyes, realistic hair and textile detail, soft natural lighting, "
+            "Transform the anime illustration into a raw unretouched live-action photograph, "
+            "natural human skin and eyes, realistic hair and textile weave, authentic natural lighting, "
             "preserving exact pose, framing, and costume design."
         ),
         negative_directives=(
             "cartoon outlines, cel shading, plastic cosplay wig look, uncanny valley, CGI gloss, "
             "deformed hands, changed pose, altered costume"
         ),
-        defaults=ProfileDefaults(width=1024, height=1024, steps=22, guidance=2.5),
+        defaults=ProfileDefaults(
+            width=896,
+            height=896,
+            steps=18,
+            guidance_t2i=3.2,
+            guidance_edit=2.5,
+            guidance=2.5,
+        ),
     ),
     "objects_apparel": GenerationProfile(
         id="objects_apparel",
@@ -143,20 +251,27 @@ PROFILES: dict[str, GenerationProfile] = {
         ),
         recommended_mode="auto",
         system_guidance=(
-            "Focus on surgical material, garment, and product accuracy. In edit mode, tell FLUX.1 Kontext "
-            "EXACTLY which garment, color, texture, logo, or object to replace or add, and explicitly "
-            "state that the person's face, body proportions, hands, lighting, and unchanged background "
-            "must remain completely identical. In T2I mode, describe studio commercial product photography."
+            "Focus on unmistakable literal object/garment silhouette and tactile material fidelity in ENGLISH. "
+            "In edit mode, instruct FLUX.1 Kontext EXACTLY which garment, color, texture, or object to "
+            "replace or add while keeping face, body, hands, lighting, and background identical. "
+            "In T2I mode, describe clear physical geometry, proportions, and clean studio product photography."
         ),
         style_directives=(
-            "Sharp commercial textile and material fidelity, realistic fabric folds and stitching, "
-            "consistent studio or ambient lighting matching the scene, clean unblemished surfaces."
+            "Sharp commercial product photography, unmistakable physical silhouette, realistic fabric folds "
+            "and material texture, consistent studio lighting, crisp focus."
         ),
         negative_directives=(
-            "warped patterns, melting accessories, inconsistent lighting, altered face or pose, "
+            "ambiguous deformed shape, melting accessories, inconsistent lighting, altered face or pose, "
             "floating artifacts, blurry logos, deformed fingers"
         ),
-        defaults=ProfileDefaults(width=1024, height=1024, steps=20, guidance=2.5),
+        defaults=ProfileDefaults(
+            width=896,
+            height=896,
+            steps=16,
+            guidance_t2i=3.2,
+            guidance_edit=2.5,
+            guidance=3.2,
+        ),
     ),
     "enhance_fix": GenerationProfile(
         id="enhance_fix",
@@ -168,21 +283,28 @@ PROFILES: dict[str, GenerationProfile] = {
         ),
         recommended_mode="edit",
         system_guidance=(
-            "Write a surgical, conservative FLUX.1 Kontext Dev image-repair prompt. Identify the exact "
+            "Write a surgical, conservative FLUX.1 Kontext Dev ENGLISH image-repair prompt. Identify the exact "
             "defects requested by the user (or visible in the attached image) such as anatomical errors, "
             "hands, eye symmetry, lighting imbalance, noise, or blur. Explicitly instruct Kontext to fix "
-            "only those defects and enhance micro-detail while keeping identity, pose, clothing, framing, "
-            "and everything else strictly unchanged."
+            "only those defects and enhance optical clarity while keeping identity, pose, clothing, framing, "
+            "and unaltered areas strictly unchanged."
         ),
         style_directives=(
             "Faithful restoration and optical clarity enhancement, corrected anatomy and balanced "
-            "exposure, crisp fine detail, zero unintended stylistic drift."
+            "exposure, crisp natural detail, zero unintended stylistic drift."
         ),
         negative_directives=(
             "over-smoothed AI skin, identity drift, altered composition, color cast shift, "
             "hallucinated objects, residual artifacts, double limbs"
         ),
-        defaults=ProfileDefaults(width=1024, height=1024, steps=22, guidance=2.5),
+        defaults=ProfileDefaults(
+            width=896,
+            height=896,
+            steps=18,
+            guidance_t2i=3.0,
+            guidance_edit=2.5,
+            guidance=2.5,
+        ),
     ),
 }
 

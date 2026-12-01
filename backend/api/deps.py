@@ -69,6 +69,7 @@ class JobStreamManager:
         profile_id: str | None = None,
         input_asset_id: str | None = None,
         param_overrides: dict[str, Any] | None = None,
+        quality_preset: str | None = None,
     ) -> JobState:
         if self.active_job is not None:
             raise RuntimeError(
@@ -94,6 +95,7 @@ class JobStreamManager:
                     profile_id=profile_id,
                     input_asset_id=input_asset_id,
                     param_overrides=param_overrides,
+                    quality_preset=quality_preset,
                     progress_callback=on_progress,
                 )
                 job.status = "completed"

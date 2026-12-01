@@ -235,7 +235,7 @@ function AssistantGenerationCard({
   onUseOutputAsReference: (asset: AssetRecord) => void;
   onReuseSeed: (seed: number) => void;
 }) {
-  const [showRecipe, setShowRecipe] = useState(false);
+  const [showRecipe, setShowRecipe] = useState(true);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const gen: GenerationRecord | null = message.generation;
 
@@ -248,6 +248,13 @@ function AssistantGenerationCard({
   const seed = typeof gen?.params?.seed === "number" ? gen.params.seed : null;
   const steps = gen?.params?.steps;
   const guidance = gen?.params?.guidance;
+  const samplerName = gen?.params?.sampler_name;
+  const scheduler = gen?.params?.scheduler;
+  const qualityPreset = gen?.params?.quality_preset;
+  const totalStageMs =
+    gen?.stages?.reduce((acc, s) => acc + Math.max(0, s.duration_ms ?? 0), 0) ||
+    gen?.total_duration_ms ||
+    1;
 
   return (
     <div className="rounded-2xl border border-slate-800/90 bg-[#10141d] p-4 shadow-md shadow-black/25">
@@ -353,7 +360,7 @@ function AssistantGenerationCard({
                 onClick={() => setShowRecipe((v) => !v)}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-[#090b10] px-2.5 py-1 text-[11px] text-slate-300 transition hover:border-slate-700"
               >
-                Receta y tiempos
+                {showRecipe ? "Ocultar diagnóstico" : "Ver prompt y tiempos"}
                 {showRecipe ? (
                   <ChevronUp className="h-3.5 w-3.5" />
                 ) : (
@@ -365,39 +372,15 @@ function AssistantGenerationCard({
         </div>
       )}
 
-      {/* Collapsible Recipe & Per-Stage Timing Inspector */}
+      {/* Prompt, Parameters & Per-Stage Timing Diagnostic Panel (open by default) */}
       {gen && showRecipe && (
         <div className="mt-3.5 space-y-3 rounded-xl border border-slate-800 bg-[#090b10] p-3.5 text-xs">
-          {/* Stage Timings */}
-          {gen.stages && gen.stages.length > 0 && (
-            <div>
-              <div className="mb-1.5 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
-                Tiempos por etapa
-              </div>
-              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-6">
-                {gen.stages.map((st) => (
-                  <div
-                    key={st.id}
-                    className="rounded-lg border border-slate-800/90 bg-[#10141d] px-2.5 py-1.5"
-                  >
-                    <div className="truncate text-[10px] text-slate-400">
-                      {STAGE_LABELS[st.stage_name] ?? st.stage_name}
-                    </div>
-                    <div className="mt-0.5 font-mono text-[11px] font-semibold text-slate-200 tabular-nums">
-                      {formatDuration(st.duration_ms)}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Prompts */}
-          <div className="space-y-2">
+          {/* Prompts sent to ComfyUI */}
+          <div className="space-y-2.5">
             <div>
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-semibold tracking-wider text-emerald-400 uppercase">
-                  Prompt Positivo (FLUX.1 Kontext)
+                  Prompt Positivo enviado a ComfyUI
                 </span>
                 <button
                   type="button"
@@ -412,27 +395,134 @@ function AssistantGenerationCard({
                   Copiar
                 </button>
               </div>
-              <p className="mt-1 rounded-lg border border-slate-800 bg-[#10141d] p-2.5 font-mono text-[11px] leading-relaxed text-slate-300">
+              <p className="mt-1 rounded-lg border border-slate-800 bg-[#10141d] p-2.5 font-mono text-[11px] leading-relaxed text-slate-200">
                 {gen.positive_prompt}
               </p>
             </div>
 
             {gen.negative_prompt && (
               <div>
-                <span className="text-[10px] font-semibold tracking-wider text-rose-400 uppercase">
-                  Restricciones / Negativo
-                </span>
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-semibold tracking-wider text-rose-400 uppercase">
+                    Prompt Negativo / Restricciones registradas
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => copyText("neg", gen.negative_prompt)}
+                    className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-slate-200"
+                  >
+                    {copiedKey === "neg" ? (
+                      <Check className="h-3 w-3 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    Copiar
+                  </button>
+                </div>
                 <p className="mt-1 rounded-lg border border-slate-800 bg-[#10141d] p-2 font-mono text-[11px] text-slate-400">
                   {gen.negative_prompt}
                 </p>
               </div>
             )}
 
-            <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1 text-[11px] text-slate-500">
-              <span>Cerebro: {gen.brain_provider} / {gen.brain_model}</span>
-              <span>Motor: {gen.checkpoint_name}</span>
-            </div>
+            {gen.edit_instruction && (
+              <div>
+                <span className="text-[10px] font-semibold tracking-wider text-amber-400 uppercase">
+                  Instrucción de edición (Kontext)
+                </span>
+                <p className="mt-1 rounded-lg border border-slate-800 bg-[#10141d] p-2 font-mono text-[11px] text-amber-200/90">
+                  {gen.edit_instruction}
+                </p>
+              </div>
+            )}
+
+            {gen.llm_reasoning && (
+              <div>
+                <span className="text-[10px] font-semibold tracking-wider text-sky-400 uppercase">
+                  Razonamiento del cerebro
+                </span>
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                  {gen.llm_reasoning}
+                </p>
+              </div>
+            )}
           </div>
+
+          {/* Final Parameters Summary */}
+          <div className="flex flex-wrap gap-1.5 border-t border-slate-800/80 pt-2.5 text-[10px] text-slate-300">
+            <span className="rounded bg-slate-800/90 px-2 py-0.5 font-mono">
+              Cerebro: {gen.brain_provider}/{gen.brain_model}
+            </span>
+            <span className="rounded bg-slate-800/90 px-2 py-0.5 font-mono">
+              Motor: {gen.checkpoint_name}
+            </span>
+            {qualityPreset !== undefined && (
+              <span className="rounded bg-amber-500/15 px-2 py-0.5 font-mono text-amber-300">
+                Preset: {String(qualityPreset)}
+              </span>
+            )}
+            {steps !== undefined && (
+              <span className="rounded bg-slate-800/90 px-2 py-0.5 font-mono">
+                Pasos: {String(steps)}
+              </span>
+            )}
+            {guidance !== undefined && (
+              <span className="rounded bg-slate-800/90 px-2 py-0.5 font-mono">
+                Guía: {String(guidance)}
+              </span>
+            )}
+            {samplerName !== undefined && (
+              <span className="rounded bg-slate-800/90 px-2 py-0.5 font-mono">
+                Sampler: {String(samplerName)}/{String(scheduler ?? "simple")}
+              </span>
+            )}
+            {seed !== null && (
+              <span className="rounded bg-slate-800/90 px-2 py-0.5 font-mono">
+                Seed: {seed}
+              </span>
+            )}
+          </div>
+
+          {/* Stage Timings with Proportional Bars */}
+          {gen.stages && gen.stages.length > 0 && (
+            <div className="border-t border-slate-800/80 pt-2.5">
+              <div className="mb-1.5 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                Desglose real de tiempos por etapa
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-6">
+                {gen.stages.map((st) => {
+                  const pct = Math.max(
+                    3,
+                    Math.min(100, Math.round(((st.duration_ms ?? 0) / totalStageMs) * 100)),
+                  );
+                  return (
+                    <div
+                      key={st.id}
+                      className="rounded-lg border border-slate-800/90 bg-[#10141d] px-2.5 py-1.5"
+                    >
+                      <div className="truncate text-[10px] text-slate-400">
+                        {STAGE_LABELS[st.stage_name] ?? st.stage_name}
+                      </div>
+                      <div className="mt-0.5 flex items-baseline justify-between">
+                        <span className="font-mono text-[11px] font-semibold text-slate-200 tabular-nums">
+                          {formatDuration(st.duration_ms)}
+                        </span>
+                        <span className="font-mono text-[9px] text-slate-500 tabular-nums">
+                          {pct}%
+                        </span>
+                      </div>
+                      <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-slate-800">
+                        <div
+                          className="h-full rounded-full bg-amber-400/80"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

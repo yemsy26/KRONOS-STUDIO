@@ -30,9 +30,11 @@ from backend.llm import (
     OllamaClient,
     PromptTranslationError,
     PromptTranslator,
+    detect_framing_intent,
     encode_image_for_vlm,
     extract_json_object,
     strip_thinking_tags,
+    validate_english_visual_prompt,
 )
 
 
@@ -315,6 +317,51 @@ async def test_vram_manager_raises_when_memory_thresholds_not_met(
 
     with pytest.raises(InsufficientMemoryError):
         await mgr.prepare_for_comfyui(enforce_thresholds=True)
+
+
+async def test_rejects_spanish_meta_prompt_and_enforces_portrait_full_body() -> None:
+    assert detect_framing_intent("una chica asiatica cuerpo completo en una playa") == ("portrait", True)
+    assert detect_framing_intent("paisaje amplio horizontal 16:9 al amanecer") == ("landscape", False)
+    assert validate_english_visual_prompt(
+        "Generaré una imagen de una joven asiática de cuerpo completo en una playa."
+    ) is not None
+    assert validate_english_visual_prompt(
+        "Candid full-length photograph of a young East Asian woman standing barefoot on wet beach sand."
+    ) is None
+
+    fake = FakeLLMClient(
+        responses=[
+            # Reproduce exact GEN #3 failure: Spanish meta-text + hallucinated 512x512 & 40 steps
+            (
+                '{"positive_prompt": "Generaré una imagen de una joven asiática de cuerpo completo en una playa.", '
+                '"width": 512, "height": 512, "steps": 40}'
+            ),
+            # Repair pass returns valid English without explicit full-body or DSLR cue -> translator reinforces both
+            (
+                '{"positive_prompt": "A young East Asian woman standing on sunny golden beach sand near ocean waves.", '
+                '"negative_prompt": "anime, cartoon, cropped legs", '
+                '"edit_instruction": "", '
+                '"assistant_reply": "Generando fotografía real de cuerpo completo en la playa.", '
+                '"reasoning": "Encuadre vertical completo."}'
+            ),
+        ]
+    )
+    translator = PromptTranslator()
+    plan = await translator.translate(
+        client=fake,
+        model_id="mock-vlm",
+        user_prompt="una chica asiatica cuerpo completo en una playa",
+        profile_id="realism",
+        quality_preset="fast",
+    )
+
+    assert len(fake.calls) == 2  # rejected Spanish pass 1 and repaired cleanly
+    assert plan.params.width == 768
+    assert plan.params.height == 1152  # vertical portrait auto-selected, NOT 512x512
+    assert plan.params.steps == 16  # preset enforced, NOT hallucinated 40
+    assert plan.params.guidance == 3.3  # realism T2I guidance
+    assert "head-to-toe" in plan.positive_prompt.lower()
+    assert "dslr photograph" in plan.positive_prompt.lower()
 
 
 async def _async_return(val: Any) -> Any:

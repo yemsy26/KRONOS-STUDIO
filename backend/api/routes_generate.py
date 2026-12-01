@@ -32,6 +32,7 @@ class GenerateRequest(BaseModel):
     brain_provider: Literal["lmstudio", "ollama"] | None = None
     brain_model: str | None = None
     profile_id: str | None = None
+    quality_preset: Literal["fast", "balanced", "quality"] | None = "fast"
     input_asset_id: str | None = None
     params: GenerateParamsInput | None = None
 
@@ -118,6 +119,7 @@ async def start_generation(
             profile_id=payload.profile_id,
             input_asset_id=payload.input_asset_id,
             param_overrides=overrides,
+            quality_preset=payload.quality_preset,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

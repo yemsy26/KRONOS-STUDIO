@@ -153,6 +153,7 @@ class KronosOrchestrator:
         profile_id: str | None = None,
         input_asset_id: str | None = None,
         param_overrides: dict[str, Any] | None = None,
+        quality_preset: str | None = None,
         progress_callback: ProgressCallback | None = None,
     ) -> OrchestrationResult:
         """Execute full mutually-exclusive pipeline with stage-by-stage timing & DB logging."""
@@ -309,6 +310,7 @@ class KronosOrchestrator:
                     input_image_path=input_image_path,
                     chat_history=prior_messages,
                     param_overrides=param_overrides,
+                    quality_preset=quality_preset,
                     context_length=self.settings.lmstudio_context_length,
                 )
                 self.repo.update_generation(
@@ -433,6 +435,7 @@ class KronosOrchestrator:
                 final_params = plan.params.model_dump()
                 final_params["actual_width"] = exec_result.width
                 final_params["actual_height"] = exec_result.height
+                final_params["quality_preset"] = quality_preset or "fast"
                 final_params["comfy_prompt_id"] = exec_result.prompt_id
 
                 self.repo.update_generation(

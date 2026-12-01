@@ -10,7 +10,13 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from backend.core.profiles import GenerationProfile, get_profile
+from backend.core.profiles import (
+    AspectKind,
+    GenerationProfile,
+    QualityPresetId,
+    get_profile,
+    get_quality_preset,
+)
 from backend.llm.base import (
     BaseLLMClient,
     ChatMessageInput,
@@ -23,6 +29,139 @@ from backend.llm.base import (
 CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", flags=re.DOTALL | re.IGNORECASE)
 TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
+FULL_BODY_PATTERNS = (
+    "cuerpo completo",
+    "cuerpo entero",
+    "de pies a cabeza",
+    "pies a cabeza",
+    "full body",
+    "full-body",
+    "full length",
+    "full-length",
+    "head to toe",
+    "head-to-toe",
+    "standing full",
+)
+PORTRAIT_PATTERNS = (
+    *FULL_BODY_PATTERNS,
+    "vertical",
+    "retrato vertical",
+    "9:16",
+    "2:3",
+    "3:4",
+    "portrait orientation",
+)
+LANDSCAPE_PATTERNS = (
+    "panorámica",
+    "panoramica",
+    "horizontal",
+    "paisaje amplio",
+    "widescreen",
+    "landscape",
+    "16:9",
+    "3:2",
+    "21:9",
+)
+
+SPANISH_META_OPENERS = (
+    "generaré",
+    "generare",
+    "voy a generar",
+    "aquí tienes",
+    "aqui tienes",
+    "crea una",
+    "creare una",
+    "crearé una",
+    "imagen de una",
+    "imagen de un",
+    "una imagen de",
+    "un dibujo de",
+    "i will generate",
+    "here is an image",
+    "this image shows",
+)
+SPANISH_STOPWORDS = {
+    "una",
+    "unos",
+    "unas",
+    "para",
+    "sobre",
+    "playa",
+    "chica",
+    "cuerpo",
+    "completo",
+    "muñeco",
+    "muneco",
+    "iluminación",
+    "iluminacion",
+    "fotografía",
+    "fotografia",
+    "piel",
+    "ropa",
+    "realista",
+    "conservando",
+    "manteniendo",
+    "cambia",
+    "transforma",
+}
+PHOTO_REALISM_CUES = (
+    "photograph",
+    "photo",
+    "dslr",
+    "35mm",
+    "50mm",
+    "85mm",
+    "camera",
+    "film",
+    "candid",
+    "documentary",
+    "photorealistic",
+)
+FULL_BODY_ENGLISH_CUES = (
+    "full-body",
+    "full body",
+    "full-length",
+    "full length",
+    "head to toe",
+    "head-to-toe",
+    "entire body",
+    "feet visible",
+    "bare feet",
+    "shoes visible",
+)
+
+
+def detect_framing_intent(user_prompt: str) -> tuple[AspectKind, bool]:
+    """Infer optimal aspect ratio (`square`/`portrait`/`landscape`) and full-body requirement."""
+    lowered = user_prompt.lower()
+    is_full_body = any(p in lowered for p in FULL_BODY_PATTERNS)
+    if is_full_body or any(p in lowered for p in PORTRAIT_PATTERNS):
+        return "portrait", is_full_body
+    if any(p in lowered for p in LANDSCAPE_PATTERNS):
+        return "landscape", False
+    return "square", False
+
+
+def validate_english_visual_prompt(prompt: str) -> str | None:
+    """Return an error reason if `prompt` is non-English or conversational meta-prose."""
+    lowered = prompt.strip().lower()
+    for opener in SPANISH_META_OPENERS:
+        if lowered.startswith(opener):
+            return f"Conversational or Spanish meta-opener detected ('{opener}')."
+
+    tokens = re.findall(r"[a-záéíóúñü]+", lowered)
+    if not tokens:
+        return "Empty prompt."
+
+    spanish_hits = sum(1 for tok in tokens if tok in SPANISH_STOPWORDS)
+    accent_chars = sum(1 for ch in lowered if ch in "áéíóúñü¿¡")
+    if spanish_hits >= 2 or accent_chars >= 2 or (len(tokens) >= 6 and spanish_hits / len(tokens) > 0.14):
+        return (
+            "Prompt appears to be written in Spanish instead of visual English "
+            f"(spanish_hits={spanish_hits}, accents={accent_chars})."
+        )
+    return None
+
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
     """Robustly extract and parse the primary JSON object from an LLM response."""
@@ -33,7 +172,6 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
         candidates.append(match.group(1).strip())
     candidates.append(cleaned)
 
-    # Extract balanced {...} substring as final fallback
     start = cleaned.find("{")
     if start != -1:
         depth = 0
@@ -91,61 +229,87 @@ class PromptTranslator:
         profile: GenerationProfile,
         mode: Literal["t2i", "edit"],
         has_vision: bool,
+        is_full_body: bool,
+        target_width: int,
+        target_height: int,
     ) -> str:
         mode_instructions = (
             "MODE: IMAGE EDIT / TRANSFORMATION (FLUX.1 Kontext Dev with ReferenceLatent).\n"
-            "- Write `positive_prompt` as a direct, clear English editing instruction for FLUX.1 Kontext.\n"
+            "- Write `positive_prompt` as a direct, clear ENGLISH editing instruction for FLUX.1 Kontext.\n"
             "- Explicitly specify BOTH what must change AND what must stay strictly unchanged "
             "(subject identity, pose, lighting, background, proportions).\n"
-            "- Also populate `edit_instruction` with a concise 1-sentence English summary of the exact edit.\n"
+            "- Populate `edit_instruction` with a concise 1-sentence ENGLISH summary of the exact edit.\n"
             + (
                 "- An input image is attached. Inspect it carefully and reference real visible details "
-                "(hair, face, clothing, colors, background, visible defects) instead of guessing.\n"
+                "(hair, face, clothing, colors, background, visible defects).\n"
                 if has_vision
-                else "- An input image will be supplied to ComfyUI, though you cannot see pixels directly; "
-                "rely strictly on the user's description without hallucinating unmentioned elements.\n"
+                else "- An input image will be supplied to ComfyUI; rely strictly on the user's description.\n"
             )
             if mode == "edit"
             else "MODE: TEXT-TO-IMAGE FROM SCRATCH (FLUX.1 Kontext Dev T2I).\n"
-            "- Write `positive_prompt` as a rich, concrete English visual description tailored to FLUX.1.\n"
+            "- Write `positive_prompt` as a concrete, vivid, direct ENGLISH visual description of the scene.\n"
+            "- NEVER start with 'I will generate...', 'Generaré una imagen...', or any Spanish words.\n"
             "- Leave `edit_instruction` as an empty string `\"\"`.\n"
+        )
+
+        full_body_rule = (
+            "\nMANDATORY FULL-BODY FRAMING REQUIREMENT:\n"
+            "- The user explicitly requested FULL BODY ('cuerpo completo').\n"
+            "- You MUST frame the camera far enough back as a vertical full-length head-to-toe shot showing "
+            "the ENTIRE person from the top of the head down to their feet/shoes standing on the ground/sand "
+            "with breathing room above the head and below the feet. Never crop at the waist, hips, or knees.\n"
+            if is_full_body
+            else ""
+        )
+
+        few_shot = (
+            "\nFEW-SHOT EXAMPLES (follow this exact JSON quality and English directness for ANY topic):\n"
+            'Example 1 (User: "un ciclista cuerpo completo en una avenida al atardecer", Profile: realism):\n'
+            '{"positive_prompt":"Candid full-length head-to-toe outdoor photograph of a young cyclist standing '
+            "beside a road bike on a sunlit city avenue at golden hour, entire body from helmet to sneakers "
+            "fully visible inside the vertical frame with breathing room above the head and pavement beneath "
+            "the shoes. Wearing breathable cycling jersey and shorts, authentic sweat-kissed skin texture with "
+            "natural pores, warm directional sunset light casting long real shadows across asphalt. Shot from "
+            '4 meters away on a 35mm full-frame DSLR lens, f/4, unretouched documentary photography, subtle grain.",'
+            '"negative_prompt":"anime, illustration, cgi, plastic doll skin, cropped legs, cut-off feet, close-up, '
+            'deformed hands, extra fingers, watermark",'
+            '"edit_instruction":"",'
+            '"assistant_reply":"Generando fotografía real de cuerpo completo con encuadre vertical.",'
+            '"reasoning":"Encuadre vertical completo con óptica 35mm real y luz natural."}\n'
+            'Example 2 (User: "crea un muñeco de un astronauta moderno", Profile: realism):\n'
+            '{"positive_prompt":"Real studio product photograph of an upright collectible modern astronaut '
+            "character figurine standing on a matte concrete surface. Unmistakable proportions with a sleek "
+            "visor helmet, expressive sculpted details, articulated arms and legs, wearing a contemporary "
+            "streetwear utility jacket and chunky sneakers over the suit. Tactile matte vinyl and fabric "
+            "micro-textures with genuine surface imperfections, shot on 85mm macro DSLR lens, soft directional "
+            'studio key light, natural contact shadow on the tabletop.",'
+            '"negative_prompt":"ambiguous blob, deformed silhouette, blurry, cgi gloss, floating artifacts",'
+            '"edit_instruction":"",'
+            '"assistant_reply":"Generando fotografía de estudio de un muñeco coleccionable con silueta clara.",'
+            '"reasoning":"Silueta coleccionable clara con textura física real y luz de estudio."}\n'
         )
 
         return (
             "You are the Lead Visual Prompt Engineer inside KRONOS STUDIO.\n"
-            "Your ONLY job is to translate the user's request into a strict JSON generation plan "
-            "for ComfyUI running FLUX.1 Kontext Dev (Q4_K_M).\n\n"
+            "Translate the user's request into ONE strict JSON object for ComfyUI running FLUX.1 Kontext Dev.\n"
+            "Be concise and fast: do NOT write lengthy internal thoughts; output ONLY the JSON object immediately.\n\n"
             f"ACTIVE PROFILE: {profile.name} (`{profile.id}`)\n"
-            f"PROFILE GUIDANCE: {profile.system_guidance}\n"
+            f"PROFILE GUIDANCE:\n{profile.system_guidance}\n"
             f"STYLE DIRECTIVES: {profile.style_directives}\n"
-            f"AVOID / NEGATIVE BASELINE: {profile.negative_directives}\n\n"
-            f"{mode_instructions}\n"
-            "CRITICAL RULES FOR FLUX.1 KONTEXT:\n"
-            "1. `positive_prompt` MUST be in crisp, natural English (no keyword spam, no '8k masterpiece').\n"
-            "2. Because FLUX uses distilled guidance rather than strong negative CFG, weave key quality "
-            "safeguards positively into `positive_prompt` (e.g., natural anatomy, crisp focus) AND "
-            "still provide a clean comma-separated English `negative_prompt` for metadata/logging.\n"
-            "3. `assistant_reply` MUST be concise Spanish (1-2 sentences) telling the user what will be "
-            "generated or edited.\n"
-            "4. `reasoning` is a short note explaining visual/technical choices.\n"
-            f"5. Default parameters for this profile: width={profile.defaults.width}, "
-            f"height={profile.defaults.height}, steps={profile.defaults.steps}, "
-            f"guidance={profile.defaults.guidance}. Only adjust width/height if the user requests "
-            "a portrait (e.g. 832x1216) or landscape/cinematic (e.g. 1216x832) framing.\n"
-            "6. Output ONLY a single valid JSON object with NO markdown fences and NO extra text.\n\n"
-            "REQUIRED JSON SCHEMA:\n"
-            "{\n"
-            '  "positive_prompt": "string (English, detailed, ready for FLUX.1 Kontext)",\n'
-            '  "negative_prompt": "string (English comma-separated elements to avoid)",\n'
-            '  "edit_instruction": "string (English imperative edit summary, empty if t2i)",\n'
-            '  "assistant_reply": "string (concise Spanish reply for the user)",\n'
-            '  "reasoning": "string (brief technical/visual reasoning)",\n'
-            '  "width": 1024,\n'
-            '  "height": 1024,\n'
-            '  "steps": 20,\n'
-            '  "guidance": 2.5,\n'
-            '  "seed": null\n'
-            "}"
+            f"AVOID / NEGATIVE BASELINE: {profile.negative_directives}\n"
+            f"TARGET CANVAS: {target_width}x{target_height} (already locked by the engine — do NOT change).\n\n"
+            f"{mode_instructions}"
+            f"{full_body_rule}"
+            f"{few_shot}\n"
+            "CRITICAL OUTPUT RULES:\n"
+            "1. `positive_prompt` MUST be 100% ENGLISH visual description (50–110 words), concrete and specific.\n"
+            "2. Never write Spanish in `positive_prompt` or `negative_prompt`.\n"
+            "3. `assistant_reply` MUST be concise Spanish (1 sentence) describing what will be generated.\n"
+            "4. `reasoning` MUST be 1 short Spanish sentence explaining visual choices.\n"
+            "5. Output ONLY a single valid JSON object with NO markdown fences and NO extra text.\n\n"
+            "REQUIRED JSON KEYS:\n"
+            '{"positive_prompt":"...","negative_prompt":"...","edit_instruction":"...",'
+            '"assistant_reply":"...","reasoning":"..."}'
         )
 
     async def translate(
@@ -158,6 +322,7 @@ class PromptTranslator:
         input_image_path: Path | None = None,
         chat_history: list[dict[str, str]] | None = None,
         param_overrides: dict[str, Any] | None = None,
+        quality_preset: QualityPresetId | str | None = None,
         context_length: int | None = None,
     ) -> PromptPlan:
         """Translate user prompt (+ optional attached image) into a validated PromptPlan."""
@@ -166,7 +331,14 @@ class PromptTranslator:
             raise ValueError("User prompt cannot be empty.")
 
         profile = get_profile(profile_id)
+        preset = get_quality_preset(quality_preset)
         mode: Literal["t2i", "edit"] = "edit" if input_image_path is not None else "t2i"
+        aspect_kind, is_full_body = detect_framing_intent(clean_prompt)
+        default_w, default_h = preset.resolutions[aspect_kind]
+
+        overrides = param_overrides or {}
+        target_w = int(overrides.get("width") or default_w)
+        target_h = int(overrides.get("height") or default_h)
 
         models = await client.list_models()
         model_meta = next((m for m in models if m.id == model_id), None)
@@ -178,24 +350,26 @@ class PromptTranslator:
             profile=profile,
             mode=mode,
             has_vision=has_vision,
+            is_full_body=is_full_body,
+            target_width=target_w,
+            target_height=target_h,
         )
 
         messages: list[ChatMessageInput] = [
             ChatMessageInput(role="system", content=system_prompt)
         ]
 
-        # Include compact recent thread context (up to last 6 turns) for iterative edits
-        for turn in (chat_history or [])[-6:]:
+        # Include compact recent thread context (up to last 4 turns) for iterative refinements
+        for turn in (chat_history or [])[-4:]:
             role = turn.get("role")
             content = (turn.get("content") or "").strip()
             if role in ("user", "assistant") and content:
-                messages.append(ChatMessageInput(role=role, content=content[:1200]))
+                messages.append(ChatMessageInput(role=role, content=content[:800]))
 
         user_instruction = clean_prompt
         if mode == "t2i" and profile.recommended_mode == "edit":
             user_instruction += (
-                "\n[Nota del sistema: no se adjuntó imagen de entrada; genera la imagen desde cero "
-                "aplicando la estética del perfil seleccionado.]"
+                "\n[System note: no reference image attached; generate from scratch applying the profile style.]"
             )
 
         messages.append(
@@ -206,13 +380,16 @@ class PromptTranslator:
             )
         )
 
+        # Native JSON grammar works cleanly on Ollama; LM Studio uses prompt-guided JSON to preserve thinking models
+        use_json_mode = client.provider == "ollama"
+
         response = await client.chat(
             model_id=model_id,
             messages=messages,
-            temperature=0.3,
-            max_tokens=2048,
+            temperature=0.25,
+            max_tokens=900,
             context_length=context_length,
-            json_mode=False,
+            json_mode=use_json_mode,
         )
 
         total_duration_ms = response.duration_ms
@@ -221,42 +398,49 @@ class PromptTranslator:
             return self._validate_plan(
                 raw_obj=raw_obj,
                 profile=profile,
+                preset_id=preset.id,
+                preset_steps=preset.steps,
+                default_width=default_w,
+                default_height=default_h,
                 mode=mode,
+                is_full_body=is_full_body,
                 has_vision=has_vision,
                 client_provider=client.provider,
                 model_id=model_id,
                 llm_duration_ms=total_duration_ms,
                 context_length=response.context_length,
                 llm_reasoning_extra=response.reasoning,
-                param_overrides=param_overrides,
+                param_overrides=overrides,
             )
         except (PromptTranslationError, ValidationError) as first_err:
-            # Single bounded JSON repair pass before failing cleanly
             repair_messages = [
                 ChatMessageInput(
                     role="system",
                     content=(
-                        "Fix the malformed output into ONE strictly valid JSON object matching "
-                        "the required keys: positive_prompt, negative_prompt, edit_instruction, "
-                        "assistant_reply, reasoning, width, height, steps, guidance, seed. "
-                        "Return ONLY valid JSON."
+                        "Fix the previous output into ONE strictly valid JSON object with keys: "
+                        "positive_prompt, negative_prompt, edit_instruction, assistant_reply, reasoning. "
+                        "CRITICAL: `positive_prompt` MUST be a vivid, concrete visual description written "
+                        "100% in ENGLISH (no Spanish words, no 'I will generate' / 'Generaré' meta-text). "
+                        f"Active profile: {profile.name} ({profile.style_directives}). "
+                        "Return ONLY the raw JSON object."
                     ),
                 ),
                 ChatMessageInput(
                     role="user",
                     content=(
-                        f"Validation error: {first_err}\n\n"
-                        f"Malformed output:\n{response.content[:2500]}"
+                        f"Original user request: {clean_prompt}\n"
+                        f"Error to fix: {first_err}\n"
+                        f"Previous output:\n{response.content[:1800]}"
                     ),
                 ),
             ]
             repair_resp = await client.chat(
                 model_id=model_id,
                 messages=repair_messages,
-                temperature=0.1,
-                max_tokens=1536,
+                temperature=0.15,
+                max_tokens=900,
                 context_length=context_length,
-                json_mode=False,
+                json_mode=use_json_mode,
             )
             total_duration_ms += repair_resp.duration_ms
             try:
@@ -264,14 +448,19 @@ class PromptTranslator:
                 return self._validate_plan(
                     raw_obj=repaired_obj,
                     profile=profile,
+                    preset_id=preset.id,
+                    preset_steps=preset.steps,
+                    default_width=default_w,
+                    default_height=default_h,
                     mode=mode,
+                    is_full_body=is_full_body,
                     has_vision=has_vision,
                     client_provider=client.provider,
                     model_id=model_id,
                     llm_duration_ms=total_duration_ms,
                     context_length=repair_resp.context_length or response.context_length,
                     llm_reasoning_extra=response.reasoning,
-                    param_overrides=param_overrides,
+                    param_overrides=overrides,
                 )
             except (PromptTranslationError, ValidationError) as second_err:
                 raise PromptTranslationError(
@@ -283,20 +472,44 @@ class PromptTranslator:
         *,
         raw_obj: dict[str, Any],
         profile: GenerationProfile,
+        preset_id: QualityPresetId,
+        preset_steps: int,
+        default_width: int,
+        default_height: int,
         mode: Literal["t2i", "edit"],
+        is_full_body: bool,
         has_vision: bool,
         client_provider: Literal["lmstudio", "ollama"],
         model_id: str,
         llm_duration_ms: int,
         context_length: int | None,
         llm_reasoning_extra: str,
-        param_overrides: dict[str, Any] | None,
+        param_overrides: dict[str, Any],
     ) -> PromptPlan:
-        overrides = param_overrides or {}
-
         positive = str(raw_obj.get("positive_prompt") or "").strip()
-        if len(positive) < 5:
+        if len(positive) < 12:
             raise PromptTranslationError("Missing or too-short `positive_prompt` in LLM JSON.")
+
+        lang_issue = validate_english_visual_prompt(positive)
+        if lang_issue is not None:
+            raise PromptTranslationError(lang_issue)
+
+        # Deterministic reinforcement for full-body framing and photographic realism
+        lowered_pos = positive.lower()
+        if is_full_body and not any(cue in lowered_pos for cue in FULL_BODY_ENGLISH_CUES):
+            positive = (
+                f"Wide vertical full-length head-to-toe shot with the entire body and feet fully visible "
+                f"inside the frame, {positive}"
+            )
+            lowered_pos = positive.lower()
+
+        if (
+            profile.id == "realism"
+            and mode == "t2i"
+            and profile.realism_anchor
+            and not any(cue in lowered_pos for cue in PHOTO_REALISM_CUES)
+        ):
+            positive = f"{positive.rstrip('.')}. {profile.realism_anchor}"
 
         negative = str(raw_obj.get("negative_prompt") or "").strip() or profile.negative_directives
         edit_instruction = str(raw_obj.get("edit_instruction") or "").strip()
@@ -315,9 +528,10 @@ class PromptTranslator:
 
         reasoning = str(raw_obj.get("reasoning") or "").strip()
         if not reasoning and llm_reasoning_extra:
-            reasoning = llm_reasoning_extra[:600]
+            reasoning = llm_reasoning_extra[:500]
 
-        raw_seed = overrides.get("seed", raw_obj.get("seed"))
+        # Deterministic parameters: NEVER let small LLMs hallucinate 512x512 or 40 steps!
+        raw_seed = param_overrides.get("seed")
         if raw_seed in (None, "", 0, -1):
             seed = _generate_seed()
         else:
@@ -327,15 +541,27 @@ class PromptTranslator:
             except (TypeError, ValueError):
                 seed = _generate_seed()
 
+        default_guidance = (
+            profile.defaults.guidance_edit if mode == "edit" else profile.defaults.guidance_t2i
+        )
+
+        # Respect explicit user overrides; otherwise use deterministic preset + inferred aspect
+        width = param_overrides.get("width") or default_width
+        height = param_overrides.get("height") or default_height
+        steps = param_overrides.get("steps") or (
+            max(preset_steps, profile.defaults.steps) if mode == "edit" else preset_steps
+        )
+        guidance = param_overrides.get("guidance") or default_guidance
+
         params = GenerationParams(
-            width=overrides.get("width", raw_obj.get("width") or profile.defaults.width),
-            height=overrides.get("height", raw_obj.get("height") or profile.defaults.height),
-            steps=overrides.get("steps", raw_obj.get("steps") or profile.defaults.steps),
-            guidance=overrides.get("guidance", raw_obj.get("guidance") or profile.defaults.guidance),
+            width=width,
+            height=height,
+            steps=steps,
+            guidance=guidance,
             seed=seed,
-            sampler_name=str(overrides.get("sampler_name") or profile.defaults.sampler_name),
-            scheduler=str(overrides.get("scheduler") or profile.defaults.scheduler),
-            denoise=float(overrides.get("denoise") or profile.defaults.denoise),
+            sampler_name=str(param_overrides.get("sampler_name") or profile.defaults.sampler_name),
+            scheduler=str(param_overrides.get("scheduler") or profile.defaults.scheduler),
+            denoise=float(param_overrides.get("denoise") or profile.defaults.denoise),
         )
 
         return PromptPlan(
@@ -345,7 +571,7 @@ class PromptTranslator:
             negative_prompt=negative,
             edit_instruction=edit_instruction,
             assistant_reply=assistant_reply,
-            reasoning=reasoning,
+            reasoning=reasoning or f"Preset '{preset_id}' ({params.width}x{params.height}, {params.steps} pasos).",
             params=params,
             used_vision=has_vision,
             brain_provider=client_provider,
