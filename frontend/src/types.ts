@@ -9,6 +9,7 @@ export interface QualityPreset {
   resolutions: {
     square: [number, number];
     portrait: [number, number];
+    full_body?: [number, number];
     landscape: [number, number];
   };
 }

@@ -28,6 +28,63 @@ from backend.llm.lmstudio_client import LMStudioClient
 from backend.llm.ollama_client import OllamaClient
 from backend.llm.prompt_translator import PromptTranslator
 
+FOLLOWUP_PREFIXES = (
+    "ahora",
+    "cambia",
+    "cámbia",
+    "ponle",
+    "quítale",
+    "quitale",
+    "hazlo",
+    "hazla",
+    "haz que",
+    "mejora",
+    "corrige",
+    "arregla",
+    "más ",
+    "mas ",
+    "menos ",
+    "pero ",
+    "agrega",
+    "añade",
+    "anade",
+    "sin ",
+    "le falta",
+    "repítelo",
+    "repitelo",
+    "intenta de nuevo",
+    "otra versión",
+    "otra version",
+    "same ",
+    "now ",
+    "change ",
+    "make it",
+    "fix ",
+)
+FOLLOWUP_REFERENCES = (
+    "el mismo",
+    "la misma",
+    "esta imagen",
+    "la imagen anterior",
+    "la anterior",
+    "ese fondo",
+    "esa escena",
+    "ese personaje",
+    "su ropa",
+    "su cara",
+    "sus manos",
+    "previous image",
+    "same scene",
+)
+
+
+def is_followup_refinement(user_prompt: str) -> bool:
+    """Return True only when a T2I prompt explicitly refines or continues a prior turn."""
+    lowered = user_prompt.strip().lower()
+    if any(lowered.startswith(prefix) for prefix in FOLLOWUP_PREFIXES):
+        return True
+    return any(ref in lowered for ref in FOLLOWUP_REFERENCES)
+
 
 class OrchestrationResult(BaseModel):
     """Hydrated end-to-end output returned upon generation completion."""
@@ -188,11 +245,18 @@ class KronosOrchestrator:
             profile_id=active_profile,
         )
 
-        # Fetch recent history BEFORE appending the new user turn
-        prior_messages = [
-            {"role": m["role"], "content": m["content"]}
-            for m in self.repo.list_messages(chat_id)[-6:]
-        ]
+        mode: Literal["t2i", "edit"] = "edit" if input_image_path is not None else "t2i"
+
+        # Pass prior chat history only for edits or explicit follow-up refinements so fresh T2I scenes stay clean
+        include_history = (mode == "edit") or is_followup_refinement(user_prompt)
+        prior_messages = (
+            [
+                {"role": m["role"], "content": m["content"]}
+                for m in self.repo.list_messages(chat_id)[-4:]
+            ]
+            if include_history
+            else []
+        )
 
         user_msg = self.repo.add_message(
             chat_id=chat_id,
@@ -200,7 +264,6 @@ class KronosOrchestrator:
             content=user_prompt.strip(),
             input_asset_id=input_asset_id,
         )
-        mode: Literal["t2i", "edit"] = "edit" if input_image_path is not None else "t2i"
         generation = self.repo.create_generation(
             chat_id=chat_id,
             user_message_id=user_msg["id"],

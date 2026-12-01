@@ -117,26 +117,42 @@ PHOTO_REALISM_CUES = (
     "documentary",
     "photorealistic",
 )
-FULL_BODY_ENGLISH_CUES = (
-    "full-body",
-    "full body",
+FULL_BODY_FRONT_CUES = (
+    "wide-angle",
+    "wide angle",
+    "wide full-length",
+    "distant full-length",
     "full-length",
     "full length",
-    "head to toe",
+    "full-body",
+    "full body",
     "head-to-toe",
-    "entire body",
-    "feet visible",
-    "bare feet",
-    "shoes visible",
+    "head to toe",
+)
+FLOOR_FEET_CUES = (
+    "feet",
+    "foot",
+    "barefoot",
+    "shoes",
+    "sneakers",
+    "boots",
+    "heels",
+    "sandals",
+    "floor",
+    "ground",
+    "pavement",
+    "sand",
 )
 
 
 def detect_framing_intent(user_prompt: str) -> tuple[AspectKind, bool]:
-    """Infer optimal aspect ratio (`square`/`portrait`/`landscape`) and full-body requirement."""
+    """Infer optimal aspect ratio (`square`/`portrait`/`full_body`/`landscape`) and full-body flag."""
     lowered = user_prompt.lower()
     is_full_body = any(p in lowered for p in FULL_BODY_PATTERNS)
-    if is_full_body or any(p in lowered for p in PORTRAIT_PATTERNS):
-        return "portrait", is_full_body
+    if is_full_body:
+        return "full_body", True
+    if any(p in lowered for p in PORTRAIT_PATTERNS):
+        return "portrait", False
     if any(p in lowered for p in LANDSCAPE_PATTERNS):
         return "landscape", False
     return "square", False
@@ -253,40 +269,24 @@ class PromptTranslator:
         )
 
         full_body_rule = (
-            "\nMANDATORY FULL-BODY FRAMING REQUIREMENT:\n"
+            "\nMANDATORY FULL-BODY FRAMING REQUIREMENT (9:16 TALL CANVAS):\n"
             "- The user explicitly requested FULL BODY ('cuerpo completo').\n"
-            "- You MUST frame the camera far enough back as a vertical full-length head-to-toe shot showing "
-            "the ENTIRE person from the top of the head down to their feet/shoes standing on the ground/sand "
-            "with breathing room above the head and below the feet. Never crop at the waist, hips, or knees.\n"
+            "- START `positive_prompt` immediately with a wide-angle distant full-length framing "
+            "(e.g. 'Wide-angle 24mm distant full-length photograph showing the entire standing figure "
+            "from head to feet...') so CLIP-L prioritizes the wide composition first.\n"
+            "- Explicitly describe the subject's feet/footwear resting on the visible floor or ground "
+            "near the bottom edge of the frame, with ceiling/sky margin above the head.\n"
             if is_full_body
             else ""
         )
 
-        few_shot = (
-            "\nFEW-SHOT EXAMPLES (follow this exact JSON quality and English directness for ANY topic):\n"
-            'Example 1 (User: "un ciclista cuerpo completo en una avenida al atardecer", Profile: realism):\n'
-            '{"positive_prompt":"Candid full-length head-to-toe outdoor photograph of a young cyclist standing '
-            "beside a road bike on a sunlit city avenue at golden hour, entire body from helmet to sneakers "
-            "fully visible inside the vertical frame with breathing room above the head and pavement beneath "
-            "the shoes. Wearing breathable cycling jersey and shorts, authentic sweat-kissed skin texture with "
-            "natural pores, warm directional sunset light casting long real shadows across asphalt. Shot from "
-            '4 meters away on a 35mm full-frame DSLR lens, f/4, unretouched documentary photography, subtle grain.",'
-            '"negative_prompt":"anime, illustration, cgi, plastic doll skin, cropped legs, cut-off feet, close-up, '
-            'deformed hands, extra fingers, watermark",'
-            '"edit_instruction":"",'
-            '"assistant_reply":"Generando fotografía real de cuerpo completo con encuadre vertical.",'
-            '"reasoning":"Encuadre vertical completo con óptica 35mm real y luz natural."}\n'
-            'Example 2 (User: "crea un muñeco de un astronauta moderno", Profile: realism):\n'
-            '{"positive_prompt":"Real studio product photograph of an upright collectible modern astronaut '
-            "character figurine standing on a matte concrete surface. Unmistakable proportions with a sleek "
-            "visor helmet, expressive sculpted details, articulated arms and legs, wearing a contemporary "
-            "streetwear utility jacket and chunky sneakers over the suit. Tactile matte vinyl and fabric "
-            "micro-textures with genuine surface imperfections, shot on 85mm macro DSLR lens, soft directional "
-            'studio key light, natural contact shadow on the tabletop.",'
-            '"negative_prompt":"ambiguous blob, deformed silhouette, blurry, cgi gloss, floating artifacts",'
-            '"edit_instruction":"",'
-            '"assistant_reply":"Generando fotografía de estudio de un muñeco coleccionable con silueta clara.",'
-            '"reasoning":"Silueta coleccionable clara con textura física real y luz de estudio."}\n'
+        format_contract = (
+            "\nPOSITIVE PHRASING & SCENE FIDELITY RULES:\n"
+            "- Describe ONLY what IS visibly present in the scene. Avoid negated phrases like "
+            "'wearing no...', 'without...', or 'no hat' in `positive_prompt` (CLIP attends to negated nouns).\n"
+            "- Match environment, lighting, and camera lens strictly to the user's request — never invent "
+            "outdoor sunlight indoors or repeat unrelated stock phrasing.\n"
+            "- Keep `positive_prompt` concrete and visual (50–100 words, 100% English).\n"
         )
 
         return (
@@ -300,16 +300,17 @@ class PromptTranslator:
             f"TARGET CANVAS: {target_width}x{target_height} (already locked by the engine — do NOT change).\n\n"
             f"{mode_instructions}"
             f"{full_body_rule}"
-            f"{few_shot}\n"
+            f"{format_contract}\n"
             "CRITICAL OUTPUT RULES:\n"
-            "1. `positive_prompt` MUST be 100% ENGLISH visual description (50–110 words), concrete and specific.\n"
-            "2. Never write Spanish in `positive_prompt` or `negative_prompt`.\n"
+            "1. `positive_prompt` MUST be 100% ENGLISH visual description — never Spanish, never 'I will generate'.\n"
+            "2. `negative_prompt` MUST be comma-separated ENGLISH artifacts to avoid.\n"
             "3. `assistant_reply` MUST be concise Spanish (1 sentence) describing what will be generated.\n"
             "4. `reasoning` MUST be 1 short Spanish sentence explaining visual choices.\n"
             "5. Output ONLY a single valid JSON object with NO markdown fences and NO extra text.\n\n"
-            "REQUIRED JSON KEYS:\n"
-            '{"positive_prompt":"...","negative_prompt":"...","edit_instruction":"...",'
-            '"assistant_reply":"...","reasoning":"..."}'
+            "REQUIRED JSON FORMAT:\n"
+            '{"positive_prompt":"<direct English visual description>","negative_prompt":"<English avoid list>",'
+            '"edit_instruction":"<English edit summary or empty string>","assistant_reply":"<1 Spanish sentence>",'
+            '"reasoning":"<1 short Spanish sentence>"}'
         )
 
     async def translate(
@@ -494,13 +495,22 @@ class PromptTranslator:
         if lang_issue is not None:
             raise PromptTranslationError(lang_issue)
 
-        # Deterministic reinforcement for full-body framing and photographic realism
+        # Deterministic reinforcement for full-body framing (front-loaded for CLIP-L) and photographic realism
         lowered_pos = positive.lower()
-        if is_full_body and not any(cue in lowered_pos for cue in FULL_BODY_ENGLISH_CUES):
-            positive = (
-                f"Wide vertical full-length head-to-toe shot with the entire body and feet fully visible "
-                f"inside the frame, {positive}"
-            )
+        first_chunk = " ".join(lowered_pos.split()[:22])
+        if is_full_body:
+            has_front_wide = any(cue in first_chunk for cue in FULL_BODY_FRONT_CUES)
+            has_floor_feet = any(cue in lowered_pos for cue in FLOOR_FEET_CUES)
+            if not has_front_wide:
+                positive = (
+                    "Wide-angle 24mm distant full-length head-to-toe shot showing the entire standing "
+                    f"figure with feet firmly planted on the visible floor near the bottom edge, {positive}"
+                )
+            elif not has_floor_feet:
+                positive = (
+                    f"{positive.rstrip('.')}. Full standing body framed from head to feet resting on the "
+                    "visible floor near the bottom of the 9:16 vertical frame."
+                )
             lowered_pos = positive.lower()
 
         if (

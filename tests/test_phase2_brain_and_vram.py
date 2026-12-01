@@ -320,13 +320,14 @@ async def test_vram_manager_raises_when_memory_thresholds_not_met(
 
 
 async def test_rejects_spanish_meta_prompt_and_enforces_portrait_full_body() -> None:
-    assert detect_framing_intent("una chica asiatica cuerpo completo en una playa") == ("portrait", True)
+    assert detect_framing_intent("una chica asiatica cuerpo completo en una playa") == ("full_body", True)
+    assert detect_framing_intent("retrato vertical 9:16 de un músico") == ("portrait", False)
     assert detect_framing_intent("paisaje amplio horizontal 16:9 al amanecer") == ("landscape", False)
     assert validate_english_visual_prompt(
         "Generaré una imagen de una joven asiática de cuerpo completo en una playa."
     ) is not None
     assert validate_english_visual_prompt(
-        "Candid full-length photograph of a young East Asian woman standing barefoot on wet beach sand."
+        "Wide-angle distant full-length photograph of a young East Asian woman standing barefoot on sand."
     ) is None
 
     fake = FakeLLMClient(
@@ -336,7 +337,7 @@ async def test_rejects_spanish_meta_prompt_and_enforces_portrait_full_body() -> 
                 '{"positive_prompt": "Generaré una imagen de una joven asiática de cuerpo completo en una playa.", '
                 '"width": 512, "height": 512, "steps": 40}'
             ),
-            # Repair pass returns valid English without explicit full-body or DSLR cue -> translator reinforces both
+            # Repair pass returns valid English without front-loaded wide framing or DSLR cue
             (
                 '{"positive_prompt": "A young East Asian woman standing on sunny golden beach sand near ocean waves.", '
                 '"negative_prompt": "anime, cartoon, cropped legs", '
@@ -356,12 +357,38 @@ async def test_rejects_spanish_meta_prompt_and_enforces_portrait_full_body() -> 
     )
 
     assert len(fake.calls) == 2  # rejected Spanish pass 1 and repaired cleanly
-    assert plan.params.width == 768
-    assert plan.params.height == 1152  # vertical portrait auto-selected, NOT 512x512
+    assert plan.params.width == 704
+    assert plan.params.height == 1280  # 9:16 full_body canvas, NOT 512x512 or 2:3
     assert plan.params.steps == 16  # preset enforced, NOT hallucinated 40
     assert plan.params.guidance == 3.3  # realism T2I guidance
-    assert "head-to-toe" in plan.positive_prompt.lower()
+    assert plan.positive_prompt.lower().startswith("wide-angle 24mm distant full-length")
+    assert "feet" in plan.positive_prompt.lower()
     assert "dslr photograph" in plan.positive_prompt.lower()
+    # Ensure few-shot clichés were removed from system prompt
+    sys_text = fake.calls[0][0].content.lower()
+    assert "sweat-kissed" not in sys_text
+    assert "4 meters away" not in sys_text
+
+    # Verify quality preset maps full_body to 768x1344
+    fake_q = FakeLLMClient(
+        responses=[
+            (
+                '{"positive_prompt": "Wide-angle 24mm distant full-length DSLR photograph of an architect standing '
+                'inside a bright modern studio with sneakers resting on the polished concrete floor.", '
+                '"negative_prompt": "cropped legs", "edit_instruction": "", '
+                '"assistant_reply": "Generando retrato de cuerpo completo.", "reasoning": "Encuadre 9:16."}'
+            )
+        ]
+    )
+    plan_q = await translator.translate(
+        client=fake_q,
+        model_id="mock-vlm",
+        user_prompt="una arquitecta cuerpo completo en un estudio moderno",
+        profile_id="realism",
+        quality_preset="quality",
+    )
+    assert (plan_q.params.width, plan_q.params.height) == (768, 1344)
+    assert plan_q.params.steps == 24
 
 
 async def _async_return(val: Any) -> Any:

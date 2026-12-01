@@ -11,7 +11,7 @@ import pytest
 from PIL import Image
 
 from backend.config import Settings
-from backend.core.orchestrator import KronosOrchestrator
+from backend.core.orchestrator import KronosOrchestrator, is_followup_refinement
 from backend.core.vram_manager import (
     GpuTelemetry,
     MemoryReleaseResult,
@@ -44,6 +44,9 @@ from backend.llm import (
 class StubLLM(BaseLLMClient):
     provider = "lmstudio"
 
+    def __init__(self) -> None:
+        self.received_messages: list[list[ChatMessageInput]] = []
+
     async def health(self) -> LLMHealthStatus:
         return LLMHealthStatus(provider="lmstudio", online=True, base_url="http://stub")
 
@@ -74,6 +77,7 @@ class StubLLM(BaseLLMClient):
         context_length: int | None = None,
         json_mode: bool = False,
     ) -> LLMResponse:
+        self.received_messages.append(messages)
         has_img = any(m.image_path is not None for m in messages)
         if has_img:
             body = (
@@ -377,3 +381,39 @@ async def test_orchestrator_cancellation_cleans_up_state(tmp_path: Path) -> None
     assert thread is not None
     assert thread["generations"][0]["status"] == "cancelled"
     assert vram.owner == "idle"
+
+
+async def test_orchestrator_selective_t2i_history_prevents_scene_bleed(tmp_path: Path) -> None:
+    assert is_followup_refinement("una arquitecta cuerpo completo en un estudio") is False
+    assert is_followup_refinement("ahora cambia la chaqueta a color azul") is True
+    assert is_followup_refinement("mejora la iluminación de la imagen anterior") is True
+
+    settings = Settings(kronos_data_dir=tmp_path / "data_hist")
+    settings.ensure_data_dirs()
+    db = Database(settings.db_path)
+    db.initialize()
+    repo = KronosRepository(db)
+
+    llm = StubLLM()
+    orch = KronosOrchestrator(
+        repository=repo,
+        settings=settings,
+        vram_manager=StubVRAMManager(settings),
+        lmstudio_client=llm,
+        image_engine=StubImageEngine(),
+    )
+    chat = repo.create_chat(title="Historial selectivo", brain_provider="lmstudio", brain_model="stub-vlm")
+
+    # Turn 1: standalone T2I
+    await orch.run_generation(chat_id=chat["id"], user_prompt="un gato en un cuarto de informática")
+    assert len(llm.received_messages[-1]) == 2  # system + user only
+
+    # Turn 2: fresh unrelated T2I must NOT inherit "cuarto de informática"
+    await orch.run_generation(chat_id=chat["id"], user_prompt="un zorro rojo en bosque otoñal")
+    assert len(llm.received_messages[-1]) == 2
+    assert all("informática" not in m.content for m in llm.received_messages[-1])
+
+    # Turn 3: explicit follow-up refinement MUST include prior context
+    await orch.run_generation(chat_id=chat["id"], user_prompt="ahora hazlo de noche bajo lluvia")
+    assert len(llm.received_messages[-1]) > 2
+

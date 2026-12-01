@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 QualityPresetId = Literal["fast", "balanced", "quality"]
-AspectKind = Literal["square", "portrait", "landscape"]
+AspectKind = Literal["square", "portrait", "full_body", "landscape"]
 
 
 class QualityPreset(BaseModel):
@@ -27,6 +27,7 @@ QUALITY_PRESETS: dict[QualityPresetId, QualityPreset] = {
         resolutions={
             "square": (896, 896),
             "portrait": (768, 1152),
+            "full_body": (704, 1280),
             "landscape": (1152, 768),
         },
     ),
@@ -38,6 +39,7 @@ QUALITY_PRESETS: dict[QualityPresetId, QualityPreset] = {
         resolutions={
             "square": (1024, 1024),
             "portrait": (832, 1216),
+            "full_body": (704, 1280),
             "landscape": (1216, 832),
         },
     ),
@@ -49,6 +51,7 @@ QUALITY_PRESETS: dict[QualityPresetId, QualityPreset] = {
         resolutions={
             "square": (1024, 1024),
             "portrait": (896, 1280),
+            "full_body": (768, 1344),
             "landscape": (1280, 896),
         },
     ),
