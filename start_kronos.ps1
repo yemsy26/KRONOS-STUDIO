@@ -44,6 +44,25 @@ if (-not $Dev) {
 }
 
 $Url = "http://${BindHost}:${Port}"
+$ShouldOpenBrowser = $OpenBrowser -and ($env:KRONOS_NO_BROWSER -ne "1")
+
+# Check if KRONOS STUDIO is already running on target port
+$alreadyUp = $false
+try {
+    $resp = Invoke-WebRequest -Uri "$Url/api/system/telemetry" -TimeoutSec 2 -UseBasicParsing
+    if ($resp.StatusCode -eq 200) { $alreadyUp = $true }
+} catch {
+    $alreadyUp = $false
+}
+
+if ($alreadyUp) {
+    Write-Host "[KRONOS] KRONOS STUDIO ya esta activo en $Url" -ForegroundColor Green
+    if ($ShouldOpenBrowser) {
+        Start-Process $Url
+    }
+    exit 0
+}
+
 Write-Host ""
 Write-Host "==========================================================" -ForegroundColor DarkYellow
 Write-Host "  KRONOS STUDIO (V1) · Local Image Studio" -ForegroundColor Yellow
@@ -53,8 +72,20 @@ Write-Host "  Brains  : LM Studio (ctx 8192) / Ollama (keep_alive 0)" -Foregroun
 Write-Host "==========================================================" -ForegroundColor DarkYellow
 Write-Host ""
 
-if ($OpenBrowser) {
-    Start-Process $Url
+if ($ShouldOpenBrowser) {
+    Start-Job -ArgumentList $Url -ScriptBlock {
+        param($TargetUrl)
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Milliseconds 500
+            try {
+                $r = Invoke-WebRequest -Uri "$TargetUrl/api/system/telemetry" -TimeoutSec 2 -UseBasicParsing
+                if ($r.StatusCode -eq 200) {
+                    Start-Process $TargetUrl
+                    break
+                }
+            } catch {}
+        }
+    } | Out-Null
 }
 
 if ($Dev) {
