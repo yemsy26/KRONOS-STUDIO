@@ -295,8 +295,8 @@ class VRAMManager:
             warnings=warnings,
         )
 
-    async def release_comfyui(self) -> MemoryReleaseResult:
-        """Ask ComfyUI to unload models and free cached VRAM via `POST /free`."""
+    async def release_comfyui(self, *, free_memory: bool = True) -> MemoryReleaseResult:
+        """Ask ComfyUI to unload GPU VRAM models and optionally purge CPU RAM cache via `POST /free`."""
         t0 = time.perf_counter()
         before = await self.get_snapshot()
         warnings: list[str] = []
@@ -306,7 +306,7 @@ class VRAMManager:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.post(
                     url,
-                    json={"unload_models": True, "free_memory": True},
+                    json={"unload_models": True, "free_memory": free_memory},
                 )
                 resp.raise_for_status()
             # Poll briefly so async CUDA allocator release reflects accurately in telemetry
@@ -324,6 +324,7 @@ class VRAMManager:
                 before=before,
                 after=after,
                 details={
+                    "free_memory": free_memory,
                     "vram_freed_mb": max(0, before.gpu.vram_used_mb - after.gpu.vram_used_mb),
                 },
             )
@@ -358,8 +359,13 @@ class VRAMManager:
     async def prepare_for_llm(
         self, provider: Literal["lmstudio", "ollama"]
     ) -> dict[str, Any]:
-        """Ensure ComfyUI and the opposing LLM backend are unloaded before LLM inference."""
-        comfy_res = await self.release_comfyui()
+        """Ensure ComfyUI VRAM and opposing LLM are unloaded before inference.
+
+        Uses full CPU RAM purge (`free_memory=True`) before 18 GB LM Studio models,
+        while preserving warm OS/ComfyUI node cache (`free_memory=False`) for light Ollama models.
+        """
+        purge_ram = provider == "lmstudio"
+        comfy_res = await self.release_comfyui(free_memory=purge_ram)
         other_res = (
             await self.release_ollama()
             if provider == "lmstudio"

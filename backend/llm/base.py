@@ -74,8 +74,10 @@ class GenerationParams(BaseModel):
     guidance: float = Field(default=2.5, ge=1.0, le=12.0)
     seed: int = Field(default=0, ge=0, le=9_007_199_254_740_991)
     sampler_name: str = "euler"
-    scheduler: str = "simple"
+    scheduler: str = "beta"
     denoise: float = Field(default=1.0, ge=0.1, le=1.0)
+    pag_scale: float = Field(default=0.0, ge=0.0, le=10.0)
+    hires_polish: bool = False
 
     @field_validator("width", "height", mode="before")
     @classmethod
@@ -122,12 +124,21 @@ class PromptPlan(BaseModel):
 
 
 def strip_thinking_tags(text: str) -> tuple[str, str]:
-    """Separate `<think>...</think>` blocks from the visible answer text."""
+    """Separate `<think>...</think>` blocks (including unclosed ones) from visible output."""
     thoughts = [
         m.group(0).replace("<think>", "").replace("</think>", "").strip()
         for m in THINK_BLOCK_RE.finditer(text)
     ]
     cleaned = THINK_BLOCK_RE.sub("", text).strip()
+    # Handle truncated/unclosed `<think>` tags safely when reasoning models hit token caps
+    lower = cleaned.lower()
+    if "<think>" in lower and "</think>" not in lower:
+        idx = lower.find("<think>")
+        before = cleaned[:idx].strip()
+        thought_tail = cleaned[idx + len("<think>") :].strip()
+        if thought_tail:
+            thoughts.append(thought_tail)
+        cleaned = before
     return cleaned, "\n".join(t for t in thoughts if t)
 
 

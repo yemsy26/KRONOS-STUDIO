@@ -16,6 +16,7 @@ from backend.core.profiles import (
     QualityPresetId,
     get_profile,
     get_quality_preset,
+    get_sdxl_recipe,
     resolve_preset_resolution,
 )
 from backend.llm.base import (
@@ -28,11 +29,15 @@ from backend.llm.base import (
     strip_thinking_tags,
 )
 
-SDXL_PRESET_STEPS: dict[QualityPresetId, int] = {
-    "fast": 20,
-    "balanced": 26,
-    "quality": 32,
-}
+SDXL_UNIVERSAL_NEGATIVE_GUARDS = (
+    "lowres",
+    "bad anatomy",
+    "deformed hands",
+    "extra fingers",
+    "watermark",
+    "signature",
+    "jpeg artifacts",
+)
 SDXL_FULL_BODY_NEGATIVE_GUARDS = (
     "cropped head",
     "headless",
@@ -356,12 +361,23 @@ class PromptTranslator:
                 "- An input image is attached. Inspect it carefully and reference real visible details "
                 "(hair, face, clothing, colors, background, visible defects).\n"
                 if has_vision
-                else "- An input image will be supplied to ComfyUI; rely strictly on the user's description.\n"
+                else "- CRITICAL (NO-VISION EDIT MODE): You CANNOT see the attached input image. "
+                "NEVER invent, guess, or hallucinate new outfits, hair colors, locations, or backgrounds "
+                "that the user did not mention! Write a strictly conservative surgical edit instruction "
+                "saying: 'Preserve the exact subject, face, clothing, pose, lighting, and background of the "
+                "reference image unchanged, while applying ONLY the user's requested improvement/change.'\n"
             )
             if mode == "edit"
             else f"MODE: TEXT-TO-IMAGE FROM SCRATCH ({engine_label} T2I).\n"
             "- Write `positive_prompt` as a concrete, vivid, direct ENGLISH visual description of the scene.\n"
-            "- NEVER start with 'I will generate...', 'Generaré una imagen...', or any Spanish words.\n"
+            + (
+                "- SDXL CLIP OPTIMIZATION: Front-load the most critical visual tokens (subject, posture, "
+                "framing, clothing/materials, lighting, lens) concisely inside the first 65 words, and craft "
+                "a rich profile-aligned `negative_prompt` (SDXL actively uses it via CFG).\n"
+                if image_engine == "sdxl_checkpoint"
+                else ""
+            )
+            + "- NEVER start with 'I will generate...', 'Generaré una imagen...', or any Spanish words.\n"
             "- Leave `edit_instruction` as an empty string `\"\"`.\n"
         )
 
@@ -503,14 +519,15 @@ class PromptTranslator:
             )
         )
 
-        # Native JSON grammar works cleanly on Ollama; LM Studio uses prompt-guided JSON to preserve thinking models
+        # Native JSON grammar works cleanly on Ollama; LM Studio thinking models need generous token budget
         use_json_mode = client.provider == "ollama"
+        token_budget = 2048 if client.provider == "lmstudio" else 900
 
         response = await client.chat(
             model_id=model_id,
             messages=messages,
-            temperature=0.25,
-            max_tokens=900,
+            temperature=0.35,
+            max_tokens=token_budget,
             context_length=context_length,
             json_mode=use_json_mode,
         )
@@ -543,10 +560,10 @@ class PromptTranslator:
                 ChatMessageInput(
                     role="system",
                     content=(
-                        "Fix the previous output into ONE strictly valid JSON object with keys: "
+                        "Generate ONE fresh, concise, strictly valid JSON object with keys: "
                         "positive_prompt, negative_prompt, edit_instruction, assistant_reply, reasoning. "
-                        "CRITICAL: `positive_prompt` MUST be a vivid, concrete visual description written "
-                        "100% in ENGLISH (no Spanish words, no 'I will generate' / 'Generaré' meta-text). "
+                        "CRITICAL: `positive_prompt` MUST be 50-90 words, vivid, concrete, non-repetitive, "
+                        "100% ENGLISH visual description (no Spanish words, no 'I will generate' / 'Generaré'). "
                         f"Active profile: {profile.name} ({profile.style_directives}). "
                         "Return ONLY the raw JSON object."
                     ),
@@ -555,16 +572,16 @@ class PromptTranslator:
                     role="user",
                     content=(
                         f"Original user request: {clean_prompt}\n"
-                        f"Error to fix: {first_err}\n"
-                        f"Previous output:\n{response.content[:1800]}"
+                        f"Previous attempt error: {first_err}\n"
+                        f"Snippet of previous attempt (do NOT repeat loops): {response.content[:350]}"
                     ),
                 ),
             ]
             repair_resp = await client.chat(
                 model_id=model_id,
                 messages=repair_messages,
-                temperature=0.15,
-                max_tokens=900,
+                temperature=0.3,
+                max_tokens=token_budget,
                 context_length=context_length,
                 json_mode=use_json_mode,
             )
@@ -670,7 +687,10 @@ class PromptTranslator:
         negative = str(raw_obj.get("negative_prompt") or "").strip() or profile.negative_directives
         if image_engine == "sdxl_checkpoint":
             neg_lower = negative.lower()
-            extras = [g for g in SDXL_FULL_BODY_NEGATIVE_GUARDS if g not in neg_lower]
+            guards = list(SDXL_UNIVERSAL_NEGATIVE_GUARDS)
+            if is_full_body:
+                guards.extend(SDXL_FULL_BODY_NEGATIVE_GUARDS)
+            extras = [g for g in guards if g not in neg_lower]
             if extras:
                 negative = f"{negative.rstrip(', ')}, {', '.join(extras)}"
         edit_instruction = str(raw_obj.get("edit_instruction") or "").strip()
@@ -711,11 +731,14 @@ class PromptTranslator:
                 seed = _generate_seed()
 
         if is_sdxl:
-            default_guidance = 5.5
-            default_steps = SDXL_PRESET_STEPS.get(preset_id, 24)
-            default_sampler = "dpmpp_2m"
-            default_scheduler = "karras"
-            default_denoise = 0.65 if mode == "edit" else 1.0
+            sdxl_recipe = get_sdxl_recipe(preset_id)
+            default_guidance = sdxl_recipe.cfg
+            default_steps = sdxl_recipe.steps
+            default_sampler = sdxl_recipe.sampler_name
+            default_scheduler = sdxl_recipe.scheduler
+            default_denoise = profile.defaults.sdxl_img2img_denoise if mode == "edit" else 1.0
+            default_pag_scale = sdxl_recipe.pag_scale
+            default_hires_polish = sdxl_recipe.hires_polish if mode == "t2i" else False
         else:
             default_guidance = (
                 profile.defaults.guidance_edit if mode == "edit" else profile.defaults.guidance_t2i
@@ -724,6 +747,8 @@ class PromptTranslator:
             default_sampler = profile.defaults.sampler_name
             default_scheduler = profile.defaults.scheduler
             default_denoise = profile.defaults.denoise
+            default_pag_scale = 0.0
+            default_hires_polish = False
 
         # Respect explicit user overrides; otherwise use deterministic preset + inferred aspect
         width = param_overrides.get("width") or default_width
@@ -740,6 +765,8 @@ class PromptTranslator:
             sampler_name=str(param_overrides.get("sampler_name") or default_sampler),
             scheduler=str(param_overrides.get("scheduler") or default_scheduler),
             denoise=float(param_overrides.get("denoise") or default_denoise),
+            pag_scale=float(param_overrides.get("pag_scale", default_pag_scale)),
+            hires_polish=bool(param_overrides.get("hires_polish", default_hires_polish)),
         )
 
         return PromptPlan(

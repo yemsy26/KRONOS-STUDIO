@@ -360,7 +360,8 @@ async def test_rejects_spanish_meta_prompt_and_enforces_portrait_full_body() -> 
     assert len(fake.calls) == 2  # rejected Spanish pass 1 and repaired cleanly
     assert plan.params.width == 704
     assert plan.params.height == 1280  # 9:16 full_body canvas for FLUX.1 Kontext
-    assert plan.params.steps == 16  # preset enforced, NOT hallucinated 40
+    assert plan.params.steps == 14  # fast FLUX preset enforced, NOT hallucinated 40
+    assert plan.params.scheduler == "beta"
     assert plan.params.guidance == 3.3  # realism T2I guidance
     assert plan.positive_prompt.lower().startswith("distant wide full-body shot, full head")
     assert "ample headroom" in plan.positive_prompt.lower()
@@ -390,7 +391,7 @@ async def test_rejects_spanish_meta_prompt_and_enforces_portrait_full_body() -> 
         quality_preset="quality",
     )
     assert (plan_q.params.width, plan_q.params.height) == (768, 1344)
-    assert plan_q.params.steps == 24
+    assert plan_q.params.steps == 26
 
 
 async def test_full_body_posture_coherence_for_lying_and_seated() -> None:
@@ -507,7 +508,80 @@ async def test_full_body_posture_coherence_for_lying_and_seated() -> None:
         quality_preset="quality",
     )
     assert (plan_sdxl_qual.params.width, plan_sdxl_qual.params.height) == (896, 1280)
-    assert plan_sdxl_qual.params.steps == 32
+    assert plan_sdxl_qual.params.steps == 30
+    assert plan_sdxl_qual.params.sampler_name == "dpmpp_2m_sde_gpu"
+    assert plan_sdxl_qual.params.pag_scale == 2.5
+    assert plan_sdxl_qual.params.hires_polish is True
+
+
+async def test_sdxl_scoped_guards_adaptive_denoise_and_unclosed_think(tmp_path: Path) -> None:
+    # 1. Unclosed <think> tag is stripped safely without losing preceding content
+    cleaned, thought = strip_thinking_tags('{"ok": true}\n<think>unfinished thought')
+    assert cleaned == '{"ok": true}'
+    assert "unfinished thought" in thought
+
+    # 2. SDXL close-up / object prompt must NOT ban 'close-up' or 'cropped head'
+    fake_obj = FakeLLMClient(
+        responses=[
+            (
+                '{"positive_prompt": "Macro studio photograph of a brushed steel mechanical wristwatch '
+                'resting on dark slate, crisp reflections and fine dial gears.", '
+                '"negative_prompt": "blurry, cgi gloss", "edit_instruction": "", '
+                '"assistant_reply": "Generando primer plano de reloj en SDXL.", "reasoning": "Objeto macro."}'
+            )
+        ]
+    )
+    translator = PromptTranslator()
+    plan_obj = await translator.translate(
+        client=fake_obj,
+        model_id="mock-vlm",
+        user_prompt="primer plano de un reloj mecánico de acero",
+        profile_id="objects_apparel",
+        image_engine="sdxl_checkpoint",
+        quality_preset="balanced",
+    )
+    assert (plan_obj.params.width, plan_obj.params.height) == (1024, 1024)
+    assert plan_obj.params.steps == 26
+    assert plan_obj.params.sampler_name == "dpmpp_2m_sde_gpu"
+    assert plan_obj.params.pag_scale == 2.0
+    assert plan_obj.params.hires_polish is False
+    assert "close-up" not in plan_obj.negative_prompt.lower()
+    assert "cropped head" not in plan_obj.negative_prompt.lower()
+    assert "watermark" in plan_obj.negative_prompt.lower()
+
+    # 3. SDXL Img2Img adaptive denoise per profile (enhance_fix=0.38, objects=0.55, real_to_anime=0.72)
+    ref_img = tmp_path / "ref.png"
+    Image.new("RGB", (512, 512), (80, 120, 160)).save(ref_img)
+    expected_denoise = {
+        "enhance_fix": 0.38,
+        "objects_apparel": 0.55,
+        "real_to_anime": 0.72,
+    }
+    for prof_id, exp_denoise in expected_denoise.items():
+        fake_edit = FakeLLMClient(
+            responses=[
+                (
+                    '{"positive_prompt": "Preserve the exact subject, face, pose, and lighting while '
+                    'enhancing sharp facial clarity and natural hands.", '
+                    '"negative_prompt": "blurry, distorted hands", '
+                    '"edit_instruction": "Refine clarity and hands conservatively.", '
+                    '"assistant_reply": "Editando imagen.", "reasoning": "Denoise por perfil."}'
+                )
+            ],
+            supports_vision=False,
+        )
+        plan_ed = await translator.translate(
+            client=fake_edit,
+            model_id="mock-vlm",
+            user_prompt="mejora el rostro y las manos",
+            profile_id=prof_id,
+            image_engine="sdxl_checkpoint",
+            input_image_path=ref_img,
+            quality_preset="fast",
+        )
+        assert plan_ed.params.denoise == exp_denoise
+        assert plan_ed.used_vision is False
+        assert "NO-VISION EDIT MODE" in fake_edit.calls[0][0].content
 
 
 async def _async_return(val: Any) -> Any:

@@ -179,6 +179,8 @@ class OllamaClient(BaseLLMClient):
                 "num_ctx": load_info["context_length"],
                 "temperature": temperature,
                 "num_predict": max_tokens,
+                "repeat_penalty": 1.18,
+                "repeat_last_n": 128,
             },
         }
         if json_mode:

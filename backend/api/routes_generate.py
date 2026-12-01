@@ -25,6 +25,7 @@ class GenerateParamsInput(BaseModel):
     height: int | None = Field(default=None, ge=512, le=1536)
     steps: int | None = Field(default=None, ge=8, le=40)
     guidance: float | None = Field(default=None, ge=1.0, le=12.0)
+    denoise: float | None = Field(default=None, ge=0.1, le=1.0)
     seed: int | None = Field(default=None, ge=0, le=9_007_199_254_740_991)
 
 

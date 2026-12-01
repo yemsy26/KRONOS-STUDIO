@@ -22,8 +22,8 @@ QUALITY_PRESETS: dict[QualityPresetId, QualityPreset] = {
     "fast": QualityPreset(
         id="fast",
         label="Ágil",
-        description="16 pasos · ~0.82 MP (óptimo en RTX 4060 8 GB, ~40% más rápido)",
-        steps=16,
+        description="FLUX 14p (euler/beta) · SDXL 20p 1 MP (dpmpp_2m/karras)",
+        steps=14,
         resolutions={
             "square": (896, 896),
             "portrait": (768, 1152),
@@ -34,20 +34,20 @@ QUALITY_PRESETS: dict[QualityPresetId, QualityPreset] = {
     "balanced": QualityPreset(
         id="balanced",
         label="Estándar",
-        description="20 pasos · 1 MP nativo FLUX.1",
+        description="FLUX 20p (euler/beta) · SDXL 26p (dpmpp_2m_sde_gpu + PAG)",
         steps=20,
         resolutions={
             "square": (1024, 1024),
             "portrait": (832, 1216),
-            "full_body": (704, 1280),
+            "full_body": (768, 1344),
             "landscape": (1216, 832),
         },
     ),
     "quality": QualityPreset(
         id="quality",
         label="Máxima",
-        description="24 pasos · máximo detalle fino",
-        steps=24,
+        description="FLUX 26p (euler/beta) · SDXL 30p + PAG + Hi-Res Polish 1.25×",
+        steps=26,
         resolutions={
             "square": (1024, 1024),
             "portrait": (896, 1280),
@@ -57,12 +57,67 @@ QUALITY_PRESETS: dict[QualityPresetId, QualityPreset] = {
     ),
 }
 
-
-SDXL_FULL_BODY_RESOLUTIONS: dict[QualityPresetId, tuple[int, int]] = {
-    "fast": (832, 1216),
-    "balanced": (832, 1216),
-    "quality": (896, 1280),
+SDXL_PRESET_RESOLUTIONS: dict[QualityPresetId, dict[AspectKind, tuple[int, int]]] = {
+    "fast": {
+        "square": (1024, 1024),
+        "portrait": (832, 1216),
+        "full_body": (832, 1216),
+        "landscape": (1216, 832),
+    },
+    "balanced": {
+        "square": (1024, 1024),
+        "portrait": (832, 1216),
+        "full_body": (832, 1216),
+        "landscape": (1216, 832),
+    },
+    "quality": {
+        "square": (1024, 1024),
+        "portrait": (896, 1280),
+        "full_body": (896, 1280),
+        "landscape": (1280, 896),
+    },
 }
+
+
+class SDXLRecipe(BaseModel):
+    steps: int
+    cfg: float
+    sampler_name: str
+    scheduler: str
+    pag_scale: float
+    hires_polish: bool
+
+
+SDXL_PRESET_RECIPES: dict[QualityPresetId, SDXLRecipe] = {
+    "fast": SDXLRecipe(
+        steps=20,
+        cfg=5.5,
+        sampler_name="dpmpp_2m",
+        scheduler="karras",
+        pag_scale=0.0,
+        hires_polish=False,
+    ),
+    "balanced": SDXLRecipe(
+        steps=26,
+        cfg=5.5,
+        sampler_name="dpmpp_2m_sde_gpu",
+        scheduler="karras",
+        pag_scale=2.0,
+        hires_polish=False,
+    ),
+    "quality": SDXLRecipe(
+        steps=30,
+        cfg=5.5,
+        sampler_name="dpmpp_2m_sde_gpu",
+        scheduler="karras",
+        pag_scale=2.5,
+        hires_polish=True,
+    ),
+}
+
+
+def get_sdxl_recipe(preset_id: QualityPresetId) -> SDXLRecipe:
+    return SDXL_PRESET_RECIPES.get(preset_id, SDXL_PRESET_RECIPES["fast"])
 
 
 def resolve_preset_resolution(
@@ -72,8 +127,8 @@ def resolve_preset_resolution(
     image_engine: str = "flux_kontext",
 ) -> tuple[int, int]:
     """Return optimal native resolution for `(preset, aspect_kind, image_engine)`."""
-    if image_engine == "sdxl_checkpoint" and aspect_kind == "full_body":
-        return SDXL_FULL_BODY_RESOLUTIONS.get(preset.id, (832, 1216))
+    if image_engine == "sdxl_checkpoint":
+        return SDXL_PRESET_RESOLUTIONS[preset.id][aspect_kind]
     return preset.resolutions[aspect_kind]
 
 
@@ -93,13 +148,14 @@ def get_quality_preset(preset_id: str | None) -> QualityPreset:
 class ProfileDefaults(BaseModel):
     width: int = 896
     height: int = 896
-    steps: int = 16
+    steps: int = 14
     guidance_t2i: float = 3.2
     guidance_edit: float = 2.5
     guidance: float = 3.2
     sampler_name: str = "euler"
-    scheduler: str = "simple"
+    scheduler: str = "beta"
     denoise: float = 1.0
+    sdxl_img2img_denoise: float = 0.58
 
 
 class GenerationProfile(BaseModel):
@@ -128,24 +184,21 @@ PROFILES: dict[str, GenerationProfile] = {
         ),
         recommended_mode="auto",
         system_guidance=(
-            "Write a direct, concrete ENGLISH photographic description for FLUX.1 Kontext Dev.\n"
+            "Write a direct, concrete ENGLISH photographic description strictly faithful to the user's subject.\n"
             "STRICT REALISM RULES:\n"
-            "1. LITERAL SUBJECT, POSTURE & SILHOUETTE FIRST: Preserve every literal detail requested by the user "
-            "(exact posture such as standing, seated, or lying/reclining on a bed/couch, full-body head-to-toe "
-            "framing, unmistakable object shape/limbs/clothing, or iconic geometry). Never override a lying or "
-            "seated pose into a standing pose, and never over-abstract a character/doll into a featureless blob.\n"
-            "2. REAL PEOPLE: Describe an unretouched real-world candid/editorial DSLR photograph (35mm or 85mm "
-            "lens, natural skin pores, subtle freckles/imperfections, stray hairs, authentic sunlight, true "
+            "1. SUBJECT & POSTURE FIDELITY FIRST: Describe ONLY the exact subject(s), objects, people, "
+            "materials, posture (standing, seated, or lying/reclining), and setting requested by the user. "
+            "Never invent unrelated people, props, accessories, or locations, and never override a lying or "
+            "seated pose into standing.\n"
+            "2. REAL PEOPLE (only when the user asks for a person): Describe an unretouched candid/editorial "
+            "DSLR photograph (35mm or 85mm lens, natural skin texture, stray hairs, authentic lighting, true "
             "shadows). NEVER produce anime, digital painting, CGI gloss, or porcelain doll faces.\n"
-            "3. REALISTIC ADAPTATION OF FICTIONAL/CARTOON CHARACTERS (e.g. realistic SpongeBob): Do NOT make a "
-            "cute smooth 3D Pixar vinyl toy! Reimagine it as a gritty, raw live-action/BBC-documentary real-world "
-            "creature or physical subject with genuine biological/organic textures (e.g. actual rectangular porous "
-            "marine sea sponge with irregular cavities and wet fibers, weathered real fabric, harsh natural "
-            "underwater light, candid DSLR film grain) while preserving its iconic unmistakable shape.\n"
-            "4. MODERN TOYS/FIGURINES (e.g. modern banana doll): Describe a clear, instantly recognizable upright "
-            "character silhouette (clearly curved bright yellow banana shape with peeled crown, expressive face, "
-            "articulated arms and legs, modern streetwear like sneakers/hoodie/sunglasses) photographed as a real "
-            "tactile studio photograph."
+            "3. OBJECTS, PRODUCTS & SCENES (when the user asks for objects/places): Focus strictly on the "
+            "requested object's physical geometry, authentic materials (metal, glass, leather, wood, ceramic, "
+            "fabric), directional lighting, shadows, and natural camera depth of field.\n"
+            "4. FICTIONAL CHARACTERS OR TOYS (only when requested): Preserve their unmistakable silhouette "
+            "while rendering them with genuine real-world tactile or organic physical materials and live-action "
+            "DSLR optics rather than generic smooth CGI."
         ),
         style_directives=(
             "Raw unretouched live-action photograph captured on full-frame DSLR camera, natural daylight or "
@@ -163,10 +216,11 @@ PROFILES: dict[str, GenerationProfile] = {
         defaults=ProfileDefaults(
             width=896,
             height=896,
-            steps=16,
+            steps=14,
             guidance_t2i=3.3,
             guidance_edit=2.5,
             guidance=3.3,
+            sdxl_img2img_denoise=0.58,
         ),
     ),
     "anime": GenerationProfile(
@@ -194,10 +248,11 @@ PROFILES: dict[str, GenerationProfile] = {
         defaults=ProfileDefaults(
             width=896,
             height=896,
-            steps=16,
+            steps=14,
             guidance_t2i=3.0,
             guidance_edit=2.5,
             guidance=3.0,
+            sdxl_img2img_denoise=0.65,
         ),
     ),
     "real_to_anime": GenerationProfile(
@@ -210,8 +265,8 @@ PROFILES: dict[str, GenerationProfile] = {
         ),
         recommended_mode="edit",
         system_guidance=(
-            "Write a FLUX.1 Kontext Dev ENGLISH style-transfer edit instruction converting the attached real "
-            "photograph into high-quality modern Japanese anime illustration while STRICTLY preserving the "
+            "Write an ENGLISH style-transfer edit instruction converting the attached real photograph "
+            "into high-quality modern Japanese anime illustration while STRICTLY preserving the "
             "subject's facial identity, expression, hairstyle, pose, clothing, and background composition."
         ),
         style_directives=(
@@ -229,6 +284,7 @@ PROFILES: dict[str, GenerationProfile] = {
             guidance_t2i=3.0,
             guidance_edit=2.5,
             guidance=2.5,
+            sdxl_img2img_denoise=0.72,
         ),
     ),
     "anime_to_real": GenerationProfile(
@@ -241,10 +297,10 @@ PROFILES: dict[str, GenerationProfile] = {
         ),
         recommended_mode="edit",
         system_guidance=(
-            "Write a FLUX.1 Kontext Dev ENGLISH translation instruction converting the anime/illustration "
-            "into a candid raw live-action photograph shot on a 50mm lens with realistic human skin pores, "
-            "real hair strands, natural woven fabrics, and physically plausible natural lighting, while "
-            "strictly preserving character identity, hairstyle, outfit, pose, and framing."
+            "Write an ENGLISH translation instruction converting the anime/illustration into a candid "
+            "raw live-action photograph shot on a 50mm lens with realistic human skin pores, real hair "
+            "strands, natural woven fabrics, and physically plausible natural lighting, while strictly "
+            "preserving character identity, hairstyle, outfit, pose, and framing."
         ),
         style_directives=(
             "Transform the anime illustration into a raw unretouched live-action photograph, "
@@ -258,10 +314,11 @@ PROFILES: dict[str, GenerationProfile] = {
         defaults=ProfileDefaults(
             width=896,
             height=896,
-            steps=18,
+            steps=16,
             guidance_t2i=3.2,
             guidance_edit=2.5,
             guidance=2.5,
+            sdxl_img2img_denoise=0.72,
         ),
     ),
     "objects_apparel": GenerationProfile(
@@ -275,13 +332,15 @@ PROFILES: dict[str, GenerationProfile] = {
         recommended_mode="auto",
         system_guidance=(
             "Focus on unmistakable literal object/garment silhouette and tactile material fidelity in ENGLISH. "
-            "In edit mode, instruct FLUX.1 Kontext EXACTLY which garment, color, texture, or object to "
-            "replace or add while keeping face, body, hands, lighting, and background identical. "
-            "In T2I mode, describe clear physical geometry, proportions, and clean studio product photography."
+            "In edit mode, specify EXACTLY which garment, color, texture, or object to replace or add while "
+            "keeping face, body, hands, lighting, and background identical. "
+            "In T2I mode, describe clear physical geometry, proportions, surface materials, and honor the "
+            "exact surface/environment requested by the user (only use a neutral studio backdrop when no "
+            "environment is specified)."
         ),
         style_directives=(
-            "Sharp commercial product photography, unmistakable physical silhouette, realistic fabric folds "
-            "and material texture, consistent studio lighting, crisp focus."
+            "Sharp editorial/commercial product photography, unmistakable physical silhouette, realistic "
+            "material textures and surface reflections, natural directional lighting matching the scene, crisp focus."
         ),
         negative_directives=(
             "ambiguous deformed shape, melting accessories, inconsistent lighting, altered face or pose, "
@@ -290,10 +349,11 @@ PROFILES: dict[str, GenerationProfile] = {
         defaults=ProfileDefaults(
             width=896,
             height=896,
-            steps=16,
+            steps=14,
             guidance_t2i=3.2,
             guidance_edit=2.5,
             guidance=3.2,
+            sdxl_img2img_denoise=0.55,
         ),
     ),
     "enhance_fix": GenerationProfile(
@@ -306,10 +366,10 @@ PROFILES: dict[str, GenerationProfile] = {
         ),
         recommended_mode="edit",
         system_guidance=(
-            "Write a surgical, conservative FLUX.1 Kontext Dev ENGLISH image-repair prompt. Identify the exact "
-            "defects requested by the user (or visible in the attached image) such as anatomical errors, "
-            "hands, eye symmetry, lighting imbalance, noise, or blur. Explicitly instruct Kontext to fix "
-            "only those defects and enhance optical clarity while keeping identity, pose, clothing, framing, "
+            "Write a surgical, conservative ENGLISH image-repair prompt. Identify the exact defects "
+            "requested by the user (or visible in the attached image) such as anatomical errors, hands, "
+            "eye symmetry, lighting imbalance, noise, or blur. Explicitly instruct fixing only those "
+            "defects and enhancing optical clarity while keeping identity, pose, clothing, framing, "
             "and unaltered areas strictly unchanged."
         ),
         style_directives=(
@@ -323,10 +383,11 @@ PROFILES: dict[str, GenerationProfile] = {
         defaults=ProfileDefaults(
             width=896,
             height=896,
-            steps=18,
+            steps=16,
             guidance_t2i=3.0,
             guidance_edit=2.5,
             guidance=2.5,
+            sdxl_img2img_denoise=0.38,
         ),
     ),
 }

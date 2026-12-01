@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Brain,
   Cpu,
   Eye,
@@ -23,9 +24,9 @@ import type {
 } from "../types";
 
 const QUALITY_OPTIONS: Array<{ id: QualityPresetId; label: string; hint: string }> = [
-  { id: "fast", label: "Ágil", hint: "16 pasos · 896px / 768×1152 (~40% más rápido)" },
-  { id: "balanced", label: "Estándar", hint: "20 pasos · 1024px / 832×1216 (1 MP nativo)" },
-  { id: "quality", label: "Máxima", hint: "24 pasos · máximo detalle fino" },
+  { id: "fast", label: "Ágil", hint: "FLUX 14p (euler/beta) · SDXL 20p 1 MP (dpmpp_2m/karras)" },
+  { id: "balanced", label: "Estándar", hint: "FLUX 20p (euler/beta) · SDXL 26p (dpmpp_2m_sde_gpu + PAG)" },
+  { id: "quality", label: "Máxima", hint: "FLUX 26p (euler/beta) · SDXL 30p + PAG + Hi-Res Polish 1.25×" },
 ];
 
 const ASPECT_PRESETS: Array<{ label: string; width?: number; height?: number }> = [
@@ -347,12 +348,12 @@ export function Composer({
                         ? "20"
                         : qualityPreset === "balanced"
                           ? "26"
-                          : "32"
+                          : "30"
                       : qualityPreset === "fast"
-                        ? "16"
+                        ? "14"
                         : qualityPreset === "balanced"
                           ? "20"
-                          : "24"
+                          : "26"
                   }
                   value={paramsOverride.steps ?? ""}
                   onChange={(e) =>
@@ -417,36 +418,49 @@ export function Composer({
 
         {/* Attached Reference Image Preview Chip */}
         {attachedAsset && (
-          <div className="flex items-center justify-between rounded-xl border border-amber-500/35 bg-amber-500/[0.07] px-3 py-2">
-            <div className="flex items-center gap-3">
-              <img
-                src={attachedAsset.url}
-                alt="Referencia adjunta"
-                className="h-11 w-11 rounded-lg object-cover ring-1 ring-amber-500/40"
-              />
-              <div className="text-xs">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-semibold text-amber-200">Modo Edición / Transformación</span>
-                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
-                    ReferenceLatent
-                  </span>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between rounded-xl border border-amber-500/35 bg-amber-500/[0.07] px-3 py-2">
+              <div className="flex items-center gap-3">
+                <img
+                  src={attachedAsset.url}
+                  alt="Referencia adjunta"
+                  className="h-11 w-11 rounded-lg object-cover ring-1 ring-amber-500/40"
+                />
+                <div className="text-xs">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-semibold text-amber-200">Modo Edición / Transformación</span>
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
+                      {imageEngine === "sdxl_checkpoint" ? "SDXL Img2Img" : "ReferenceLatent"}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    {attachedAsset.original_filename ?? "imagen.png"}
+                    {attachedAsset.width && attachedAsset.height
+                      ? ` · ${attachedAsset.width}×${attachedAsset.height} px`
+                      : ""}
+                  </p>
                 </div>
-                <p className="mt-0.5 text-[11px] text-slate-400">
-                  {attachedAsset.original_filename ?? "imagen.png"}
-                  {attachedAsset.width && attachedAsset.height
-                    ? ` · ${attachedAsset.width}×${attachedAsset.height} px`
-                    : ""}
-                </p>
               </div>
+              <button
+                type="button"
+                onClick={onRemoveAttachment}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                title="Quitar imagen adjunta"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={onRemoveAttachment}
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-              title="Quitar imagen adjunta"
-            >
-              <X className="h-4 w-4" />
-            </button>
+
+            {selectedModelMeta && !selectedModelMeta.supports_vision && (
+              <div className="flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span>
+                  <strong>{selectedModelMeta.id}</strong> no tiene visión: aplicará edición
+                  conservadora guiada solo por tu texto. Para analizar visualmente defectos/ropa de
+                  la foto, cambia a un modelo <strong>VLM</strong> en LM Studio.
+                </span>
+              </div>
+            )}
           </div>
         )}
 

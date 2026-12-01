@@ -403,7 +403,11 @@ class KronosOrchestrator:
                 await end_stage(
                     st2,
                     "llm_plan",
-                    "Prompt optimizado para FLUX.1 Kontext Dev.",
+                    (
+                        "Prompt optimizado para SDXL."
+                        if image_engine == "sdxl_checkpoint"
+                        else "Prompt optimizado para FLUX.1 Kontext Dev."
+                    ),
                     details={
                         "used_vision": plan.used_vision,
                         "context_length": plan.context_length,
@@ -491,10 +495,12 @@ class KronosOrchestrator:
                     },
                 )
 
-                # ── Stage 6: Post-generation VRAM Cleanup ─────────────────
+                # ── Stage 6: Post-generation Smart VRAM Cleanup ───────────
                 st6 = await begin_stage("post_cleanup", "Liberando VRAM de ComfyUI tras finalizar...")
                 if self.settings.comfyui_free_after_generation:
-                    clean_res = await self.vram.release_comfyui()
+                    # Keep warm ComfyUI RAM cache when pairing with light Ollama; full RAM purge for 18 GB LM Studio
+                    purge_ram = provider == "lmstudio"
+                    clean_res = await self.vram.release_comfyui(free_memory=purge_ram)
                     await end_stage(
                         st6,
                         "post_cleanup",

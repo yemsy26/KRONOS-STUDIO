@@ -147,8 +147,8 @@ class StubVRAMManager(VRAMManager):
             "snapshot": (await self.get_snapshot()).model_dump(),
         }
 
-    async def release_comfyui(self) -> MemoryReleaseResult:
-        self.calls.append("release_comfyui")
+    async def release_comfyui(self, *, free_memory: bool = True) -> MemoryReleaseResult:
+        self.calls.append(f"release_comfyui:{'purge' if free_memory else 'keep_cache'}")
         snap = await self.get_snapshot()
         return MemoryReleaseResult(
             target="comfyui",
@@ -156,7 +156,7 @@ class StubVRAMManager(VRAMManager):
             duration_ms=5,
             before=snap,
             after=snap,
-            details={"vram_freed_mb": 4200},
+            details={"vram_freed_mb": 4200, "free_memory": free_memory},
         )
 
 
@@ -255,9 +255,13 @@ def test_workflow_builder_generates_valid_t2i_and_edit_graphs() -> None:
     t2i_wf = builder.build_t2i(plan=_sample_plan("t2i"), filename_prefix="kronos_t2i_test")
     assert t2i_wf["1"]["class_type"] == "UnetLoaderGGUF"
     assert t2i_wf["1"]["inputs"]["unet_name"] == "flux1-kontext-dev-Q4_K_M.gguf"
+    assert t2i_wf["11"]["class_type"] == "ModelSamplingFlux"
+    assert t2i_wf["11"]["inputs"]["width"] == 832
+    assert t2i_wf["11"]["inputs"]["height"] == 1216
     assert t2i_wf["2"]["inputs"]["type"] == "flux"
     assert t2i_wf["7"]["inputs"]["width"] == 832
     assert t2i_wf["7"]["inputs"]["height"] == 1216
+    assert t2i_wf["8"]["inputs"]["model"] == ["11", 0]
     assert t2i_wf["8"]["inputs"]["cfg"] == 1.0
     assert t2i_wf["8"]["inputs"]["seed"] == 777
     assert t2i_wf["10"]["inputs"]["filename_prefix"] == "kronos_t2i_test"
@@ -267,10 +271,12 @@ def test_workflow_builder_generates_valid_t2i_and_edit_graphs() -> None:
         comfy_input_image="kronos_ref_abc.png",
         filename_prefix="kronos_edit_test",
     )
+    assert edit_wf["14"]["class_type"] == "ModelSamplingFlux"
     assert edit_wf["4"]["class_type"] == "LoadImage"
     assert edit_wf["4"]["inputs"]["image"] == "kronos_ref_abc.png"
     assert edit_wf["5"]["class_type"] == "FluxKontextImageScale"
     assert edit_wf["9"]["class_type"] == "ReferenceLatent"
+    assert edit_wf["11"]["inputs"]["model"] == ["14", 0]
     assert edit_wf["11"]["inputs"]["cfg"] == 1.0
     assert edit_wf["11"]["inputs"]["steps"] == 18
 
@@ -304,6 +310,7 @@ def test_workflow_builder_generates_valid_sdxl_t2i_and_img2img_graphs() -> None:
     t2i_wf = builder.build_sdxl_t2i(plan=sdxl_plan, filename_prefix="kronos_sdxl_test")
     assert t2i_wf["1"]["class_type"] == "CheckpointLoaderSimple"
     assert t2i_wf["1"]["inputs"]["ckpt_name"] == "unrealvisionXLPhotoreal_cinematicEdition.safetensors"
+    assert "8" not in t2i_wf  # fast mode (pag_scale=0) has zero extra PAG overhead
     assert t2i_wf["2"]["inputs"]["text"] == sdxl_plan.positive_prompt
     assert t2i_wf["3"]["inputs"]["text"] == sdxl_plan.negative_prompt
     assert t2i_wf["4"]["inputs"]["width"] == 832
@@ -312,6 +319,31 @@ def test_workflow_builder_generates_valid_sdxl_t2i_and_img2img_graphs() -> None:
     assert t2i_wf["5"]["inputs"]["sampler_name"] == "dpmpp_2m"
     assert t2i_wf["5"]["inputs"]["scheduler"] == "karras"
     assert t2i_wf["5"]["inputs"]["steps"] == 20
+
+    # Balanced SDXL splices PAG (scale=2.0) into KSampler
+    sdxl_pag_plan = sdxl_plan.model_copy(
+        update={"params": sdxl_plan.params.model_copy(update={"pag_scale": 2.0, "sampler_name": "dpmpp_2m_sde_gpu"})}
+    )
+    pag_wf = builder.build_sdxl_t2i(plan=sdxl_pag_plan, filename_prefix="kronos_sdxl_pag")
+    assert pag_wf["8"]["class_type"] == "PerturbedAttentionGuidance"
+    assert pag_wf["8"]["inputs"]["scale"] == 2.0
+    assert pag_wf["5"]["inputs"]["model"] == ["8", 0]
+
+    # Quality SDXL builds full 2-pass Hi-Res Polish graph (1.25x + 10 polish steps)
+    sdxl_hires_plan = sdxl_plan.model_copy(
+        update={
+            "params": sdxl_plan.params.model_copy(
+                update={"pag_scale": 2.5, "hires_polish": True, "steps": 30, "sampler_name": "dpmpp_2m_sde_gpu"}
+            )
+        }
+    )
+    hires_wf = builder.build_sdxl_t2i(plan=sdxl_hires_plan, filename_prefix="kronos_sdxl_hires")
+    assert hires_wf["8"]["class_type"] == "PerturbedAttentionGuidance"
+    assert hires_wf["9"]["class_type"] == "ImageScaleBy"
+    assert hires_wf["9"]["inputs"]["scale_by"] == 1.25
+    assert hires_wf["11"]["class_type"] == "KSampler"
+    assert hires_wf["11"]["inputs"]["steps"] == 10
+    assert hires_wf["11"]["inputs"]["denoise"] == 0.35
 
     sdxl_edit_plan = sdxl_plan.model_copy(
         update={
@@ -411,7 +443,11 @@ async def test_orchestrator_end_to_end_t2i_edit_and_stage_persistence(tmp_path: 
         "comfy_execute",
         "post_cleanup",
     ]
-    assert vram.calls == ["prepare_for_llm:lmstudio", "prepare_for_comfyui", "release_comfyui"]
+    assert vram.calls == [
+        "prepare_for_llm:lmstudio",
+        "prepare_for_comfyui",
+        "release_comfyui:purge",
+    ]
     assert any(ev.step == 8 and ev.total_steps == 16 for ev in events)
 
     # Register upload & run Edit flow

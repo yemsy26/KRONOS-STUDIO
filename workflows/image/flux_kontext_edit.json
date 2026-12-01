@@ -8,6 +8,22 @@
       "title": "Load FLUX.1 Kontext Dev UNet (GGUF)"
     }
   },
+  "14": {
+    "class_type": "ModelSamplingFlux",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "max_shift": 1.15,
+      "base_shift": 0.5,
+      "width": 1024,
+      "height": 1024
+    },
+    "_meta": {
+      "title": "Resolution-Aware FLUX Timestep Shift"
+    }
+  },
   "2": {
     "class_type": "DualCLIPLoaderGGUF",
     "inputs": {
@@ -123,7 +139,7 @@
     "class_type": "KSampler",
     "inputs": {
       "model": [
-        "1",
+        "14",
         0
       ],
       "positive": [
@@ -139,10 +155,10 @@
         0
       ],
       "seed": 1,
-      "steps": 20,
+      "steps": 16,
       "cfg": 1.0,
       "sampler_name": "euler",
-      "scheduler": "simple",
+      "scheduler": "beta",
       "denoise": 1.0
     },
     "_meta": {

@@ -22,6 +22,37 @@ import type {
   TelemetryPayload,
 } from "./types";
 
+const STORAGE_KEY_ENGINE = "kronos_image_engine";
+const STORAGE_KEY_CHECKPOINT = "kronos_sdxl_checkpoint";
+const STORAGE_KEY_PRESET = "kronos_quality_preset";
+
+function readStoredEngine(): ImageEngineId {
+  try {
+    const val = window.localStorage.getItem(STORAGE_KEY_ENGINE);
+    return val === "sdxl_checkpoint" ? "sdxl_checkpoint" : "flux_kontext";
+  } catch {
+    return "flux_kontext";
+  }
+}
+
+function readStoredPreset(): QualityPresetId {
+  try {
+    const val = window.localStorage.getItem(STORAGE_KEY_PRESET);
+    if (val === "fast" || val === "balanced" || val === "quality") return val;
+    return "fast";
+  } catch {
+    return "fast";
+  }
+}
+
+function readStoredCheckpoint(): string {
+  try {
+    return window.localStorage.getItem(STORAGE_KEY_CHECKPOINT) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 export function App() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
@@ -34,13 +65,13 @@ export function App() {
   const [profiles, setProfiles] = useState<GenerationProfile[]>([]);
   const [imageEngines, setImageEngines] = useState<ImageEngineOption[]>([]);
 
-  // Composer state synced to active chat
+  // Composer state synced to active chat + persisted studio preferences
   const [provider, setProvider] = useState<BrainProvider>("lmstudio");
   const [modelId, setModelId] = useState("");
   const [profileId, setProfileId] = useState("realism");
-  const [imageEngine, setImageEngine] = useState<ImageEngineId>("flux_kontext");
-  const [checkpointName, setCheckpointName] = useState("");
-  const [qualityPreset, setQualityPreset] = useState<QualityPresetId>("fast");
+  const [imageEngine, setImageEngine] = useState<ImageEngineId>(readStoredEngine);
+  const [checkpointName, setCheckpointName] = useState<string>(readStoredCheckpoint);
+  const [qualityPreset, setQualityPreset] = useState<QualityPresetId>(readStoredPreset);
   const [prompt, setPrompt] = useState("");
   const [attachedAsset, setAttachedAsset] = useState<AssetRecord | null>(null);
   const [paramsOverride, setParamsOverride] = useState<GenerationParamsOverride>({});
@@ -86,9 +117,13 @@ export function App() {
     setModelsData(models);
     setProfiles(profData.profiles);
     setImageEngines(profData.imageEngines);
-    const sdxlDef = profData.imageEngines.find((e) => e.id === "sdxl_checkpoint")?.default_checkpoint;
-    if (sdxlDef) {
-      setCheckpointName((prev) => prev || sdxlDef);
+    const sdxlInfo = profData.imageEngines.find((e) => e.id === "sdxl_checkpoint");
+    if (sdxlInfo && !sdxlInfo.available) {
+      setImageEngine("flux_kontext");
+    } else if (sdxlInfo?.default_checkpoint) {
+      setCheckpointName((prev) =>
+        prev && sdxlInfo.checkpoints.includes(prev) ? prev : sdxlInfo.default_checkpoint,
+      );
     }
     return { status, models };
   }, []);
@@ -207,6 +242,19 @@ export function App() {
       sseRef.current?.close();
     };
   }, [attachJobStream, loadChats, loadThread, refreshSystem, showNotice]);
+
+  // Persist engine, checkpoint, and quality preset across reloads
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEY_ENGINE, imageEngine);
+      window.localStorage.setItem(STORAGE_KEY_PRESET, qualityPreset);
+      if (checkpointName) {
+        window.localStorage.setItem(STORAGE_KEY_CHECKPOINT, checkpointName);
+      }
+    } catch {
+      // ignore storage quota / private mode failures
+    }
+  }, [imageEngine, qualityPreset, checkpointName]);
 
   // Live hardware telemetry polling (every 3s)
   useEffect(() => {

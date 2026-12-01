@@ -251,6 +251,9 @@ function AssistantGenerationCard({
   const samplerName = gen?.params?.sampler_name;
   const scheduler = gen?.params?.scheduler;
   const qualityPreset = gen?.params?.quality_preset;
+  const pagScale = typeof gen?.params?.pag_scale === "number" ? gen.params.pag_scale : 0;
+  const hiresPolish = Boolean(gen?.params?.hires_polish);
+  const denoise = typeof gen?.params?.denoise === "number" ? gen.params.denoise : null;
   const isSdxl =
     gen?.engine_name === "comfyui_sdxl" || gen?.params?.image_engine === "sdxl_checkpoint";
   const engineShortName = isSdxl ? "SDXL" : "FLUX.1 Kontext";
@@ -490,7 +493,22 @@ function AssistantGenerationCard({
             )}
             {samplerName !== undefined && (
               <span className="rounded bg-slate-800/90 px-2 py-0.5 font-mono">
-                Sampler: {String(samplerName)}/{String(scheduler ?? "simple")}
+                Sampler: {String(samplerName)}/{String(scheduler ?? "beta")}
+              </span>
+            )}
+            {pagScale > 0 && (
+              <span className="rounded bg-sky-500/15 px-2 py-0.5 font-mono text-sky-300">
+                PAG: {pagScale}
+              </span>
+            )}
+            {hiresPolish && (
+              <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-emerald-300">
+                Hi-Res 1.25×
+              </span>
+            )}
+            {gen.mode === "edit" && denoise !== null && (
+              <span className="rounded bg-slate-800/90 px-2 py-0.5 font-mono">
+                Denoise: {denoise}
               </span>
             )}
             {seed !== null && (

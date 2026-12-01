@@ -357,6 +357,11 @@ class LMStudioClient(BaseLLMClient):
 
         cleaned_content, tag_reasoning = strip_thinking_tags(raw_content)
         combined_reasoning = "\n".join(p for p in (reasoning_field, tag_reasoning) if p)
+
+        # Fallback: if a thinking model placed JSON inside reasoning_content or after unclosed <think>
+        if not cleaned_content and combined_reasoning and "{" in combined_reasoning:
+            cleaned_content = combined_reasoning
+
         usage = data.get("usage") or {}
 
         return LLMResponse(

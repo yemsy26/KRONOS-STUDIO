@@ -1,4 +1,4 @@
-"""Deterministic ComfyUI API workflow builder for FLUX.1 Kontext Dev (T2I and Edit)."""
+"""Deterministic ComfyUI API workflow builder for FLUX.1 Kontext Dev and SDXL (Standard & Hi-Res)."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ class FluxKontextWorkflowBuilder:
         self._t2i_path = self.settings.workflows_dir / "image" / "flux_kontext_t2i.json"
         self._edit_path = self.settings.workflows_dir / "image" / "flux_kontext_edit.json"
         self._sdxl_t2i_path = self.settings.workflows_dir / "image" / "sdxl_t2i.json"
+        self._sdxl_hires_path = self.settings.workflows_dir / "image" / "sdxl_t2i_hires.json"
         self._sdxl_edit_path = self.settings.workflows_dir / "image" / "sdxl_img2img.json"
 
     def _load_template(self, path: Path) -> dict[str, Any]:
@@ -42,10 +43,13 @@ class FluxKontextWorkflowBuilder:
         plan: PromptPlan,
         filename_prefix: str = "kronos_t2i",
     ) -> dict[str, Any]:
-        """Build a deterministic FLUX.1 Kontext Dev Text-to-Image ComfyUI API graph."""
+        """Build a deterministic FLUX.1 Kontext Dev Text-to-Image graph with ModelSamplingFlux."""
         wf = self._load_template(self._t2i_path)
 
         wf["1"]["inputs"]["unet_name"] = self.settings.flux_kontext_unet
+        wf["11"]["inputs"]["width"] = int(plan.params.width)
+        wf["11"]["inputs"]["height"] = int(plan.params.height)
+
         wf["2"]["inputs"]["clip_name1"] = self.settings.flux_clip_l
         wf["2"]["inputs"]["clip_name2"] = self.settings.flux_t5_encoder
         wf["2"]["inputs"]["type"] = "flux"
@@ -67,7 +71,17 @@ class FluxKontextWorkflowBuilder:
 
         wf["10"]["inputs"]["filename_prefix"] = filename_prefix
 
-        self.validate_graph(wf, required_classes={"UnetLoaderGGUF", "DualCLIPLoaderGGUF", "FluxGuidance", "KSampler", "SaveImage"})
+        self.validate_graph(
+            wf,
+            required_classes={
+                "UnetLoaderGGUF",
+                "ModelSamplingFlux",
+                "DualCLIPLoaderGGUF",
+                "FluxGuidance",
+                "KSampler",
+                "SaveImage",
+            },
+        )
         return wf
 
     def build_edit(
@@ -77,13 +91,16 @@ class FluxKontextWorkflowBuilder:
         comfy_input_image: str,
         filename_prefix: str = "kronos_edit",
     ) -> dict[str, Any]:
-        """Build a deterministic FLUX.1 Kontext Dev Edit/Transform graph with ReferenceLatent."""
+        """Build a deterministic FLUX.1 Kontext Dev Edit graph with ReferenceLatent & ModelSamplingFlux."""
         if not comfy_input_image.strip():
             raise WorkflowValidationError("`comfy_input_image` is required for edit workflow.")
 
         wf = self._load_template(self._edit_path)
 
         wf["1"]["inputs"]["unet_name"] = self.settings.flux_kontext_unet
+        wf["14"]["inputs"]["width"] = int(plan.params.width)
+        wf["14"]["inputs"]["height"] = int(plan.params.height)
+
         wf["2"]["inputs"]["clip_name1"] = self.settings.flux_clip_l
         wf["2"]["inputs"]["clip_name2"] = self.settings.flux_t5_encoder
         wf["2"]["inputs"]["type"] = "flux"
@@ -106,6 +123,7 @@ class FluxKontextWorkflowBuilder:
             wf,
             required_classes={
                 "UnetLoaderGGUF",
+                "ModelSamplingFlux",
                 "DualCLIPLoaderGGUF",
                 "LoadImage",
                 "FluxKontextImageScale",
@@ -124,10 +142,54 @@ class FluxKontextWorkflowBuilder:
         checkpoint_name: str | None = None,
         filename_prefix: str = "kronos_sdxl_t2i",
     ) -> dict[str, Any]:
-        """Build a deterministic SDXL Text-to-Image graph with real CFG and negative prompt."""
+        """Build a deterministic SDXL T2I graph (optional PAG in balanced, 2-pass Hi-Res in quality)."""
         ckpt = (checkpoint_name or plan.checkpoint_name or self.settings.sdxl_default_checkpoint).strip()
         if not ckpt:
             raise WorkflowValidationError("`checkpoint_name` is required for SDXL T2I workflow.")
+
+        if plan.params.hires_polish:
+            wf = self._load_template(self._sdxl_hires_path)
+            wf["1"]["inputs"]["ckpt_name"] = ckpt
+            pag_scale = max(1.0, float(plan.params.pag_scale or 2.5))
+            wf["8"]["inputs"]["scale"] = pag_scale
+            wf["2"]["inputs"]["text"] = plan.positive_prompt
+            wf["3"]["inputs"]["text"] = plan.negative_prompt
+
+            wf["4"]["inputs"]["width"] = int(plan.params.width)
+            wf["4"]["inputs"]["height"] = int(plan.params.height)
+            wf["4"]["inputs"]["batch_size"] = 1
+
+            wf["5"]["inputs"]["seed"] = int(plan.params.seed)
+            wf["5"]["inputs"]["steps"] = int(plan.params.steps)
+            wf["5"]["inputs"]["cfg"] = float(plan.params.guidance)
+            wf["5"]["inputs"]["sampler_name"] = plan.params.sampler_name
+            wf["5"]["inputs"]["scheduler"] = plan.params.scheduler
+            wf["5"]["inputs"]["denoise"] = 1.0
+
+            wf["9"]["inputs"]["scale_by"] = 1.25
+            wf["11"]["inputs"]["seed"] = int(plan.params.seed) + 1
+            wf["11"]["inputs"]["steps"] = 10
+            wf["11"]["inputs"]["cfg"] = round(max(4.0, float(plan.params.guidance) - 0.5), 2)
+            wf["11"]["inputs"]["sampler_name"] = plan.params.sampler_name
+            wf["11"]["inputs"]["scheduler"] = plan.params.scheduler
+            wf["11"]["inputs"]["denoise"] = 0.35
+
+            wf["7"]["inputs"]["filename_prefix"] = filename_prefix
+            self.validate_graph(
+                wf,
+                required_classes={
+                    "CheckpointLoaderSimple",
+                    "PerturbedAttentionGuidance",
+                    "CLIPTextEncode",
+                    "EmptyLatentImage",
+                    "ImageScaleBy",
+                    "VAEEncode",
+                    "KSampler",
+                    "VAEDecode",
+                    "SaveImage",
+                },
+            )
+            return wf
 
         wf = self._load_template(self._sdxl_t2i_path)
         wf["1"]["inputs"]["ckpt_name"] = ckpt
@@ -138,6 +200,18 @@ class FluxKontextWorkflowBuilder:
         wf["4"]["inputs"]["height"] = int(plan.params.height)
         wf["4"]["inputs"]["batch_size"] = 1
 
+        # Splice native PAG node only when pag_scale > 0 so 'fast' has zero extra UNet passes
+        if float(plan.params.pag_scale) > 0:
+            wf["8"] = {
+                "class_type": "PerturbedAttentionGuidance",
+                "inputs": {
+                    "model": ["1", 0],
+                    "scale": float(plan.params.pag_scale),
+                },
+                "_meta": {"title": "Perturbed Attention Guidance (PAG)"},
+            }
+            wf["5"]["inputs"]["model"] = ["8", 0]
+
         wf["5"]["inputs"]["seed"] = int(plan.params.seed)
         wf["5"]["inputs"]["steps"] = int(plan.params.steps)
         wf["5"]["inputs"]["cfg"] = float(plan.params.guidance)
@@ -147,17 +221,17 @@ class FluxKontextWorkflowBuilder:
 
         wf["7"]["inputs"]["filename_prefix"] = filename_prefix
 
-        self.validate_graph(
-            wf,
-            required_classes={
-                "CheckpointLoaderSimple",
-                "CLIPTextEncode",
-                "EmptyLatentImage",
-                "KSampler",
-                "VAEDecode",
-                "SaveImage",
-            },
-        )
+        required = {
+            "CheckpointLoaderSimple",
+            "CLIPTextEncode",
+            "EmptyLatentImage",
+            "KSampler",
+            "VAEDecode",
+            "SaveImage",
+        }
+        if float(plan.params.pag_scale) > 0:
+            required.add("PerturbedAttentionGuidance")
+        self.validate_graph(wf, required_classes=required)
         return wf
 
     def build_sdxl_img2img(
@@ -168,7 +242,7 @@ class FluxKontextWorkflowBuilder:
         checkpoint_name: str | None = None,
         filename_prefix: str = "kronos_sdxl_edit",
     ) -> dict[str, Any]:
-        """Build a deterministic SDXL Img2Img graph with real CFG and negative prompt."""
+        """Build a deterministic SDXL Img2Img graph with real CFG, negative prompt, and optional PAG."""
         if not comfy_input_image.strip():
             raise WorkflowValidationError("`comfy_input_image` is required for SDXL Img2Img workflow.")
         ckpt = (checkpoint_name or plan.checkpoint_name or self.settings.sdxl_default_checkpoint).strip()
@@ -180,6 +254,17 @@ class FluxKontextWorkflowBuilder:
         wf["2"]["inputs"]["image"] = comfy_input_image
         wf["5"]["inputs"]["text"] = plan.positive_prompt
         wf["6"]["inputs"]["text"] = plan.negative_prompt
+
+        if float(plan.params.pag_scale) > 0:
+            wf["10"] = {
+                "class_type": "PerturbedAttentionGuidance",
+                "inputs": {
+                    "model": ["1", 0],
+                    "scale": float(plan.params.pag_scale),
+                },
+                "_meta": {"title": "Perturbed Attention Guidance (PAG)"},
+            }
+            wf["7"]["inputs"]["model"] = ["10", 0]
 
         wf["7"]["inputs"]["seed"] = int(plan.params.seed)
         wf["7"]["inputs"]["steps"] = int(plan.params.steps)

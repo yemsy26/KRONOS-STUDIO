@@ -252,5 +252,6 @@ export interface GenerationParamsOverride {
   height?: number;
   steps?: number;
   guidance?: number;
+  denoise?: number;
   seed?: number;
 }

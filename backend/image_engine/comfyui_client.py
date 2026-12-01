@@ -37,20 +37,23 @@ logger = logging.getLogger(__name__)
 
 NODE_STAGE_LABELS: dict[str, str] = {
     "UnetLoaderGGUF": "Cargando FLUX.1 Kontext Dev (Q4_K_M GGUF)",
+    "ModelSamplingFlux": "Ajustando desplazamiento FLUX a resolución",
     "DualCLIPLoaderGGUF": "Cargando codificadores CLIP-L + T5-XXL",
     "CheckpointLoaderSimple": "Cargando checkpoint SDXL",
+    "PerturbedAttentionGuidance": "Activando Perturbed Attention Guidance (PAG)",
     "VAELoader": "Cargando VAE de FLUX",
     "LoadImage": "Cargando imagen de referencia",
     "FluxKontextImageScale": "Escalando referencia a resolución óptima Kontext",
     "ImageScaleToTotalPixels": "Escalando referencia a 1 MP (SDXL)",
-    "VAEEncode": "Codificando latente de referencia",
+    "ImageScaleBy": "Escalando para refinado Hi-Res (1.25×)",
+    "VAEEncode": "Codificando latente",
     "CLIPTextEncode": "Codificando prompt de texto",
     "ReferenceLatent": "Vinculando referencia visual Kontext",
     "FluxGuidance": "Aplicando guía FLUX",
     "EmptySD3LatentImage": "Preparando latente inicial",
     "EmptyLatentImage": "Preparando latente inicial SDXL",
     "KSampler": "Generando imagen (KSampler)",
-    "VAEDecode": "Decodificando imagen final (VAE)",
+    "VAEDecode": "Decodificando imagen (VAE)",
     "SaveImage": "Guardando imagen generada",
 }
 
@@ -356,14 +359,14 @@ class ComfyUIClient(BaseMediaEngine):
                     checkpoint_name=active_checkpoint,
                     filename_prefix=f"kronos_sdxl_edit_{short_id}",
                 )
-                sampler_node_id = "7"
+                sampler_node_ids = {"7"}
             else:
                 workflow = self.workflow_builder.build_sdxl_t2i(
                     plan=plan,
                     checkpoint_name=active_checkpoint,
                     filename_prefix=f"kronos_sdxl_t2i_{short_id}",
                 )
-                sampler_node_id = "5"
+                sampler_node_ids = {"5", "11"} if plan.params.hires_polish else {"5"}
         else:
             active_engine_name = self.engine_name
             active_checkpoint = self.settings.flux_kontext_unet
@@ -376,18 +379,18 @@ class ComfyUIClient(BaseMediaEngine):
                     comfy_input_image=uploaded_name,
                     filename_prefix=f"kronos_edit_{short_id}",
                 )
-                sampler_node_id = "11"
+                sampler_node_ids = {"11"}
             else:
                 workflow = self.workflow_builder.build_t2i(
                     plan=plan,
                     filename_prefix=f"kronos_t2i_{short_id}",
                 )
-                sampler_node_id = "8"
+                sampler_node_ids = {"8"}
 
         client_id = uuid.uuid4().hex
         ws_url = f"{self.ws_base_url}/ws?clientId={client_id}"
         prompt_id = ""
-        last_reported_step = -1
+        last_reported_step: str = ""
 
         try:
             async with websockets.connect(
@@ -445,16 +448,23 @@ class ComfyUIClient(BaseMediaEngine):
                     elif msg_type == "progress" and msg_prompt_id in (None, prompt_id):
                         step_val = int(data.get("value") or 0)
                         step_max = int(data.get("max") or 0)
-                        if step_max > 0 and step_val != last_reported_step:
-                            last_reported_step = step_val
+                        step_node = str(data.get("node") or "k")
+                        step_key = f"{step_node}:{step_val}/{step_max}"
+                        if step_max > 0 and step_key != last_reported_step:
+                            last_reported_step = step_key
                             pct = round(min(100.0, (step_val / step_max) * 100.0), 1)
+                            label_prefix = (
+                                "Refinado Hi-Res"
+                                if step_node == "11" and is_sdxl
+                                else "Muestreando"
+                            )
                             await _emit_progress(
                                 progress_callback,
                                 PipelineProgressEvent(
                                     generation_id=generation_id,
                                     stage="comfy_execute",
                                     status="running",
-                                    message=f"Muestreando paso {step_val}/{step_max} ({pct:.0f}%)",
+                                    message=f"{label_prefix} paso {step_val}/{step_max} ({pct:.0f}%)",
                                     step=step_val,
                                     total_steps=step_max,
                                     progress_pct=pct,
@@ -464,29 +474,40 @@ class ComfyUIClient(BaseMediaEngine):
 
                     elif msg_type == "progress_state" and msg_prompt_id == prompt_id:
                         nodes_state = data.get("nodes") or {}
-                        sampler_state = nodes_state.get(sampler_node_id) or {}
-                        step_val = int(sampler_state.get("value") or 0)
-                        step_max = int(sampler_state.get("max") or 0)
-                        if (
-                            sampler_state.get("state") == "running"
-                            and step_max > 0
-                            and step_val != last_reported_step
-                        ):
-                            last_reported_step = step_val
-                            pct = round(min(100.0, (step_val / step_max) * 100.0), 1)
-                            await _emit_progress(
-                                progress_callback,
-                                PipelineProgressEvent(
-                                    generation_id=generation_id,
-                                    stage="comfy_execute",
-                                    status="running",
-                                    message=f"Muestreando paso {step_val}/{step_max} ({pct:.0f}%)",
-                                    step=step_val,
-                                    total_steps=step_max,
-                                    progress_pct=pct,
-                                    stage_elapsed_ms=int((time.perf_counter() - t0) * 1000),
-                                ),
-                            )
+                        active_sampler = next(
+                            (
+                                (nid, st)
+                                for nid, st in nodes_state.items()
+                                if nid in sampler_node_ids and st.get("state") == "running"
+                            ),
+                            None,
+                        )
+                        if active_sampler is not None:
+                            nid, sampler_state = active_sampler
+                            step_val = int(sampler_state.get("value") or 0)
+                            step_max = int(sampler_state.get("max") or 0)
+                            step_key = f"{nid}:{step_val}/{step_max}"
+                            if step_max > 0 and step_key != last_reported_step:
+                                last_reported_step = step_key
+                                pct = round(min(100.0, (step_val / step_max) * 100.0), 1)
+                                label_prefix = (
+                                    "Refinado Hi-Res"
+                                    if nid == "11" and is_sdxl
+                                    else "Muestreando"
+                                )
+                                await _emit_progress(
+                                    progress_callback,
+                                    PipelineProgressEvent(
+                                        generation_id=generation_id,
+                                        stage="comfy_execute",
+                                        status="running",
+                                        message=f"{label_prefix} paso {step_val}/{step_max} ({pct:.0f}%)",
+                                        step=step_val,
+                                        total_steps=step_max,
+                                        progress_pct=pct,
+                                        stage_elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                                    ),
+                                )
         except MediaGenerationCancelledError:
             raise
         except MediaEngineError:
