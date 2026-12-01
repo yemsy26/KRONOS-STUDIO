@@ -1,0 +1,512 @@
+"""End-to-end generation orchestrator: VRAM guardrails -> LLM/VLM plan -> ComfyUI -> SQLite persistence."""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import io
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Literal
+
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel
+
+from backend.config import Settings, get_settings
+from backend.core.vram_manager import VRAMManager
+from backend.db.repository import KronosRepository
+from backend.image_engine.base import (
+    BaseMediaEngine,
+    MediaGenerationCancelledError,
+    PipelineProgressEvent,
+    ProgressCallback,
+)
+from backend.image_engine.comfyui_client import ComfyUIClient
+from backend.llm.base import BaseLLMClient
+from backend.llm.lmstudio_client import LMStudioClient
+from backend.llm.ollama_client import OllamaClient
+from backend.llm.prompt_translator import PromptTranslator
+
+
+class OrchestrationResult(BaseModel):
+    """Hydrated end-to-end output returned upon generation completion."""
+
+    generation: dict[str, Any]
+    user_message: dict[str, Any]
+    assistant_message: dict[str, Any]
+    input_asset: dict[str, Any] | None = None
+    output_asset: dict[str, Any] | None = None
+    total_duration_ms: int
+
+
+async def _emit(callback: ProgressCallback | None, event: PipelineProgressEvent) -> None:
+    if callback is None:
+        return
+    res = callback(event)
+    if inspect.isawaitable(res):
+        await res
+
+
+class KronosOrchestrator:
+    """Coordinates chats, uploads, memory barriers, LLM prompt planning, and ComfyUI execution."""
+
+    def __init__(
+        self,
+        *,
+        repository: KronosRepository,
+        settings: Settings | None = None,
+        vram_manager: VRAMManager | None = None,
+        lmstudio_client: BaseLLMClient | None = None,
+        ollama_client: BaseLLMClient | None = None,
+        prompt_translator: PromptTranslator | None = None,
+        image_engine: BaseMediaEngine | None = None,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self.repo = repository
+        self.vram = vram_manager or VRAMManager(self.settings)
+        self.lmstudio: BaseLLMClient = lmstudio_client or LMStudioClient(self.settings)
+        self.ollama: BaseLLMClient = ollama_client or OllamaClient(self.settings)
+        self.translator = prompt_translator or PromptTranslator()
+        self.image_engine: BaseMediaEngine = image_engine or ComfyUIClient(self.settings)
+
+        self._active_generation_id: str | None = None
+        self._cancel_requested_for: set[str] = set()
+
+    @property
+    def active_generation_id(self) -> str | None:
+        return self._active_generation_id
+
+    def get_llm_client(self, provider: Literal["lmstudio", "ollama"]) -> BaseLLMClient:
+        return self.lmstudio if provider == "lmstudio" else self.ollama
+
+    def register_upload(
+        self,
+        *,
+        chat_id: str,
+        content_bytes: bytes,
+        original_filename: str,
+    ) -> dict[str, Any]:
+        """Validate and persist an uploaded image inside `data/uploads/` and SQLite `assets`."""
+        if not self.repo.get_chat(chat_id):
+            raise ValueError(f"Chat '{chat_id}' not found.")
+        if not content_bytes:
+            raise ValueError("Uploaded image file is empty.")
+
+        try:
+            with Image.open(io.BytesIO(content_bytes)) as img:
+                img.verify()
+            with Image.open(io.BytesIO(content_bytes)) as img:
+                width, height = img.size
+                fmt = (img.format or "PNG").upper()
+        except (UnidentifiedImageError, OSError) as exc:
+            raise ValueError(f"Invalid image file '{original_filename}': {exc}") from exc
+
+        ext_map = {"JPEG": (".jpg", "image/jpeg"), "PNG": (".png", "image/png"), "WEBP": (".webp", "image/webp")}
+        ext, mime_type = ext_map.get(fmt, (".png", "image/png"))
+
+        self.settings.ensure_data_dirs()
+        asset_id = uuid.uuid4().hex
+        dest_path = self.settings.uploads_dir / f"{asset_id}{ext}"
+        dest_path.write_bytes(content_bytes)
+        sha256 = hashlib.sha256(content_bytes).hexdigest()
+
+        return self.repo.create_asset(
+            asset_id=asset_id,
+            chat_id=chat_id,
+            role="upload",
+            asset_type="image",
+            file_path=f"uploads/{dest_path.name}",
+            original_filename=original_filename,
+            mime_type=mime_type,
+            width=width,
+            height=height,
+            size_bytes=len(content_bytes),
+            sha256=sha256,
+        )
+
+    def resolve_asset_path(self, asset: dict[str, Any]) -> Path:
+        return self.settings.data_path / str(asset["file_path"])
+
+    async def cancel_generation(self, generation_id: str | None = None) -> bool:
+        """Mark an active generation as cancelled and interrupt ComfyUI if running."""
+        target = generation_id or self._active_generation_id
+        if not target:
+            return False
+        self._cancel_requested_for.add(target)
+        if self._active_generation_id == target:
+            await self.image_engine.interrupt()
+            return True
+        return False
+
+    def _check_cancelled(self, generation_id: str) -> None:
+        if generation_id in self._cancel_requested_for:
+            raise MediaGenerationCancelledError(f"Generation {generation_id} cancelled by user.")
+
+    async def run_generation(
+        self,
+        *,
+        chat_id: str,
+        user_prompt: str,
+        brain_provider: Literal["lmstudio", "ollama"] | None = None,
+        brain_model: str | None = None,
+        profile_id: str | None = None,
+        input_asset_id: str | None = None,
+        param_overrides: dict[str, Any] | None = None,
+        progress_callback: ProgressCallback | None = None,
+    ) -> OrchestrationResult:
+        """Execute full mutually-exclusive pipeline with stage-by-stage timing & DB logging."""
+        chat = self.repo.get_chat(chat_id)
+        if not chat:
+            raise ValueError(f"Chat '{chat_id}' not found.")
+
+        provider: Literal["lmstudio", "ollama"] = brain_provider or chat["brain_provider"]
+        model_id = (brain_model or chat["brain_model"] or "").strip()
+        if not model_id:
+            if provider == "lmstudio":
+                model_id = self.settings.lmstudio_default_model
+            else:
+                raise ValueError("Debes seleccionar un modelo de Ollama antes de generar.")
+        active_profile = profile_id or chat["profile_id"] or self.settings.default_profile_id
+
+        input_asset: dict[str, Any] | None = None
+        input_image_path: Path | None = None
+        if input_asset_id:
+            input_asset = self.repo.get_asset(input_asset_id)
+            if not input_asset or input_asset["chat_id"] != chat_id:
+                raise ValueError(f"Input asset '{input_asset_id}' not found in chat '{chat_id}'.")
+            input_image_path = self.resolve_asset_path(input_asset)
+            if not input_image_path.exists():
+                raise FileNotFoundError(f"Asset file missing on disk: {input_image_path}")
+
+        # Keep chat's last used brain/model/profile synced
+        self.repo.update_chat(
+            chat_id,
+            brain_provider=provider,
+            brain_model=model_id,
+            profile_id=active_profile,
+        )
+
+        # Fetch recent history BEFORE appending the new user turn
+        prior_messages = [
+            {"role": m["role"], "content": m["content"]}
+            for m in self.repo.list_messages(chat_id)[-6:]
+        ]
+
+        user_msg = self.repo.add_message(
+            chat_id=chat_id,
+            role="user",
+            content=user_prompt.strip(),
+            input_asset_id=input_asset_id,
+        )
+        mode: Literal["t2i", "edit"] = "edit" if input_image_path is not None else "t2i"
+        generation = self.repo.create_generation(
+            chat_id=chat_id,
+            user_message_id=user_msg["id"],
+            modality="image",
+            mode=mode,
+            brain_provider=provider,
+            brain_model=model_id,
+            profile_id=active_profile,
+            engine_name=self.image_engine.engine_name,
+            checkpoint_name=self.settings.flux_kontext_unet,
+            input_asset_id=input_asset_id,
+            params=param_overrides or {},
+        )
+        gen_id = generation["id"]
+
+        pipeline_t0 = time.perf_counter()
+        current_stage_id: int | None = None
+        current_stage_name: str = ""
+        current_stage_t0: float = pipeline_t0
+
+        async def begin_stage(stage_name: str, message: str) -> int:
+            nonlocal current_stage_id, current_stage_name, current_stage_t0
+            snap = await self.vram.get_snapshot()
+            current_stage_name = stage_name
+            current_stage_t0 = time.perf_counter()
+            row = self.repo.start_stage(
+                generation_id=gen_id,
+                stage_name=stage_name,
+                vram_used_mb=snap.gpu.vram_used_mb,
+                ram_used_mb=snap.ram.ram_used_mb,
+            )
+            current_stage_id = int(row["id"])
+            await _emit(
+                progress_callback,
+                PipelineProgressEvent(
+                    generation_id=gen_id,
+                    stage=stage_name,
+                    status="running",
+                    message=message,
+                    elapsed_ms=int((time.perf_counter() - pipeline_t0) * 1000),
+                    vram_used_mb=snap.gpu.vram_used_mb,
+                    vram_free_mb=snap.gpu.vram_free_mb,
+                    ram_available_mb=snap.ram.ram_available_mb,
+                ),
+            )
+            return current_stage_id
+
+        async def end_stage(
+            stage_id: int,
+            stage_name: str,
+            message: str,
+            *,
+            status: Literal["completed", "failed", "skipped"] = "completed",
+            details: dict[str, Any] | None = None,
+        ) -> None:
+            nonlocal current_stage_id
+            snap = await self.vram.get_snapshot()
+            dur_ms = int((time.perf_counter() - current_stage_t0) * 1000)
+            self.repo.finish_stage(
+                stage_id,
+                status=status,
+                duration_ms=dur_ms,
+                vram_used_mb=snap.gpu.vram_used_mb,
+                ram_used_mb=snap.ram.ram_used_mb,
+                details=details,
+            )
+            current_stage_id = None
+            await _emit(
+                progress_callback,
+                PipelineProgressEvent(
+                    generation_id=gen_id,
+                    stage=stage_name,
+                    status=status,
+                    message=message,
+                    elapsed_ms=int((time.perf_counter() - pipeline_t0) * 1000),
+                    stage_elapsed_ms=dur_ms,
+                    vram_used_mb=snap.gpu.vram_used_mb,
+                    vram_free_mb=snap.gpu.vram_free_mb,
+                    ram_available_mb=snap.ram.ram_available_mb,
+                    details=details or {},
+                ),
+            )
+
+        async with self.vram.gpu_lock:
+            self._active_generation_id = gen_id
+            self.repo.update_generation(gen_id, status="running")
+
+            try:
+                # ── Stage 1: Prepare memory for LLM ───────────────────────
+                self._check_cancelled(gen_id)
+                st1 = await begin_stage("vram_prepare", "Preparando memoria VRAM/RAM para el cerebro LLM...")
+                prep_llm = await self.vram.prepare_for_llm(provider)
+                await end_stage(st1, "vram_prepare", "Memoria lista para inferencia LLM.", details={"owner": prep_llm["owner"]})
+
+                # ── Stage 2: Translate prompt with LLM / VLM ──────────────
+                self._check_cancelled(gen_id)
+                st2 = await begin_stage(
+                    "llm_plan",
+                    f"Analizando solicitud con {provider} ({model_id})...",
+                )
+                llm_client = self.get_llm_client(provider)
+                plan = await self.translator.translate(
+                    client=llm_client,
+                    model_id=model_id,
+                    user_prompt=user_prompt,
+                    profile_id=active_profile,
+                    input_image_path=input_image_path,
+                    chat_history=prior_messages,
+                    param_overrides=param_overrides,
+                    context_length=self.settings.lmstudio_context_length,
+                )
+                self.repo.update_generation(
+                    gen_id,
+                    positive_prompt=plan.positive_prompt,
+                    negative_prompt=plan.negative_prompt,
+                    edit_instruction=plan.edit_instruction,
+                    llm_reasoning=plan.reasoning,
+                    params=plan.params.model_dump(),
+                )
+                await end_stage(
+                    st2,
+                    "llm_plan",
+                    "Prompt optimizado para FLUX.1 Kontext Dev.",
+                    details={
+                        "used_vision": plan.used_vision,
+                        "context_length": plan.context_length,
+                        "seed": plan.params.seed,
+                    },
+                )
+
+                # ── Stage 3: Strict VRAM/RAM Release Barrier ──────────────
+                self._check_cancelled(gen_id)
+                st3 = await begin_stage(
+                    "vram_release_llm",
+                    "Liberando modelo LLM de VRAM/RAM antes de ComfyUI...",
+                )
+                comfy_prep = await self.vram.prepare_for_comfyui(enforce_thresholds=True)
+                snap_after_llm = comfy_prep["snapshot"]
+                await end_stage(
+                    st3,
+                    "vram_release_llm",
+                    (
+                        f"Memoria liberada ({snap_after_llm['gpu']['vram_free_mb']} MiB VRAM / "
+                        f"{snap_after_llm['ram']['ram_available_mb']} MiB RAM disponibles)."
+                    ),
+                    details={
+                        "vram_free_mb": snap_after_llm["gpu"]["vram_free_mb"],
+                        "ram_available_mb": snap_after_llm["ram"]["ram_available_mb"],
+                    },
+                )
+
+                # ── Stage 4: Ensure ComfyUI is running ────────────────────
+                self._check_cancelled(gen_id)
+                st4 = await begin_stage("comfy_boot", "Verificando motor ComfyUI (--lowvram)...")
+                boot_info = await self.image_engine.ensure_running()
+                await end_stage(
+                    st4,
+                    "comfy_boot",
+                    "ComfyUI iniciado." if boot_info.get("started") else "ComfyUI activo y listo.",
+                    details=boot_info,
+                )
+
+                # ── Stage 5: Execute FLUX.1 Kontext Workflow ──────────────
+                self._check_cancelled(gen_id)
+                st5 = await begin_stage(
+                    "comfy_execute",
+                    "Ejecutando FLUX.1 Kontext Dev en ComfyUI...",
+                )
+
+                async def forward_comfy_progress(ev: PipelineProgressEvent) -> None:
+                    ev.elapsed_ms = int((time.perf_counter() - pipeline_t0) * 1000)
+                    await _emit(progress_callback, ev)
+
+                self.settings.ensure_data_dirs()
+                exec_result = await self.image_engine.execute(
+                    plan=plan,
+                    generation_id=gen_id,
+                    output_dir=self.settings.outputs_dir,
+                    input_image_path=input_image_path,
+                    progress_callback=forward_comfy_progress,
+                )
+
+                output_asset = self.repo.create_asset(
+                    chat_id=chat_id,
+                    role="output",
+                    asset_type=exec_result.modality,
+                    file_path=exec_result.relative_path,
+                    original_filename=exec_result.output_path.name,
+                    mime_type=exec_result.mime_type,
+                    width=exec_result.width,
+                    height=exec_result.height,
+                    size_bytes=exec_result.size_bytes,
+                    sha256=exec_result.sha256,
+                )
+                await end_stage(
+                    st5,
+                    "comfy_execute",
+                    f"Imagen generada ({exec_result.width}x{exec_result.height}).",
+                    details={
+                        "prompt_id": exec_result.prompt_id,
+                        "width": exec_result.width,
+                        "height": exec_result.height,
+                        "size_bytes": exec_result.size_bytes,
+                    },
+                )
+
+                # ── Stage 6: Post-generation VRAM Cleanup ─────────────────
+                st6 = await begin_stage("post_cleanup", "Liberando VRAM de ComfyUI tras finalizar...")
+                if self.settings.comfyui_free_after_generation:
+                    clean_res = await self.vram.release_comfyui()
+                    await end_stage(
+                        st6,
+                        "post_cleanup",
+                        "VRAM de GPU liberada correctamente.",
+                        details=clean_res.details,
+                    )
+                else:
+                    await end_stage(
+                        st6,
+                        "post_cleanup",
+                        "Limpieza automática desactivada por configuración.",
+                        status="skipped",
+                    )
+
+                total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
+                assistant_msg = self.repo.add_message(
+                    chat_id=chat_id,
+                    role="assistant",
+                    content=plan.assistant_reply,
+                )
+                final_params = plan.params.model_dump()
+                final_params["actual_width"] = exec_result.width
+                final_params["actual_height"] = exec_result.height
+                final_params["comfy_prompt_id"] = exec_result.prompt_id
+
+                self.repo.update_generation(
+                    gen_id,
+                    status="completed",
+                    assistant_message_id=assistant_msg["id"],
+                    params=final_params,
+                    output_asset_id=output_asset["id"],
+                    total_duration_ms=total_ms,
+                    completed=True,
+                )
+                hydrated_gen = self.repo.get_generation(gen_id)
+                assert hydrated_gen is not None
+
+                return OrchestrationResult(
+                    generation=hydrated_gen,
+                    user_message=user_msg,
+                    assistant_message=assistant_msg,
+                    input_asset=input_asset,
+                    output_asset=output_asset,
+                    total_duration_ms=total_ms,
+                )
+
+            except MediaGenerationCancelledError as exc:
+                total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
+                if current_stage_id is not None:
+                    await end_stage(
+                        current_stage_id,
+                        current_stage_name,
+                        "Generación cancelada por el usuario.",
+                        status="skipped",
+                        details={"cancelled": True},
+                    )
+                await self.vram.release_comfyui()
+                self.repo.update_generation(
+                    gen_id,
+                    status="cancelled",
+                    error_message=str(exc),
+                    total_duration_ms=total_ms,
+                    completed=True,
+                )
+                await _emit(
+                    progress_callback,
+                    PipelineProgressEvent(
+                        generation_id=gen_id,
+                        stage=current_stage_name or "cancelled",
+                        status="cancelled",
+                        message="Generación cancelada.",
+                        elapsed_ms=total_ms,
+                    ),
+                )
+                raise
+
+            except Exception as exc:
+                total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
+                if current_stage_id is not None:
+                    await end_stage(
+                        current_stage_id,
+                        current_stage_name,
+                        f"Error en {current_stage_name}: {exc}",
+                        status="failed",
+                        details={"error": str(exc)},
+                    )
+                await self.vram.release_comfyui()
+                self.repo.update_generation(
+                    gen_id,
+                    status="failed",
+                    error_message=str(exc),
+                    total_duration_ms=total_ms,
+                    completed=True,
+                )
+                raise
+
+            finally:
+                self._cancel_requested_for.discard(gen_id)
+                self._active_generation_id = None
+                self.vram.set_owner("idle")

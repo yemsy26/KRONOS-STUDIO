@@ -1,0 +1,440 @@
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Copy,
+  Download,
+  ImagePlus,
+  Maximize2,
+  Sparkles,
+  Wand2,
+  X,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { formatDuration } from "../api";
+import type {
+  AssetRecord,
+  GenerationProfile,
+  GenerationRecord,
+  MessageRecord,
+  PipelineProgressEvent,
+} from "../types";
+import { BeforeAfterCompare } from "./BeforeAfterCompare";
+import { LiveProgressCard } from "./LiveProgressCard";
+
+const STAGE_LABELS: Record<string, string> = {
+  vram_prepare: "Preparar VRAM",
+  llm_plan: "Cerebro LLM/VLM",
+  vram_release_llm: "Descarga LLM",
+  comfy_boot: "ComfyUI Boot",
+  comfy_execute: "FLUX.1 Kontext",
+  post_cleanup: "Limpieza GPU",
+};
+
+const QUICK_STARTERS: Array<{
+  title: string;
+  profileId: string;
+  prompt: string;
+}> = [
+  {
+    title: "Retrato editorial 85mm",
+    profileId: "realism",
+    prompt:
+      "Retrato fotográfico editorial de un relojero en su taller iluminado por ventana lateral al atardecer, lente 85mm, textura natural de piel y metales.",
+  },
+  {
+    title: "Escena anime cinematográfica",
+    profileId: "anime",
+    prompt:
+      "Estación de tren japonesa bajo lluvia suave al anochecer con reflejos cálidos en el asfalto y un viajero con paraguas transparente, estilo anime moderno de alto presupuesto.",
+  },
+  {
+    title: "Producto comercial de estudio",
+    profileId: "objects_apparel",
+    prompt:
+      "Fotografía comercial de estudio de unos auriculares inalámbricos negros mate con acentos de latón cepillado sobre piedra volcánica oscura, iluminación suave controlada.",
+  },
+  {
+    title: "Transformación / Edición con foto",
+    profileId: "real_to_anime",
+    prompt:
+      "Adjunta o arrastra una imagen aquí y pídeme: pasar de real a anime, anime a real, cambiar ropa/objetos o corregir defectos conservando la identidad.",
+  },
+];
+
+interface MessageThreadProps {
+  messages: MessageRecord[];
+  profiles: GenerationProfile[];
+  isGenerating: boolean;
+  liveStartedAtMs: number | null;
+  liveEvents: PipelineProgressEvent[];
+  isCancelling: boolean;
+  onCancelGeneration: () => void;
+  onUseOutputAsReference: (asset: AssetRecord) => void;
+  onReuseSeed: (seed: number) => void;
+  onPickStarter: (prompt: string, profileId: string) => void;
+}
+
+export function MessageThread({
+  messages,
+  profiles,
+  isGenerating,
+  liveStartedAtMs,
+  liveEvents,
+  isCancelling,
+  onCancelGeneration,
+  onUseOutputAsReference,
+  onReuseSeed,
+  onPickStarter,
+}: MessageThreadProps) {
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length, isGenerating, liveEvents.length]);
+
+  const profileName = (id: string) =>
+    profiles.find((p) => p.id === id)?.short_label ?? id;
+
+  return (
+    <div className="studio-grid-bg relative flex-1 overflow-y-auto px-4 py-6 sm:px-8">
+      <div className="mx-auto max-w-4xl space-y-5">
+        {messages.length === 0 && !isGenerating ? (
+          <div className="flex flex-col items-center justify-center py-10 text-center">
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30">
+              <Sparkles className="h-6 w-6" />
+            </div>
+            <h2 className="mt-4 text-lg font-semibold text-slate-100">
+              Estudio de Imagen Local · FLUX.1 Kontext Dev
+            </h2>
+            <p className="mt-1.5 max-w-xl text-xs leading-relaxed text-slate-400">
+              Describe la imagen que deseas crear desde cero, o arrastra una fotografía para
+              corregirla, cambiar prendas/objetos o transformarla entre Realismo y Anime. La VRAM
+              se libera automáticamente entre el cerebro LLM y ComfyUI.
+            </p>
+
+            <div className="mt-7 grid w-full grid-cols-1 gap-2.5 text-left sm:grid-cols-2">
+              {QUICK_STARTERS.map((item) => (
+                <button
+                  key={item.title}
+                  type="button"
+                  onClick={() => onPickStarter(item.prompt, item.profileId)}
+                  className="group rounded-xl border border-slate-800/90 bg-[#10141d]/90 p-3.5 transition hover:border-amber-500/40 hover:bg-[#141a26]"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-100 group-hover:text-amber-300">
+                      {item.title}
+                    </span>
+                    <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                      {profileName(item.profileId)}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-slate-400">
+                    {item.prompt}
+                  </p>
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          messages.map((msg) =>
+            msg.role === "user" ? (
+              <div key={msg.id} className="flex justify-end">
+                <div className="max-w-2xl rounded-2xl border border-amber-500/25 bg-amber-500/[0.08] px-4 py-3 text-sm text-slate-100">
+                  {msg.input_asset && (
+                    <div className="mb-2.5 flex items-center gap-3 rounded-xl border border-slate-800 bg-[#090b10]/80 p-2">
+                      <img
+                        src={msg.input_asset.url}
+                        alt={msg.input_asset.original_filename ?? "Referencia"}
+                        onClick={() => setLightboxUrl(msg.input_asset!.url)}
+                        className="h-16 w-16 cursor-zoom-in rounded-lg object-cover ring-1 ring-slate-700"
+                      />
+                      <div className="min-w-0 text-xs">
+                        <span className="inline-block rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                          Imagen adjunta
+                        </span>
+                        <p className="mt-1 truncate text-slate-300">
+                          {msg.input_asset.original_filename ?? "referencia.png"}
+                        </p>
+                        {msg.input_asset.width && msg.input_asset.height && (
+                          <p className="text-[10px] text-slate-500 tabular-nums">
+                            {msg.input_asset.width}×{msg.input_asset.height} px
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                  <p className="whitespace-pre-wrap text-[13px] leading-relaxed">{msg.content}</p>
+                </div>
+              </div>
+            ) : (
+              <AssistantGenerationCard
+                key={msg.id}
+                message={msg}
+                profileLabel={
+                  msg.generation ? profileName(msg.generation.profile_id) : "Estudio"
+                }
+                onInspectUrl={setLightboxUrl}
+                onUseOutputAsReference={onUseOutputAsReference}
+                onReuseSeed={onReuseSeed}
+              />
+            ),
+          )
+        )}
+
+        {isGenerating && liveStartedAtMs !== null && (
+          <LiveProgressCard
+            startedAtMs={liveStartedAtMs}
+            events={liveEvents}
+            isCancelling={isCancelling}
+            onCancel={onCancelGeneration}
+          />
+        )}
+
+        <div ref={bottomRef} />
+      </div>
+
+      {/* Fullscreen Lightbox */}
+      {lightboxUrl && (
+        <div
+          onClick={() => setLightboxUrl(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-6 backdrop-blur-sm"
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxUrl(null)}
+            className="absolute top-4 right-4 rounded-full bg-slate-900/90 p-2 text-slate-200 ring-1 ring-slate-700 hover:bg-slate-800"
+            aria-label="Cerrar vista ampliada"
+          >
+            <X className="h-5 w-5" />
+          </button>
+          <img
+            src={lightboxUrl}
+            alt="Vista completa"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[90vh] max-w-[92vw] rounded-xl border border-slate-700 object-contain shadow-2xl"
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AssistantGenerationCard({
+  message,
+  profileLabel,
+  onInspectUrl,
+  onUseOutputAsReference,
+  onReuseSeed,
+}: {
+  message: MessageRecord;
+  profileLabel: string;
+  onInspectUrl: (url: string) => void;
+  onUseOutputAsReference: (asset: AssetRecord) => void;
+  onReuseSeed: (seed: number) => void;
+}) {
+  const [showRecipe, setShowRecipe] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const gen: GenerationRecord | null = message.generation;
+
+  const copyText = (key: string, text: string) => {
+    void navigator.clipboard?.writeText(text);
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey(null), 1500);
+  };
+
+  const seed = typeof gen?.params?.seed === "number" ? gen.params.seed : null;
+  const steps = gen?.params?.steps;
+  const guidance = gen?.params?.guidance;
+
+  return (
+    <div className="rounded-2xl border border-slate-800/90 bg-[#10141d] p-4 shadow-md shadow-black/25">
+      {/* Assistant Summary */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <div className="flex h-6 w-6 items-center justify-center rounded-md bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30">
+            <Wand2 className="h-3.5 w-3.5" />
+          </div>
+          <span className="text-xs font-semibold text-slate-200">KRONOS STUDIO</span>
+          {gen && (
+            <>
+              <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                {gen.mode === "edit" ? "Edición Kontext" : "T2I Kontext"}
+              </span>
+              <span className="rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-400">
+                {profileLabel}
+              </span>
+            </>
+          )}
+        </div>
+
+        {gen?.total_duration_ms !== null && gen?.total_duration_ms !== undefined && (
+          <span className="inline-flex items-center gap-1 rounded-full border border-slate-800 bg-[#090b10] px-2.5 py-0.5 font-mono text-[11px] text-emerald-300 tabular-nums">
+            <Clock className="h-3 w-3" />
+            {formatDuration(gen.total_duration_ms)}
+          </span>
+        )}
+      </div>
+
+      <p className="mt-2.5 text-[13px] leading-relaxed text-slate-300">{message.content}</p>
+
+      {/* Output Visual */}
+      {gen?.output_asset && (
+        <div className="mt-3.5 space-y-2.5">
+          {gen.mode === "edit" && gen.input_asset ? (
+            <BeforeAfterCompare
+              beforeUrl={gen.input_asset.url}
+              afterUrl={gen.output_asset.url}
+              onInspectUrl={onInspectUrl}
+            />
+          ) : (
+            <div className="group relative overflow-hidden rounded-xl border border-slate-800 bg-[#090b10]">
+              <img
+                src={gen.output_asset.url}
+                alt="Imagen generada"
+                onClick={() => onInspectUrl(gen.output_asset!.url)}
+                className="block max-h-[540px] w-full cursor-zoom-in object-contain"
+              />
+              <button
+                type="button"
+                onClick={() => onInspectUrl(gen.output_asset!.url)}
+                className="absolute top-2.5 right-2.5 rounded-lg bg-slate-950/80 p-1.5 text-slate-200 opacity-0 ring-1 ring-slate-700 transition group-hover:opacity-100 hover:bg-slate-900"
+                title="Ampliar imagen"
+              >
+                <Maximize2 className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Action Toolbar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400 tabular-nums">
+              {gen.output_asset.width && gen.output_asset.height && (
+                <span>
+                  {gen.output_asset.width}×{gen.output_asset.height} px
+                </span>
+              )}
+              <span>· {(gen.output_asset.size_bytes / 1024).toFixed(0)} KB</span>
+              {steps !== undefined && <span>· {String(steps)} pasos</span>}
+              {guidance !== undefined && <span>· G {String(guidance)}</span>}
+              {seed !== null && (
+                <button
+                  type="button"
+                  onClick={() => onReuseSeed(seed)}
+                  className="rounded bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:bg-slate-700 hover:text-amber-300"
+                  title="Reutilizar esta semilla en el compositor"
+                >
+                  seed:{seed}
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onUseOutputAsReference(gen.output_asset!)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/20"
+              >
+                <ImagePlus className="h-3.5 w-3.5" />
+                Editar esta imagen
+              </button>
+              <a
+                href={gen.output_asset.url}
+                download={`kronos_${gen.id.slice(0, 8)}.png`}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-800/70 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:bg-slate-700"
+              >
+                <Download className="h-3.5 w-3.5" />
+                PNG
+              </a>
+              <button
+                type="button"
+                onClick={() => setShowRecipe((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-[#090b10] px-2.5 py-1 text-[11px] text-slate-300 transition hover:border-slate-700"
+              >
+                Receta y tiempos
+                {showRecipe ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Collapsible Recipe & Per-Stage Timing Inspector */}
+      {gen && showRecipe && (
+        <div className="mt-3.5 space-y-3 rounded-xl border border-slate-800 bg-[#090b10] p-3.5 text-xs">
+          {/* Stage Timings */}
+          {gen.stages && gen.stages.length > 0 && (
+            <div>
+              <div className="mb-1.5 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                Tiempos por etapa
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-6">
+                {gen.stages.map((st) => (
+                  <div
+                    key={st.id}
+                    className="rounded-lg border border-slate-800/90 bg-[#10141d] px-2.5 py-1.5"
+                  >
+                    <div className="truncate text-[10px] text-slate-400">
+                      {STAGE_LABELS[st.stage_name] ?? st.stage_name}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] font-semibold text-slate-200 tabular-nums">
+                      {formatDuration(st.duration_ms)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Prompts */}
+          <div className="space-y-2">
+            <div>
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-semibold tracking-wider text-emerald-400 uppercase">
+                  Prompt Positivo (FLUX.1 Kontext)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => copyText("pos", gen.positive_prompt)}
+                  className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-slate-200"
+                >
+                  {copiedKey === "pos" ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  Copiar
+                </button>
+              </div>
+              <p className="mt-1 rounded-lg border border-slate-800 bg-[#10141d] p-2.5 font-mono text-[11px] leading-relaxed text-slate-300">
+                {gen.positive_prompt}
+              </p>
+            </div>
+
+            {gen.negative_prompt && (
+              <div>
+                <span className="text-[10px] font-semibold tracking-wider text-rose-400 uppercase">
+                  Restricciones / Negativo
+                </span>
+                <p className="mt-1 rounded-lg border border-slate-800 bg-[#10141d] p-2 font-mono text-[11px] text-slate-400">
+                  {gen.negative_prompt}
+                </p>
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1 text-[11px] text-slate-500">
+              <span>Cerebro: {gen.brain_provider} / {gen.brain_model}</span>
+              <span>Motor: {gen.checkpoint_name}</span>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

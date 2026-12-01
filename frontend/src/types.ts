@@ -1,0 +1,231 @@
+export type BrainProvider = "lmstudio" | "ollama";
+
+export interface GpuTelemetry {
+  available: boolean;
+  name: string;
+  vram_total_mb: number;
+  vram_used_mb: number;
+  vram_free_mb: number;
+  gpu_util_pct: number;
+}
+
+export interface RamTelemetry {
+  ram_total_mb: number;
+  ram_used_mb: number;
+  ram_available_mb: number;
+  ram_percent: number;
+}
+
+export interface TelemetryPayload {
+  gpu: GpuTelemetry;
+  ram: RamTelemetry;
+  captured_at: string;
+  vram_owner: "idle" | "llm" | "comfyui";
+  active_job: ActiveJobRef | null;
+}
+
+export interface ActiveJobRef {
+  job_id: string;
+  chat_id: string;
+  status: string;
+  events_url?: string;
+}
+
+export interface EngineHealth {
+  provider?: BrainProvider;
+  engine_name?: string;
+  online: boolean;
+  base_url: string;
+  loaded_models?: string[];
+  available_models_count?: number;
+  version?: string;
+  gpu_name?: string;
+  queue_running?: number;
+  queue_pending?: number;
+  error?: string | null;
+}
+
+export interface SystemStatus {
+  telemetry: {
+    gpu: GpuTelemetry;
+    ram: RamTelemetry;
+    captured_at: string;
+  };
+  vram_owner: "idle" | "llm" | "comfyui";
+  active_job: ActiveJobRef | null;
+  engines: {
+    lmstudio: EngineHealth;
+    ollama: EngineHealth;
+    comfyui: EngineHealth;
+  };
+  config: {
+    primary_image_model: string;
+    lmstudio_context_length: number;
+    comfyui_lowvram: boolean;
+    comfyui_reserve_vram_gb: number;
+    vram_min_free_mb: number;
+    ram_min_free_mb: number;
+    video_ready: boolean;
+    v1_modality: string;
+  };
+}
+
+export interface LLMModelInfo {
+  id: string;
+  provider: BrainProvider;
+  display_name: string;
+  size_bytes: number;
+  architecture: string;
+  params: string;
+  quantization: string;
+  supports_vision: boolean;
+  supports_tools: boolean;
+  is_loaded: boolean;
+  loaded_context_length: number | null;
+  max_context_length: number | null;
+}
+
+export interface ModelsResponse {
+  lmstudio: LLMModelInfo[];
+  ollama: LLMModelInfo[];
+  errors: {
+    lmstudio: string | null;
+    ollama: string | null;
+  };
+  defaults: {
+    brain_provider: BrainProvider;
+    lmstudio_model: string;
+    profile_id: string;
+    context_length: number;
+  };
+}
+
+export interface GenerationProfile {
+  id: string;
+  name: string;
+  short_label: string;
+  description: string;
+  recommended_mode: "auto" | "t2i" | "edit";
+  defaults: {
+    width: number;
+    height: number;
+    steps: number;
+    guidance: number;
+    sampler_name: string;
+    scheduler: string;
+    denoise: number;
+  };
+}
+
+export interface ChatSummary {
+  id: string;
+  title: string;
+  brain_provider: BrainProvider;
+  brain_model: string;
+  profile_id: string;
+  is_archived: number;
+  created_at: string;
+  updated_at: string;
+  message_count?: number;
+  generation_count?: number;
+}
+
+export interface AssetRecord {
+  id: string;
+  chat_id: string;
+  asset_type: "image" | "video";
+  role: "upload" | "output" | "mask" | "reference";
+  file_path: string;
+  original_filename: string | null;
+  mime_type: string;
+  width: number | null;
+  height: number | null;
+  size_bytes: number;
+  sha256: string;
+  created_at: string;
+  url: string;
+}
+
+export interface GenerationStageRecord {
+  id: number;
+  generation_id: string;
+  stage_name: string;
+  status: "running" | "completed" | "failed" | "skipped";
+  started_at: string;
+  ended_at: string | null;
+  duration_ms: number | null;
+  vram_used_mb: number | null;
+  ram_used_mb: number | null;
+  details: Record<string, unknown>;
+}
+
+export interface GenerationRecord {
+  id: string;
+  chat_id: string;
+  user_message_id: string | null;
+  assistant_message_id: string | null;
+  modality: "image" | "video";
+  mode: "t2i" | "edit" | "upscale" | "video";
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  brain_provider: BrainProvider;
+  brain_model: string;
+  profile_id: string;
+  engine_name: string;
+  checkpoint_name: string;
+  positive_prompt: string;
+  negative_prompt: string;
+  edit_instruction: string;
+  llm_reasoning: string;
+  params: Record<string, unknown>;
+  input_asset_id: string | null;
+  output_asset_id: string | null;
+  input_asset: AssetRecord | null;
+  output_asset: AssetRecord | null;
+  total_duration_ms: number | null;
+  error_message: string | null;
+  created_at: string;
+  completed_at: string | null;
+  stages: GenerationStageRecord[];
+}
+
+export interface MessageRecord {
+  id: string;
+  chat_id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  input_asset_id: string | null;
+  input_asset: AssetRecord | null;
+  generation: GenerationRecord | null;
+  created_at: string;
+}
+
+export interface ChatThread {
+  chat: ChatSummary;
+  messages: MessageRecord[];
+  generations: GenerationRecord[];
+}
+
+export interface PipelineProgressEvent {
+  generation_id: string;
+  stage: string;
+  status: "running" | "completed" | "failed" | "cancelled" | "skipped";
+  message: string;
+  step: number | null;
+  total_steps: number | null;
+  progress_pct: number | null;
+  elapsed_ms: number;
+  stage_elapsed_ms: number;
+  vram_used_mb: number | null;
+  vram_free_mb: number | null;
+  ram_available_mb: number | null;
+  timestamp: string;
+  details: Record<string, unknown>;
+}
+
+export interface GenerationParamsOverride {
+  width?: number;
+  height?: number;
+  steps?: number;
+  guidance?: number;
+  seed?: number;
+}

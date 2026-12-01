@@ -1,0 +1,100 @@
+-- KRONOS STUDIO (V1) SQLite Schema
+-- Requires: PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chats (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    brain_provider TEXT NOT NULL CHECK (brain_provider IN ('lmstudio', 'ollama')),
+    brain_model TEXT NOT NULL DEFAULT '',
+    profile_id TEXT NOT NULL DEFAULT 'realism',
+    is_archived INTEGER NOT NULL DEFAULT 0 CHECK (is_archived IN (0, 1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS assets (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    asset_type TEXT NOT NULL DEFAULT 'image' CHECK (asset_type IN ('image', 'video')),
+    role TEXT NOT NULL CHECK (role IN ('upload', 'output', 'mask', 'reference')),
+    file_path TEXT NOT NULL,
+    original_filename TEXT,
+    mime_type TEXT NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    duration_ms INTEGER,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+    content TEXT NOT NULL,
+    input_asset_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS generations (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    user_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+    assistant_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+    modality TEXT NOT NULL DEFAULT 'image' CHECK (modality IN ('image', 'video')),
+    mode TEXT NOT NULL DEFAULT 't2i' CHECK (mode IN ('t2i', 'edit', 'upscale', 'video')),
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+    brain_provider TEXT NOT NULL CHECK (brain_provider IN ('lmstudio', 'ollama')),
+    brain_model TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    engine_name TEXT NOT NULL DEFAULT 'comfyui_flux_kontext',
+    checkpoint_name TEXT NOT NULL DEFAULT 'flux1-kontext-dev-Q4_K_M.gguf',
+    positive_prompt TEXT NOT NULL DEFAULT '',
+    negative_prompt TEXT NOT NULL DEFAULT '',
+    edit_instruction TEXT NOT NULL DEFAULT '',
+    llm_reasoning TEXT NOT NULL DEFAULT '',
+    params_json TEXT NOT NULL DEFAULT '{}',
+    input_asset_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
+    output_asset_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
+    total_duration_ms INTEGER,
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    completed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS generation_stages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    generation_id TEXT NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    stage_name TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'skipped')),
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    duration_ms INTEGER,
+    vram_used_mb INTEGER,
+    ram_used_mb INTEGER,
+    details_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_chats_updated
+    ON chats (is_archived, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_assets_chat
+    ON assets (chat_id, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_messages_chat
+    ON messages (chat_id, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_generations_chat
+    ON generations (chat_id, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_generations_assistant_msg
+    ON generations (assistant_message_id);
+
+CREATE INDEX IF NOT EXISTS idx_stages_generation
+    ON generation_stages (generation_id, id);

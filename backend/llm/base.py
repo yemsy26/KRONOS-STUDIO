@@ -1,0 +1,179 @@
+"""Shared contracts, schemas, and multimodal helpers for local LLM brains."""
+
+from __future__ import annotations
+
+import base64
+import io
+import re
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Literal
+
+from PIL import Image
+from pydantic import BaseModel, Field, field_validator
+
+THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+
+
+class LLMError(RuntimeError):
+    """Base error for local LLM provider communication or loading failures."""
+
+
+class PromptTranslationError(LLMError):
+    """Raised when an LLM output cannot be parsed or validated into a PromptPlan."""
+
+
+class LLMModelInfo(BaseModel):
+    id: str
+    provider: Literal["lmstudio", "ollama"]
+    display_name: str
+    size_bytes: int = 0
+    architecture: str = ""
+    params: str = ""
+    quantization: str = ""
+    supports_vision: bool = False
+    supports_tools: bool = False
+    is_loaded: bool = False
+    loaded_context_length: int | None = None
+    max_context_length: int | None = None
+
+
+class LLMHealthStatus(BaseModel):
+    provider: Literal["lmstudio", "ollama"]
+    online: bool
+    base_url: str
+    loaded_models: list[str] = Field(default_factory=list)
+    available_models_count: int = 0
+    error: str | None = None
+
+
+class ChatMessageInput(BaseModel):
+    role: Literal["system", "user", "assistant"]
+    content: str
+    image_path: Path | None = None
+
+
+class LLMResponse(BaseModel):
+    provider: Literal["lmstudio", "ollama"]
+    model: str
+    content: str
+    reasoning: str = ""
+    duration_ms: int = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    context_length: int | None = None
+
+
+class GenerationParams(BaseModel):
+    width: int = Field(default=1024, ge=512, le=1536)
+    height: int = Field(default=1024, ge=512, le=1536)
+    steps: int = Field(default=20, ge=8, le=40)
+    guidance: float = Field(default=2.5, ge=1.0, le=7.0)
+    seed: int = Field(default=0, ge=0, le=9_007_199_254_740_991)
+    sampler_name: str = "euler"
+    scheduler: str = "simple"
+    denoise: float = Field(default=1.0, ge=0.1, le=1.0)
+
+    @field_validator("width", "height", mode="before")
+    @classmethod
+    def _snap_to_multiple_of_16(cls, value: object) -> int:
+        if value is None:
+            return 1024
+        num = int(float(value))
+        num = max(512, min(1536, num))
+        return max(512, (num // 16) * 16)
+
+    @field_validator("steps", mode="before")
+    @classmethod
+    def _clamp_steps(cls, value: object) -> int:
+        if value is None:
+            return 20
+        return max(8, min(40, int(float(value))))
+
+    @field_validator("guidance", mode="before")
+    @classmethod
+    def _clamp_guidance(cls, value: object) -> float:
+        if value is None:
+            return 2.5
+        return round(max(1.0, min(7.0, float(value))), 2)
+
+
+class PromptPlan(BaseModel):
+    """Validated generation/edit plan translated by the local LLM for ComfyUI."""
+
+    mode: Literal["t2i", "edit"]
+    profile_id: str
+    positive_prompt: str = Field(min_length=5)
+    negative_prompt: str = ""
+    edit_instruction: str = ""
+    assistant_reply: str = ""
+    reasoning: str = ""
+    params: GenerationParams
+    used_vision: bool = False
+    brain_provider: Literal["lmstudio", "ollama"]
+    brain_model: str
+    llm_duration_ms: int = 0
+    context_length: int | None = None
+
+
+def strip_thinking_tags(text: str) -> tuple[str, str]:
+    """Separate `<think>...</think>` blocks from the visible answer text."""
+    thoughts = [
+        m.group(0).replace("<think>", "").replace("</think>", "").strip()
+        for m in THINK_BLOCK_RE.finditer(text)
+    ]
+    cleaned = THINK_BLOCK_RE.sub("", text).strip()
+    return cleaned, "\n".join(t for t in thoughts if t)
+
+
+def encode_image_for_vlm(image_path: Path, *, max_edge: int = 1024) -> tuple[str, str]:
+    """Resize an image safely for VLM inspection and return `(base64_str, mime_type)`."""
+    path = Path(image_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Input image not found: {path}")
+
+    with Image.open(path) as img:
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=88, optimize=True)
+        encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+        return encoded, "image/jpeg"
+
+
+class BaseLLMClient(ABC):
+    """Abstract interface implemented by LM Studio and Ollama connectors."""
+
+    provider: Literal["lmstudio", "ollama"]
+
+    @abstractmethod
+    async def health(self) -> LLMHealthStatus:
+        """Check engine reachability and loaded models."""
+
+    @abstractmethod
+    async def list_models(self) -> list[LLMModelInfo]:
+        """Return usable local chat/vision models."""
+
+    @abstractmethod
+    async def ensure_model_loaded(
+        self, model_id: str, *, context_length: int | None = None
+    ) -> dict[str, object]:
+        """Ensure target model is loaded under controlled context limits."""
+
+    @abstractmethod
+    async def chat(
+        self,
+        *,
+        model_id: str,
+        messages: list[ChatMessageInput],
+        temperature: float = 0.35,
+        max_tokens: int = 2048,
+        context_length: int | None = None,
+        json_mode: bool = False,
+    ) -> LLMResponse:
+        """Execute a chat/vision completion request."""
+
+    @abstractmethod
+    async def unload_all(self) -> bool:
+        """Unload all loaded models from VRAM/RAM."""

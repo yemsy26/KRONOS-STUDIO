@@ -1,0 +1,36 @@
+[project]
+name = "kronos-studio"
+version = "1.0.0"
+description = "Local AI image generation and editing studio backed by Ollama, LM Studio, and ComfyUI (FLUX.1 Kontext Dev)."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "httpx>=0.28.0",
+    "websockets>=14.0",
+    "pillow>=11.0.0",
+    "psutil>=6.1.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "python-multipart>=0.0.20",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.9.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "live: integration tests requiring live local GPU/LM Studio/Ollama/ComfyUI runtimes",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

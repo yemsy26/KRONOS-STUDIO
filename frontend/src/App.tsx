@@ -1,0 +1,498 @@
+import { AlertCircle, Upload, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api } from "./api";
+import { Composer } from "./components/Composer";
+import { MessageThread } from "./components/MessageThread";
+import { Sidebar } from "./components/Sidebar";
+import { StudioHeader } from "./components/StudioHeader";
+import type {
+  ActiveJobRef,
+  AssetRecord,
+  BrainProvider,
+  ChatSummary,
+  ChatThread,
+  GenerationParamsOverride,
+  GenerationProfile,
+  ModelsResponse,
+  PipelineProgressEvent,
+  SystemStatus,
+  TelemetryPayload,
+} from "./types";
+
+export function App() {
+  const [chats, setChats] = useState<ChatSummary[]>([]);
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [thread, setThread] = useState<ChatThread | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+
+  const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
+  const [telemetry, setTelemetry] = useState<TelemetryPayload | null>(null);
+  const [modelsData, setModelsData] = useState<ModelsResponse | null>(null);
+  const [profiles, setProfiles] = useState<GenerationProfile[]>([]);
+
+  // Composer state synced to active chat
+  const [provider, setProvider] = useState<BrainProvider>("lmstudio");
+  const [modelId, setModelId] = useState("");
+  const [profileId, setProfileId] = useState("realism");
+  const [prompt, setPrompt] = useState("");
+  const [attachedAsset, setAttachedAsset] = useState<AssetRecord | null>(null);
+  const [paramsOverride, setParamsOverride] = useState<GenerationParamsOverride>({});
+
+  // Live execution & UI feedback state
+  const [activeJob, setActiveJob] = useState<ActiveJobRef | null>(null);
+  const [liveStartedAtMs, setLiveStartedAtMs] = useState<number | null>(null);
+  const [liveEvents, setLiveEvents] = useState<PipelineProgressEvent[]>([]);
+  const [isCancelling, setIsCancelling] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
+  const [isFreeingVram, setIsFreeingVram] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [notice, setNotice] = useState<{ kind: "error" | "info"; text: string } | null>(null);
+
+  const sseRef = useRef<EventSource | null>(null);
+
+  const showNotice = useCallback((kind: "error" | "info", text: string) => {
+    setNotice({ kind, text });
+  }, []);
+
+  const loadChats = useCallback(async (q = "") => {
+    const list = await api.listChats(q);
+    setChats(list);
+    return list;
+  }, []);
+
+  const loadThread = useCallback(async (chatId: string) => {
+    const data = await api.getChatThread(chatId);
+    setThread(data);
+    setActiveChatId(chatId);
+    setProvider(data.chat.brain_provider);
+    setModelId(data.chat.brain_model);
+    setProfileId(data.chat.profile_id);
+  }, []);
+
+  const refreshSystem = useCallback(async () => {
+    const [status, models, profs] = await Promise.all([
+      api.getSystemStatus(),
+      api.getModels(),
+      api.getProfiles(),
+    ]);
+    setSystemStatus(status);
+    setModelsData(models);
+    setProfiles(profs);
+    return { status, models };
+  }, []);
+
+  const attachJobStream = useCallback(
+    (job: ActiveJobRef) => {
+      sseRef.current?.close();
+      setActiveJob(job);
+      setLiveStartedAtMs(Date.now());
+      setLiveEvents([]);
+      setIsCancelling(false);
+
+      const es = new EventSource(`/api/jobs/${job.job_id}/events`);
+      sseRef.current = es;
+
+      es.addEventListener("progress", (ev) => {
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data) as PipelineProgressEvent;
+          setLiveEvents((prev) => [...prev, parsed]);
+        } catch {
+          // ignore malformed frame
+        }
+      });
+
+      const finalize = async (
+        kind: "completed" | "cancelled" | "error",
+        message?: string,
+      ) => {
+        es.close();
+        sseRef.current = null;
+        setActiveJob(null);
+        setLiveStartedAtMs(null);
+        setIsCancelling(false);
+        await Promise.all([
+          loadChats(searchQuery),
+          loadThread(job.chat_id),
+          api.getTelemetry().then(setTelemetry).catch(() => undefined),
+        ]);
+        if (kind === "error" && message) {
+          showNotice("error", message);
+        } else if (kind === "cancelled") {
+          showNotice("info", "Generación cancelada y GPU liberada.");
+        }
+      };
+
+      es.addEventListener("completed", () => {
+        void finalize("completed");
+      });
+
+      es.addEventListener("cancelled", () => {
+        void finalize("cancelled");
+      });
+
+      es.addEventListener("error", (ev) => {
+        const msgEvent = ev as MessageEvent;
+        if (msgEvent.data) {
+          try {
+            const parsed = JSON.parse(msgEvent.data) as { message?: string };
+            void finalize("error", parsed.message ?? "Error durante la generación.");
+            return;
+          } catch {
+            // fall through
+          }
+        }
+        // Only treat connection drop as error if stream actually closed
+        if (es.readyState === EventSource.CLOSED) {
+          void finalize("error", "Se perdió la conexión con el stream de generación.");
+        }
+      });
+    },
+    [loadChats, loadThread, searchQuery, showNotice],
+  );
+
+  // Initial bootstrap
+  useEffect(() => {
+    let mounted = true;
+    void (async () => {
+      try {
+        const [{ models }, existingChats, runningJob] = await Promise.all([
+          refreshSystem(),
+          loadChats(""),
+          api.getActiveJob(),
+        ]);
+        if (!mounted) return;
+
+        if (existingChats.length > 0) {
+          await loadThread(existingChats[0].id);
+        } else {
+          const defaultModel =
+            models.lmstudio[0]?.id ?? models.defaults.lmstudio_model ?? "";
+          const created = await api.createChat({
+            title: "Estudio principal",
+            brain_provider: models.defaults.brain_provider,
+            brain_model: defaultModel,
+            profile_id: models.defaults.profile_id,
+          });
+          await loadChats("");
+          await loadThread(created.id);
+        }
+
+        if (runningJob) {
+          attachJobStream(runningJob);
+        }
+      } catch (err) {
+        if (mounted) {
+          showNotice(
+            "error",
+            err instanceof Error ? err.message : "No se pudo conectar al backend de KRONOS.",
+          );
+        }
+      }
+    })();
+
+    return () => {
+      mounted = false;
+      sseRef.current?.close();
+    };
+  }, [attachJobStream, loadChats, loadThread, refreshSystem, showNotice]);
+
+  // Live hardware telemetry polling (every 3s)
+  useEffect(() => {
+    const tick = () => {
+      void api.getTelemetry().then(setTelemetry).catch(() => undefined);
+    };
+    tick();
+    const id = window.setInterval(tick, 3000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Debounced sidebar search
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      void loadChats(searchQuery).catch(() => undefined);
+    }, 180);
+    return () => window.clearTimeout(id);
+  }, [loadChats, searchQuery]);
+
+  // Ensure selected model stays valid when switching provider
+  const handleProviderChange = async (nextProvider: BrainProvider) => {
+    setProvider(nextProvider);
+    const list = nextProvider === "lmstudio" ? modelsData?.lmstudio ?? [] : modelsData?.ollama ?? [];
+    const nextModel = list[0]?.id ?? "";
+    setModelId(nextModel);
+    if (activeChatId) {
+      await api.updateChat(activeChatId, {
+        brain_provider: nextProvider,
+        brain_model: nextModel,
+      });
+      await loadChats(searchQuery);
+    }
+  };
+
+  const handleModelChange = async (nextModel: string) => {
+    setModelId(nextModel);
+    if (activeChatId) {
+      await api.updateChat(activeChatId, { brain_model: nextModel });
+    }
+  };
+
+  const handleProfileChange = async (nextProfile: string) => {
+    setProfileId(nextProfile);
+    if (activeChatId) {
+      await api.updateChat(activeChatId, { profile_id: nextProfile });
+      await loadChats(searchQuery);
+    }
+  };
+
+  const handleCreateChat = async () => {
+    try {
+      const list = provider === "lmstudio" ? modelsData?.lmstudio ?? [] : modelsData?.ollama ?? [];
+      const chosenModel = modelId || list[0]?.id || modelsData?.defaults.lmstudio_model || "";
+      const created = await api.createChat({
+        title: `Estudio ${chats.length + 1}`,
+        brain_provider: provider,
+        brain_model: chosenModel,
+        profile_id: profileId,
+      });
+      setAttachedAsset(null);
+      setPrompt("");
+      await loadChats(searchQuery);
+      await loadThread(created.id);
+    } catch (err) {
+      showNotice("error", err instanceof Error ? err.message : "No se pudo crear el chat.");
+    }
+  };
+
+  const handleRenameChat = async (chatId: string, newTitle: string) => {
+    try {
+      const updated = await api.updateChat(chatId, { title: newTitle });
+      setChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, title: updated.title } : c)));
+      setThread((prev) =>
+        prev && prev.chat.id === chatId ? { ...prev, chat: { ...prev.chat, title: updated.title } } : prev,
+      );
+    } catch (err) {
+      showNotice("error", err instanceof Error ? err.message : "No se pudo renombrar el chat.");
+    }
+  };
+
+  const handleDeleteChat = async (chatId: string) => {
+    try {
+      await api.deleteChat(chatId);
+      const remaining = await loadChats(searchQuery);
+      if (activeChatId === chatId) {
+        setAttachedAsset(null);
+        if (remaining.length > 0) {
+          await loadThread(remaining[0].id);
+        } else {
+          setThread(null);
+          setActiveChatId(null);
+        }
+      }
+    } catch (err) {
+      showNotice("error", err instanceof Error ? err.message : "No se pudo eliminar el chat.");
+    }
+  };
+
+  const handleFileUpload = async (file: File) => {
+    if (!activeChatId) {
+      showNotice("error", "Crea o selecciona un chat antes de adjuntar una imagen.");
+      return;
+    }
+    setIsUploading(true);
+    setNotice(null);
+    try {
+      const asset = await api.uploadImage(activeChatId, file);
+      setAttachedAsset(asset);
+    } catch (err) {
+      showNotice("error", err instanceof Error ? err.message : "Error al subir la imagen.");
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const handleSubmitGeneration = async () => {
+    if (!activeChatId || !prompt.trim()) return;
+    setNotice(null);
+    const currentPrompt = prompt.trim();
+    const currentAsset = attachedAsset;
+
+    try {
+      const job = await api.startGeneration(activeChatId, {
+        prompt: currentPrompt,
+        brain_provider: provider,
+        brain_model: modelId,
+        profile_id: profileId,
+        input_asset_id: currentAsset?.id ?? null,
+        params: Object.keys(paramsOverride).length > 0 ? paramsOverride : undefined,
+      });
+      setPrompt("");
+      setAttachedAsset(null);
+      attachJobStream(job);
+      // Refresh thread quickly so user message appears right away
+      window.setTimeout(() => {
+        void loadThread(activeChatId).catch(() => undefined);
+      }, 250);
+    } catch (err) {
+      showNotice("error", err instanceof Error ? err.message : "No se pudo iniciar la generación.");
+    }
+  };
+
+  const handleCancel = async () => {
+    if (!activeJob) return;
+    setIsCancelling(true);
+    try {
+      await api.cancelJob(activeJob.job_id);
+    } catch (err) {
+      setIsCancelling(false);
+      showNotice("error", err instanceof Error ? err.message : "No se pudo cancelar.");
+    }
+  };
+
+  const handleFreeVram = async () => {
+    setIsFreeingVram(true);
+    setNotice(null);
+    try {
+      await api.freeVram();
+      await Promise.all([refreshSystem(), api.getTelemetry().then(setTelemetry)]);
+      showNotice("info", "VRAM y RAM liberadas en LM Studio, Ollama y ComfyUI.");
+    } catch (err) {
+      showNotice("error", err instanceof Error ? err.message : "Error al liberar memoria.");
+    } finally {
+      setIsFreeingVram(false);
+    }
+  };
+
+  return (
+    <div
+      className="flex h-full w-full overflow-hidden bg-[#090b10]"
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes("Files")) {
+          e.preventDefault();
+          setIsDraggingFile(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setIsDraggingFile(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDraggingFile(false);
+        const file = Array.from(e.dataTransfer.files).find((f) => f.type.startsWith("image/"));
+        if (file) void handleFileUpload(file);
+      }}
+    >
+      <Sidebar
+        chats={chats}
+        activeChatId={activeChatId}
+        searchQuery={searchQuery}
+        profiles={profiles}
+        busyChatId={activeJob?.chat_id ?? null}
+        onSearchChange={setSearchQuery}
+        onSelectChat={(id) => {
+          setAttachedAsset(null);
+          void loadThread(id);
+        }}
+        onCreateChat={() => void handleCreateChat()}
+        onRenameChat={handleRenameChat}
+        onDeleteChat={handleDeleteChat}
+      />
+
+      <main className="relative flex min-w-0 flex-1 flex-col">
+        <StudioHeader
+          activeChat={thread?.chat ?? null}
+          systemStatus={systemStatus}
+          telemetry={telemetry}
+          isGenerating={activeJob !== null}
+          isFreeingVram={isFreeingVram}
+          onRenameChat={handleRenameChat}
+          onFreeVram={handleFreeVram}
+          onRefreshStatus={async () => {
+            await refreshSystem();
+            showNotice("info", "Estado de motores y modelos actualizado.");
+          }}
+        />
+
+        {notice && (
+          <div
+            className={`flex items-center justify-between border-b px-5 py-2 text-xs ${
+              notice.kind === "error"
+                ? "border-rose-500/30 bg-rose-500/10 text-rose-200"
+                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <span>{notice.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="rounded p-0.5 opacity-70 hover:opacity-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        <MessageThread
+          messages={thread?.messages ?? []}
+          profiles={profiles}
+          isGenerating={activeJob !== null && activeJob.chat_id === activeChatId}
+          liveStartedAtMs={liveStartedAtMs}
+          liveEvents={liveEvents}
+          isCancelling={isCancelling}
+          onCancelGeneration={() => void handleCancel()}
+          onUseOutputAsReference={(asset) => {
+            setAttachedAsset(asset);
+            showNotice("info", "Imagen cargada como referencia para la siguiente edición.");
+          }}
+          onReuseSeed={(seed) => {
+            setParamsOverride((prev) => ({ ...prev, seed }));
+            showNotice("info", `Semilla ${seed} aplicada en Parámetros.`);
+          }}
+          onPickStarter={(starterPrompt, starterProfile) => {
+            setPrompt(starterPrompt);
+            void handleProfileChange(starterProfile);
+          }}
+        />
+
+        <Composer
+          prompt={prompt}
+          provider={provider}
+          modelId={modelId}
+          profileId={profileId}
+          lmstudioModels={modelsData?.lmstudio ?? []}
+          ollamaModels={modelsData?.ollama ?? []}
+          profiles={profiles}
+          attachedAsset={attachedAsset}
+          paramsOverride={paramsOverride}
+          isUploading={isUploading}
+          isGenerating={activeJob !== null}
+          onPromptChange={setPrompt}
+          onProviderChange={(p) => void handleProviderChange(p)}
+          onModelChange={(m) => void handleModelChange(m)}
+          onProfileChange={(p) => void handleProfileChange(p)}
+          onParamsChange={setParamsOverride}
+          onFileSelected={(f) => void handleFileUpload(f)}
+          onRemoveAttachment={() => setAttachedAsset(null)}
+          onSubmit={() => void handleSubmitGeneration()}
+        />
+
+        {/* Drag-and-Drop Overlay */}
+        {isDraggingFile && (
+          <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-slate-950/80 backdrop-blur-xs">
+            <div className="flex flex-col items-center rounded-2xl border-2 border-dashed border-amber-400/70 bg-[#10141d] px-10 py-8 text-center">
+              <Upload className="h-9 w-9 text-amber-400" />
+              <p className="mt-3 text-sm font-semibold text-amber-200">
+                Suelta la imagen aquí para adjuntarla al chat
+              </p>
+              <p className="mt-1 text-xs text-slate-400">
+                Se activará el modo Edición / Transformación (FLUX.1 Kontext)
+              </p>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}

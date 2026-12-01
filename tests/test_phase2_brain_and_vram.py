@@ -1,0 +1,321 @@
+"""Phase 2 unit tests: profiles, JSON extraction/repair, Ollama/LM Studio contracts, VRAM guardrails."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from PIL import Image
+
+from backend.config import Settings
+from backend.core.profiles import get_profile, list_profiles
+from backend.core.vram_manager import (
+    GpuTelemetry,
+    InsufficientMemoryError,
+    MemoryReleaseResult,
+    MemorySnapshot,
+    RamTelemetry,
+    VRAMManager,
+)
+from backend.llm import (
+    BaseLLMClient,
+    ChatMessageInput,
+    GenerationParams,
+    LLMHealthStatus,
+    LLMModelInfo,
+    LLMResponse,
+    LMStudioClient,
+    OllamaClient,
+    PromptTranslationError,
+    PromptTranslator,
+    encode_image_for_vlm,
+    extract_json_object,
+    strip_thinking_tags,
+)
+
+
+class FakeLLMClient(BaseLLMClient):
+    provider = "lmstudio"
+
+    def __init__(self, responses: list[str], *, supports_vision: bool = True) -> None:
+        self._responses = list(responses)
+        self._supports_vision = supports_vision
+        self.calls: list[list[ChatMessageInput]] = []
+
+    async def health(self) -> LLMHealthStatus:
+        return LLMHealthStatus(provider="lmstudio", online=True, base_url="http://mock")
+
+    async def list_models(self) -> list[LLMModelInfo]:
+        return [
+            LLMModelInfo(
+                id="mock-vlm",
+                provider="lmstudio",
+                display_name="Mock VLM",
+                supports_vision=self._supports_vision,
+                is_loaded=True,
+                loaded_context_length=8192,
+            )
+        ]
+
+    async def ensure_model_loaded(
+        self, model_id: str, *, context_length: int | None = None
+    ) -> dict[str, object]:
+        return {"model_id": model_id, "context_length": context_length or 8192}
+
+    async def chat(
+        self,
+        *,
+        model_id: str,
+        messages: list[ChatMessageInput],
+        temperature: float = 0.35,
+        max_tokens: int = 2048,
+        context_length: int | None = None,
+        json_mode: bool = False,
+    ) -> LLMResponse:
+        self.calls.append(messages)
+        content = self._responses.pop(0)
+        return LLMResponse(
+            provider="lmstudio",
+            model=model_id,
+            content=content,
+            duration_ms=42,
+            context_length=context_length or 8192,
+        )
+
+    async def unload_all(self) -> bool:
+        return True
+
+
+def test_all_six_profiles_registered_and_validated() -> None:
+    profiles = list_profiles()
+    ids = [p.id for p in profiles]
+    assert ids == [
+        "realism",
+        "anime",
+        "real_to_anime",
+        "anime_to_real",
+        "objects_apparel",
+        "enhance_fix",
+    ]
+    assert get_profile("real_to_anime").recommended_mode == "edit"
+    with pytest.raises(ValueError):
+        get_profile("nonexistent_profile")
+
+
+def test_strip_thinking_and_extract_json_variants() -> None:
+    raw = (
+        "<think>Thinking about lighting and framing...</think>\n"
+        "```json\n"
+        '{"positive_prompt": "A cinematic portrait of a cyclist at dusk", "width": 1024,}\n'
+        "```"
+    )
+    cleaned, thoughts = strip_thinking_tags(raw)
+    assert "Thinking about lighting" in thoughts
+    assert "<think>" not in cleaned
+
+    parsed = extract_json_object(raw)
+    assert parsed["width"] == 1024
+    assert "cyclist" in parsed["positive_prompt"]
+
+    with pytest.raises(PromptTranslationError):
+        extract_json_object("No JSON object anywhere here.")
+
+
+def test_generation_params_snapping_and_clamping() -> None:
+    params = GenerationParams(width=1030, height=400, steps=99, guidance=12.0, seed=12345)
+    assert params.width == 1024  # snapped to multiple of 16
+    assert params.height == 512  # clamped minimum
+    assert params.steps == 40
+    assert params.guidance == 7.0
+    assert params.seed == 12345
+
+
+def test_encode_image_for_vlm_resizes_large_image(tmp_path: Path) -> None:
+    src = tmp_path / "large.png"
+    Image.new("RGBA", (2400, 1600), (200, 40, 40, 255)).save(src)
+    b64, mime = encode_image_for_vlm(src, max_edge=1024)
+    assert mime == "image/jpeg"
+    assert len(b64) > 100
+
+
+async def test_prompt_translator_repairs_malformed_json_and_handles_edit(tmp_path: Path) -> None:
+    img = tmp_path / "photo.png"
+    Image.new("RGB", (640, 640), (30, 60, 180)).save(img)
+
+    fake = FakeLLMClient(
+        responses=[
+            "I will return invalid json: {broken",
+            (
+                '{"positive_prompt": "Convert the portrait to crisp modern anime style while '
+                'preserving the subject face, pose, and blue studio backdrop.", '
+                '"negative_prompt": "blurry, altered identity", '
+                '"edit_instruction": "Transform real portrait into anime preserving identity.", '
+                '"assistant_reply": "Convirtiendo tu foto a estilo anime conservando rasgos.", '
+                '"reasoning": "Preserved blue background and facial geometry.", '
+                '"width": 1024, "height": 1024, "steps": 20, "guidance": 2.5, "seed": null}'
+            ),
+        ],
+        supports_vision=True,
+    )
+    translator = PromptTranslator()
+    plan = await translator.translate(
+        client=fake,
+        model_id="mock-vlm",
+        user_prompt="Pásala a anime conservando el rostro",
+        profile_id="real_to_anime",
+        input_image_path=img,
+    )
+
+    assert len(fake.calls) == 2  # initial + 1 repair retry
+    assert plan.mode == "edit"
+    assert plan.used_vision is True
+    assert plan.params.seed > 0
+    assert "anime" in plan.positive_prompt.lower()
+    assert plan.edit_instruction != ""
+
+
+async def test_prompt_translator_raises_after_unrecoverable_json() -> None:
+    fake = FakeLLMClient(responses=["not json", "still not json"])
+    translator = PromptTranslator()
+    with pytest.raises(PromptTranslationError):
+        await translator.translate(
+            client=fake,
+            model_id="mock-vlm",
+            user_prompt="Un gato en París",
+            profile_id="realism",
+        )
+
+
+async def test_lmstudio_enforces_8192_context_reload_when_loaded_at_65536(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(lmstudio_context_length=8192)
+    client = LMStudioClient(settings=settings)
+
+    commands_executed: list[tuple[str, ...]] = []
+    ps_states = [
+        # Initial check: loaded with 65536 context (must force unload + reload!)
+        [{"modelKey": "qwen3.6-35b-a3b", "identifier": "qwen3.6-35b-a3b", "contextLength": 65536}],
+        # After unload polling
+        [],
+        # After load verification: loaded at 8192
+        [{"modelKey": "qwen3.6-35b-a3b", "identifier": "qwen3.6-35b-a3b", "contextLength": 8192}],
+    ]
+
+    async def fake_run_lms(*args: str, timeout: float = 30.0) -> tuple[int, str, str]:
+        commands_executed.append(args)
+        return 0, "ok", ""
+
+    async def fake_ps() -> list[dict[str, Any]]:
+        return ps_states.pop(0) if ps_states else []
+
+    monkeypatch.setattr(client, "_run_lms", fake_run_lms)
+    monkeypatch.setattr(client, "_get_loaded_ps", fake_ps)
+
+    result = await client.ensure_model_loaded("qwen3.6-35b-a3b")
+    assert result["reloaded"] is True
+    assert result["context_length"] == 8192
+    assert ("unload", "--all") in commands_executed
+    assert any(cmd[0] == "load" and "-c" in cmd and "8192" in cmd for cmd in commands_executed)
+
+
+async def test_ollama_chat_forces_keep_alive_zero_and_ctx_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "qwen2.5vl:7b",
+                            "size": 5_000_000_000,
+                            "digest": "abc",
+                            "details": {"family": "qwen25vl", "parameter_size": "7B"},
+                        }
+                    ]
+                },
+            )
+        if path == "/api/ps":
+            return httpx.Response(200, json={"models": []})
+        if path == "/api/show":
+            return httpx.Response(200, json={"capabilities": ["completion", "vision"]})
+        if path == "/api/chat":
+            import json
+
+            captured_payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(
+                200,
+                json={
+                    "message": {"role": "assistant", "content": '{"positive_prompt": "test"}'},
+                    "prompt_eval_count": 10,
+                    "eval_count": 15,
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = transport
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", patched_client)
+
+    client = OllamaClient(Settings(ollama_base_url="http://mock-ollama", lmstudio_context_length=8192))
+    resp = await client.chat(
+        model_id="qwen2.5vl:7b",
+        messages=[ChatMessageInput(role="user", content="Hola")],
+        context_length=32768,  # must be clamped to 8192
+    )
+    assert resp.provider == "ollama"
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["keep_alive"] == 0
+    assert captured_payloads[0]["options"]["num_ctx"] == 8192
+
+
+async def test_vram_manager_raises_when_memory_thresholds_not_met(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        vram_min_free_mb_for_comfy=5500,
+        ram_min_free_mb_for_comfy=6000,
+        vram_release_poll_timeout_sec=1,
+    )
+    mgr = VRAMManager(settings=settings)
+
+    low_snap = MemorySnapshot(
+        gpu=GpuTelemetry(
+            available=True, name="RTX 4060", vram_total_mb=8188, vram_used_mb=6500, vram_free_mb=1688
+        ),
+        ram=RamTelemetry(
+            ram_total_mb=32471, ram_used_mb=29000, ram_available_mb=3471, ram_percent=89.3
+        ),
+    )
+
+    async def fake_release(target: str) -> MemoryReleaseResult:
+        return MemoryReleaseResult(
+            target=target,  # type: ignore[arg-type]
+            released=True,
+            duration_ms=10,
+            before=low_snap,
+            after=low_snap,
+        )
+
+    monkeypatch.setattr(mgr, "release_lmstudio", lambda: fake_release("lmstudio"))
+    monkeypatch.setattr(mgr, "release_ollama", lambda: fake_release("ollama"))
+    monkeypatch.setattr(mgr, "get_snapshot", lambda: _async_return(low_snap))
+
+    with pytest.raises(InsufficientMemoryError):
+        await mgr.prepare_for_comfyui(enforce_thresholds=True)
+
+
+async def _async_return(val: Any) -> Any:
+    return val

@@ -1,0 +1,146 @@
+import type {
+  ActiveJobRef,
+  AssetRecord,
+  BrainProvider,
+  ChatSummary,
+  ChatThread,
+  GenerationParamsOverride,
+  GenerationProfile,
+  ModelsResponse,
+  SystemStatus,
+  TelemetryPayload,
+} from "./types";
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      if (body && typeof body.detail === "string") {
+        detail = body.detail;
+      }
+    } catch {
+      // ignore parse failure
+    }
+    throw new Error(detail);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  getSystemStatus: () => requestJson<SystemStatus>("/api/system/status"),
+  getTelemetry: () => requestJson<TelemetryPayload>("/api/system/telemetry"),
+  getModels: () => requestJson<ModelsResponse>("/api/system/models"),
+  getProfiles: async (): Promise<GenerationProfile[]> => {
+    const data = await requestJson<{ profiles: GenerationProfile[] }>("/api/system/profiles");
+    return data.profiles;
+  },
+  freeVram: () =>
+    requestJson<Record<string, unknown>>("/api/system/vram/free", {
+      method: "POST",
+    }),
+
+  listChats: async (q = ""): Promise<ChatSummary[]> => {
+    const query = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : "";
+    const data = await requestJson<{ chats: ChatSummary[] }>(`/api/chats${query}`);
+    return data.chats;
+  },
+  createChat: async (payload: {
+    title?: string;
+    brain_provider?: BrainProvider;
+    brain_model?: string;
+    profile_id?: string;
+  }): Promise<ChatSummary> => {
+    const data = await requestJson<{ chat: ChatSummary }>("/api/chats", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return data.chat;
+  },
+  getChatThread: (chatId: string) => requestJson<ChatThread>(`/api/chats/${chatId}`),
+  updateChat: async (
+    chatId: string,
+    payload: {
+      title?: string;
+      brain_provider?: BrainProvider;
+      brain_model?: string;
+      profile_id?: string;
+      is_archived?: boolean;
+    },
+  ): Promise<ChatSummary> => {
+    const data = await requestJson<{ chat: ChatSummary }>(`/api/chats/${chatId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return data.chat;
+  },
+  deleteChat: (chatId: string) =>
+    requestJson<{ deleted: boolean }>(`/api/chats/${chatId}`, {
+      method: "DELETE",
+    }),
+
+  uploadImage: async (chatId: string, file: File): Promise<AssetRecord> => {
+    const form = new FormData();
+    form.append("file", file);
+    const data = await requestJson<{ asset: AssetRecord }>(`/api/chats/${chatId}/assets`, {
+      method: "POST",
+      body: form,
+    });
+    return data.asset;
+  },
+
+  startGeneration: (
+    chatId: string,
+    payload: {
+      prompt: string;
+      brain_provider?: BrainProvider;
+      brain_model?: string;
+      profile_id?: string;
+      input_asset_id?: string | null;
+      params?: GenerationParamsOverride;
+    },
+  ) =>
+    requestJson<ActiveJobRef>(`/api/chats/${chatId}/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  getActiveJob: async (): Promise<ActiveJobRef | null> => {
+    const data = await requestJson<{ active_job: ActiveJobRef | null }>("/api/jobs/active");
+    return data.active_job;
+  },
+  cancelJob: (jobId: string) =>
+    requestJson<{ job_id: string; cancel_requested: boolean }>(`/api/jobs/${jobId}/cancel`, {
+      method: "POST",
+    }),
+};
+
+export function formatDuration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || Number.isNaN(ms)) return "—";
+  if (ms < 1000) return `${ms} ms`;
+  const totalSec = ms / 1000;
+  if (totalSec < 60) return `${totalSec.toFixed(1)} s`;
+  const mins = Math.floor(totalSec / 60);
+  const remSec = totalSec - mins * 60;
+  return `${mins}m ${remSec.toFixed(1)}s`;
+}
+
+export function formatChrono(ms: number): string {
+  const safe = Math.max(0, ms);
+  const mins = Math.floor(safe / 60000);
+  const secs = Math.floor((safe % 60000) / 1000);
+  const tenths = Math.floor((safe % 1000) / 100);
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${tenths}`;
+}
+
+export function formatRelativeTime(iso: string): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (diffSec < 60) return "ahora";
+  if (diffSec < 3600) return `hace ${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `hace ${Math.floor(diffSec / 3600)}h`;
+  return new Date(iso).toLocaleDateString("es-ES", { day: "2-digit", month: "short" });
+}

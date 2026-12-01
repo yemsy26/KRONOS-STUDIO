@@ -1,0 +1,397 @@
+import {
+  Brain,
+  Eye,
+  Paperclip,
+  Send,
+  SlidersHorizontal,
+  Sparkles,
+  Upload,
+  X,
+} from "lucide-react";
+import { useRef, useState } from "react";
+import type {
+  AssetRecord,
+  BrainProvider,
+  GenerationParamsOverride,
+  GenerationProfile,
+  LLMModelInfo,
+} from "../types";
+
+const ASPECT_PRESETS: Array<{ label: string; width: number; height: number }> = [
+  { label: "1:1 (1024)", width: 1024, height: 1024 },
+  { label: "Retrato (832×1216)", width: 832, height: 1216 },
+  { label: "Paisaje (1216×832)", width: 1216, height: 832 },
+  { label: "Rápido (768)", width: 768, height: 768 },
+];
+
+interface ComposerProps {
+  prompt: string;
+  provider: BrainProvider;
+  modelId: string;
+  profileId: string;
+  lmstudioModels: LLMModelInfo[];
+  ollamaModels: LLMModelInfo[];
+  profiles: GenerationProfile[];
+  attachedAsset: AssetRecord | null;
+  paramsOverride: GenerationParamsOverride;
+  isUploading: boolean;
+  isGenerating: boolean;
+  onPromptChange: (val: string) => void;
+  onProviderChange: (p: BrainProvider) => void;
+  onModelChange: (m: string) => void;
+  onProfileChange: (p: string) => void;
+  onParamsChange: (next: GenerationParamsOverride) => void;
+  onFileSelected: (file: File) => void;
+  onRemoveAttachment: () => void;
+  onSubmit: () => void;
+}
+
+export function Composer({
+  prompt,
+  provider,
+  modelId,
+  profileId,
+  lmstudioModels,
+  ollamaModels,
+  profiles,
+  attachedAsset,
+  paramsOverride,
+  isUploading,
+  isGenerating,
+  onPromptChange,
+  onProviderChange,
+  onModelChange,
+  onProfileChange,
+  onParamsChange,
+  onFileSelected,
+  onRemoveAttachment,
+  onSubmit,
+}: ComposerProps) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+
+  const modelsForProvider = provider === "lmstudio" ? lmstudioModels : ollamaModels;
+  const selectedModelMeta = modelsForProvider.find((m) => m.id === modelId);
+  const canSubmit = prompt.trim().length > 0 && !isGenerating && !isUploading && modelId.length > 0;
+
+  return (
+    <div className="border-t border-slate-800/80 bg-[#0d1017] px-4 py-3 sm:px-6">
+      <div className="mx-auto max-w-4xl space-y-2.5">
+        {/* Brain + Model + Profile Control Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Brain Provider Segmented Switch */}
+            <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]">
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => onProviderChange("lmstudio")}
+                className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                  provider === "lmstudio"
+                    ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/35"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Brain className="h-3 w-3" />
+                LM Studio
+              </button>
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => onProviderChange("ollama")}
+                className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                  provider === "ollama"
+                    ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/35"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Brain className="h-3 w-3" />
+                Ollama
+              </button>
+            </div>
+
+            {/* Model Selector */}
+            <div className="flex items-center gap-1.5">
+              <select
+                aria-label="Seleccionar modelo LLM"
+                disabled={isGenerating || modelsForProvider.length === 0}
+                value={modelId}
+                onChange={(e) => onModelChange(e.target.value)}
+                className="max-w-[260px] truncate rounded-lg border border-slate-800 bg-[#090b10] px-2.5 py-1.5 text-[11px] text-slate-200 outline-none focus:border-amber-500/60 disabled:opacity-50"
+              >
+                {modelsForProvider.length === 0 ? (
+                  <option value="">
+                    {provider === "ollama"
+                      ? "Sin modelos en Ollama (usa `ollama pull`)"
+                      : "Sin modelos en LM Studio"}
+                  </option>
+                ) : (
+                  modelsForProvider.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.id} {m.params ? `(${m.params})` : ""}
+                    </option>
+                  ))
+                )}
+              </select>
+
+              {selectedModelMeta?.supports_vision && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-1 text-[10px] font-medium text-emerald-300 ring-1 ring-emerald-500/30"
+                  title="Modelo multimodal con visión: analiza imágenes adjuntas antes de editar"
+                >
+                  <Eye className="h-3 w-3" />
+                  VLM
+                </span>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowAdvanced((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition ${
+              showAdvanced
+                ? "border-amber-500/50 bg-amber-500/10 text-amber-200"
+                : "border-slate-800 bg-[#090b10] text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            Parámetros
+          </button>
+        </div>
+
+        {/* Specialized Profiles Pills */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="mr-0.5 inline-flex items-center gap-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+            <Sparkles className="h-3 w-3 text-amber-400/80" />
+            Perfil:
+          </span>
+          {profiles.map((prof) => {
+            const active = prof.id === profileId;
+            return (
+              <button
+                key={prof.id}
+                type="button"
+                disabled={isGenerating}
+                onClick={() => onProfileChange(prof.id)}
+                title={prof.description}
+                className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                  active
+                    ? "border-amber-400/60 bg-amber-500/15 text-amber-200"
+                    : "border-slate-800 bg-[#090b10] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                }`}
+              >
+                {prof.short_label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Optional Collapsible Parameter Overrides */}
+        {showAdvanced && (
+          <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-800 bg-[#090b10] p-3 text-xs sm:grid-cols-4">
+            <div className="sm:col-span-2">
+              <label className="block text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                Resolución (T2I)
+              </label>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {ASPECT_PRESETS.map((preset) => {
+                  const selected =
+                    paramsOverride.width === preset.width &&
+                    paramsOverride.height === preset.height;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() =>
+                        onParamsChange({
+                          ...paramsOverride,
+                          width: preset.width,
+                          height: preset.height,
+                        })
+                      }
+                      className={`rounded-md border px-2 py-1 text-[11px] transition ${
+                        selected
+                          ? "border-amber-500/60 bg-amber-500/15 text-amber-200"
+                          : "border-slate-800 bg-[#10141d] text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                Pasos ({paramsOverride.steps ?? 20}) · Guía ({paramsOverride.guidance ?? 2.5})
+              </label>
+              <div className="mt-1.5 flex items-center gap-2">
+                <input
+                  type="number"
+                  min={8}
+                  max={40}
+                  value={paramsOverride.steps ?? 20}
+                  onChange={(e) =>
+                    onParamsChange({
+                      ...paramsOverride,
+                      steps: Number(e.target.value) || 20,
+                    })
+                  }
+                  className="w-16 rounded border border-slate-800 bg-[#10141d] px-2 py-1 font-mono text-xs text-slate-200 outline-none focus:border-amber-500/60"
+                />
+                <input
+                  type="number"
+                  step={0.1}
+                  min={1}
+                  max={7}
+                  value={paramsOverride.guidance ?? 2.5}
+                  onChange={(e) =>
+                    onParamsChange({
+                      ...paramsOverride,
+                      guidance: Number(e.target.value) || 2.5,
+                    })
+                  }
+                  className="w-16 rounded border border-slate-800 bg-[#10141d] px-2 py-1 font-mono text-xs text-slate-200 outline-none focus:border-amber-500/60"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                Semilla (opcional)
+              </label>
+              <div className="mt-1.5 flex items-center gap-1">
+                <input
+                  type="number"
+                  placeholder="Aleatoria"
+                  value={paramsOverride.seed ?? ""}
+                  onChange={(e) =>
+                    onParamsChange({
+                      ...paramsOverride,
+                      seed: e.target.value ? Number(e.target.value) : undefined,
+                    })
+                  }
+                  className="w-full rounded border border-slate-800 bg-[#10141d] px-2 py-1 font-mono text-xs text-slate-200 placeholder-slate-600 outline-none focus:border-amber-500/60"
+                />
+                {paramsOverride.seed !== undefined && (
+                  <button
+                    type="button"
+                    onClick={() => onParamsChange({ ...paramsOverride, seed: undefined })}
+                    className="rounded p-1 text-slate-500 hover:text-slate-200"
+                    title="Volver a semilla aleatoria"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Attached Reference Image Preview Chip */}
+        {attachedAsset && (
+          <div className="flex items-center justify-between rounded-xl border border-amber-500/35 bg-amber-500/[0.07] px-3 py-2">
+            <div className="flex items-center gap-3">
+              <img
+                src={attachedAsset.url}
+                alt="Referencia adjunta"
+                className="h-11 w-11 rounded-lg object-cover ring-1 ring-amber-500/40"
+              />
+              <div className="text-xs">
+                <div className="flex items-center gap-1.5">
+                  <span className="font-semibold text-amber-200">Modo Edición / Transformación</span>
+                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
+                    ReferenceLatent
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  {attachedAsset.original_filename ?? "imagen.png"}
+                  {attachedAsset.width && attachedAsset.height
+                    ? ` · ${attachedAsset.width}×${attachedAsset.height} px`
+                    : ""}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onRemoveAttachment}
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+              title="Quitar imagen adjunta"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        {/* Prompt Input Box */}
+        <div className="flex items-end gap-2 rounded-2xl border border-slate-700/80 bg-[#090b10] p-2 transition focus-within:border-amber-500/60">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) onFileSelected(file);
+              e.target.value = "";
+            }}
+          />
+
+          <button
+            type="button"
+            disabled={isGenerating || isUploading}
+            onClick={() => fileInputRef.current?.click()}
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-800 bg-[#10141d] text-slate-300 transition hover:border-amber-500/50 hover:text-amber-300 disabled:opacity-40"
+            title="Adjuntar imagen para corregir o transformar"
+          >
+            {isUploading ? (
+              <Upload className="h-4 w-4 animate-bounce text-amber-300" />
+            ) : (
+              <Paperclip className="h-4 w-4" />
+            )}
+          </button>
+
+          <textarea
+            rows={2}
+            value={prompt}
+            disabled={isGenerating}
+            onChange={(e) => onPromptChange(e.target.value)}
+            onPaste={(e) => {
+              const file = Array.from(e.clipboardData.files).find((f) =>
+                f.type.startsWith("image/"),
+              );
+              if (file) {
+                e.preventDefault();
+                onFileSelected(file);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                if (canSubmit) onSubmit();
+              }
+            }}
+            placeholder={
+              attachedAsset
+                ? "Describe exactamente qué corregir, cambiar o transformar en la imagen adjunta... (Enter para ejecutar)"
+                : "Describe la imagen a crear o arrastra/pega una foto para editar... (Enter para generar)"
+            }
+            className="max-h-36 min-h-[42px] flex-1 resize-none bg-transparent px-1.5 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none"
+          />
+
+          <button
+            type="button"
+            disabled={!canSubmit}
+            onClick={onSubmit}
+            className="flex h-10 items-center gap-1.5 rounded-xl bg-amber-500 px-4 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
+          >
+            <Send className="h-3.5 w-3.5" />
+            {attachedAsset ? "Editar" : "Generar"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
