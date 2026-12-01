@@ -11,6 +11,7 @@ from backend.core.profiles import (
     get_quality_preset,
     list_profiles,
     list_quality_presets,
+    resolve_preset_resolution,
 )
 from backend.core.vram_manager import (
     GpuTelemetry,
@@ -39,4 +40,5 @@ __all__ = [
     "get_quality_preset",
     "list_profiles",
     "list_quality_presets",
+    "resolve_preset_resolution",
 ]

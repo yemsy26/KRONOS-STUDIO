@@ -8,7 +8,7 @@ const STAGE_ORDER: Array<{ id: string; label: string }> = [
   { id: "llm_plan", label: "Cerebro LLM / VLM" },
   { id: "vram_release_llm", label: "Descargar LLM" },
   { id: "comfy_boot", label: "Motor ComfyUI" },
-  { id: "comfy_execute", label: "FLUX.1 Kontext" },
+  { id: "comfy_execute", label: "Render GPU" },
   { id: "post_cleanup", label: "Liberar GPU" },
 ];
 
@@ -97,7 +97,7 @@ export function LiveProgressCard({
         <div className="mt-3.5 rounded-xl border border-slate-800 bg-[#090b10] px-3 py-2">
           <div className="flex items-center justify-between text-[11px]">
             <span className="font-medium text-amber-300">
-              Muestreo FLUX.1 Kontext Dev · Paso {stepEvent.step} / {stepEvent.total_steps}
+              Muestreo ComfyUI · Paso {stepEvent.step} / {stepEvent.total_steps}
             </span>
             <span className="font-mono text-slate-300 tabular-nums">
               {Math.round(stepEvent.progress_pct ?? 0)}%

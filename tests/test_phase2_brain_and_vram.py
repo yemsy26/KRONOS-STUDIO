@@ -359,10 +359,11 @@ async def test_rejects_spanish_meta_prompt_and_enforces_portrait_full_body() -> 
 
     assert len(fake.calls) == 2  # rejected Spanish pass 1 and repaired cleanly
     assert plan.params.width == 704
-    assert plan.params.height == 1280  # 9:16 full_body canvas, NOT 512x512 or 2:3
+    assert plan.params.height == 1280  # 9:16 full_body canvas for FLUX.1 Kontext
     assert plan.params.steps == 16  # preset enforced, NOT hallucinated 40
     assert plan.params.guidance == 3.3  # realism T2I guidance
-    assert plan.positive_prompt.lower().startswith("wide-angle 24mm distant full-length")
+    assert plan.positive_prompt.lower().startswith("distant wide full-body shot, full head")
+    assert "ample headroom" in plan.positive_prompt.lower()
     assert "feet" in plan.positive_prompt.lower()
     assert "dslr photograph" in plan.positive_prompt.lower()
     # Ensure few-shot clichés were removed from system prompt
@@ -467,6 +468,46 @@ async def test_full_body_posture_coherence_for_lying_and_seated() -> None:
     )
     assert (plan_vb.params.width, plan_vb.params.height) == (704, 1280)
     assert "standing" not in plan_vb.positive_prompt.lower()
+
+    # SDXL full_body uses 832x1216 (fast/balanced) & 896x1280 (quality) + anti-cropped-head negative guards
+    fake_sdxl = FakeLLMClient(
+        responses=[
+            (
+                '{"positive_prompt": "Candid outdoor photograph of an Asian woman standing in a sunlit garden.", '
+                '"negative_prompt": "anime, blurry", "edit_instruction": "", '
+                '"assistant_reply": "Generando retrato SDXL cuerpo completo.", "reasoning": "832x1216 SDXL."}'
+            ),
+            (
+                '{"positive_prompt": "Candid outdoor photograph of an Asian woman standing in a sunlit garden.", '
+                '"negative_prompt": "anime, blurry", "edit_instruction": "", '
+                '"assistant_reply": "Generando retrato SDXL máxima.", "reasoning": "896x1280 SDXL."}'
+            ),
+        ]
+    )
+    plan_sdxl_fast = await translator.translate(
+        client=fake_sdxl,
+        model_id="mock-vlm",
+        user_prompt="mujer asiatica cuerpo completo en un jardin",
+        profile_id="realism",
+        image_engine="sdxl_checkpoint",
+        quality_preset="fast",
+    )
+    assert (plan_sdxl_fast.params.width, plan_sdxl_fast.params.height) == (832, 1216)
+    assert "full head, face and feet" in plan_sdxl_fast.positive_prompt.lower()
+    assert "ample headroom" in plan_sdxl_fast.positive_prompt.lower()
+    for guard in ("cropped head", "headless", "out of frame", "close-up"):
+        assert guard in plan_sdxl_fast.negative_prompt.lower()
+
+    plan_sdxl_qual = await translator.translate(
+        client=fake_sdxl,
+        model_id="mock-vlm",
+        user_prompt="mujer asiatica cuerpo completo en un jardin",
+        profile_id="realism",
+        image_engine="sdxl_checkpoint",
+        quality_preset="quality",
+    )
+    assert (plan_sdxl_qual.params.width, plan_sdxl_qual.params.height) == (896, 1280)
+    assert plan_sdxl_qual.params.steps == 32
 
 
 async def _async_return(val: Any) -> Any:

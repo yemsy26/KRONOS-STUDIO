@@ -16,6 +16,7 @@ from backend.core.profiles import (
     QualityPresetId,
     get_profile,
     get_quality_preset,
+    resolve_preset_resolution,
 )
 from backend.llm.base import (
     BaseLLMClient,
@@ -32,6 +33,22 @@ SDXL_PRESET_STEPS: dict[QualityPresetId, int] = {
     "balanced": 26,
     "quality": 32,
 }
+SDXL_FULL_BODY_NEGATIVE_GUARDS = (
+    "cropped head",
+    "headless",
+    "out of frame",
+    "close-up",
+    "cut-off feet",
+)
+HEAD_FACE_CUES = (
+    "full head",
+    "head and face",
+    "face visible",
+    "headroom",
+    "head to feet",
+    "head to toe",
+    "head-to-toe",
+)
 
 CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", flags=re.DOTALL | re.IGNORECASE)
 TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
@@ -366,13 +383,14 @@ class PromptTranslator:
             )
         elif is_full_body:
             full_body_rule = (
-                "\nMANDATORY FULL-BODY STANDING FRAMING REQUIREMENT (9:16 TALL CANVAS):\n"
+                "\nMANDATORY FULL-BODY STANDING FRAMING REQUIREMENT:\n"
                 "- The user explicitly requested FULL BODY ('cuerpo completo') standing.\n"
-                "- START `positive_prompt` immediately with a wide-angle distant full-length framing "
-                "(e.g. 'Wide-angle 24mm distant full-length photograph showing the entire standing figure "
-                "from head to feet...') so CLIP-L prioritizes the wide composition first.\n"
-                "- Explicitly describe the subject's feet/footwear resting on the visible floor or ground "
-                "near the bottom edge of the frame, with ceiling/sky margin above the head.\n"
+                "- START `positive_prompt` immediately with a distant wide full-body framing showing the "
+                "subject's FULL HEAD, FACE, and FEET completely visible inside the frame with ample headroom "
+                "(e.g. 'Distant wide full-body photograph showing the entire standing figure from full head "
+                "and face down to the feet completely visible inside the frame, ample headroom...').\n"
+                "- Always describe both the person's face/hair/head clearly AND their feet/ground contact so "
+                "neither the head nor the feet are ever cropped.\n"
             )
         else:
             full_body_rule = ""
@@ -435,7 +453,9 @@ class PromptTranslator:
         mode: Literal["t2i", "edit"] = "edit" if input_image_path is not None else "t2i"
         posture = detect_posture(clean_prompt)
         aspect_kind, is_full_body = detect_framing_intent(clean_prompt)
-        default_w, default_h = preset.resolutions[aspect_kind]
+        default_w, default_h = resolve_preset_resolution(
+            preset, aspect_kind, image_engine=image_engine
+        )
 
         overrides = param_overrides or {}
         target_w = int(overrides.get("width") or default_w)
@@ -626,15 +646,16 @@ class PromptTranslator:
                         f"feet completely visible inside the frame, {positive}"
                     )
             else:
-                if not has_front_wide:
+                has_head_face = any(cue in lowered_pos for cue in HEAD_FACE_CUES)
+                if not has_front_wide or not has_head_face:
                     positive = (
-                        "Wide-angle 24mm distant full-length head-to-toe shot showing the entire standing "
-                        f"figure with feet firmly planted on the visible floor near the bottom edge, {positive}"
+                        "Distant wide full-body shot, full head, face and feet completely visible "
+                        f"inside the frame, ample headroom, {positive}"
                     )
                 elif not has_floor_feet:
                     positive = (
-                        f"{positive.rstrip('.')}. Full standing body framed from head to feet resting on the "
-                        "visible floor near the bottom of the 9:16 vertical frame."
+                        f"{positive.rstrip('.')}. Distant wide full-body framing with full head, face, "
+                        "and feet completely visible inside the frame and ample headroom."
                     )
             lowered_pos = positive.lower()
 
@@ -647,6 +668,11 @@ class PromptTranslator:
             positive = f"{positive.rstrip('.')}. {profile.realism_anchor}"
 
         negative = str(raw_obj.get("negative_prompt") or "").strip() or profile.negative_directives
+        if image_engine == "sdxl_checkpoint":
+            neg_lower = negative.lower()
+            extras = [g for g in SDXL_FULL_BODY_NEGATIVE_GUARDS if g not in neg_lower]
+            if extras:
+                negative = f"{negative.rstrip(', ')}, {', '.join(extras)}"
         edit_instruction = str(raw_obj.get("edit_instruction") or "").strip()
         if mode == "edit" and not edit_instruction:
             edit_instruction = positive[:240]

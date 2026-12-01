@@ -58,6 +58,25 @@ QUALITY_PRESETS: dict[QualityPresetId, QualityPreset] = {
 }
 
 
+SDXL_FULL_BODY_RESOLUTIONS: dict[QualityPresetId, tuple[int, int]] = {
+    "fast": (832, 1216),
+    "balanced": (832, 1216),
+    "quality": (896, 1280),
+}
+
+
+def resolve_preset_resolution(
+    preset: QualityPreset,
+    aspect_kind: AspectKind,
+    *,
+    image_engine: str = "flux_kontext",
+) -> tuple[int, int]:
+    """Return optimal native resolution for `(preset, aspect_kind, image_engine)`."""
+    if image_engine == "sdxl_checkpoint" and aspect_kind == "full_body":
+        return SDXL_FULL_BODY_RESOLUTIONS.get(preset.id, (832, 1216))
+    return preset.resolutions[aspect_kind]
+
+
 def list_quality_presets() -> list[QualityPreset]:
     return list(QUALITY_PRESETS.values())
 

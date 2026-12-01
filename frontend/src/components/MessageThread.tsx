@@ -251,6 +251,9 @@ function AssistantGenerationCard({
   const samplerName = gen?.params?.sampler_name;
   const scheduler = gen?.params?.scheduler;
   const qualityPreset = gen?.params?.quality_preset;
+  const isSdxl =
+    gen?.engine_name === "comfyui_sdxl" || gen?.params?.image_engine === "sdxl_checkpoint";
+  const engineShortName = isSdxl ? "SDXL" : "FLUX.1 Kontext";
   const totalStageMs =
     gen?.stages?.reduce((acc, s) => acc + Math.max(0, s.duration_ms ?? 0), 0) ||
     gen?.total_duration_ms ||
@@ -267,8 +270,20 @@ function AssistantGenerationCard({
           <span className="text-xs font-semibold text-slate-200">KRONOS STUDIO</span>
           {gen && (
             <>
-              <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                {gen.mode === "edit" ? "Edición Kontext" : "T2I Kontext"}
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                  isSdxl
+                    ? "bg-sky-500/15 text-sky-300 ring-1 ring-sky-500/30"
+                    : "bg-slate-800 text-amber-300"
+                }`}
+              >
+                {isSdxl
+                  ? gen.mode === "edit"
+                    ? "SDXL Img2Img"
+                    : "T2I SDXL"
+                  : gen.mode === "edit"
+                    ? "Edición Kontext"
+                    : "T2I Kontext"}
               </span>
               <span className="rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-400">
                 {profileLabel}
@@ -380,7 +395,7 @@ function AssistantGenerationCard({
             <div>
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-semibold tracking-wider text-emerald-400 uppercase">
-                  Prompt Positivo enviado a ComfyUI
+                  Prompt Positivo enviado a ComfyUI ({engineShortName})
                 </span>
                 <button
                   type="button"
@@ -404,7 +419,9 @@ function AssistantGenerationCard({
               <div>
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] font-semibold tracking-wider text-rose-400 uppercase">
-                    Prompt Negativo / Restricciones registradas
+                    {isSdxl
+                      ? "Prompt Negativo activo (CFG SDXL)"
+                      : "Prompt Negativo / Restricciones registradas"}
                   </span>
                   <button
                     type="button"
@@ -501,7 +518,9 @@ function AssistantGenerationCard({
                       className="rounded-lg border border-slate-800/90 bg-[#10141d] px-2.5 py-1.5"
                     >
                       <div className="truncate text-[10px] text-slate-400">
-                        {STAGE_LABELS[st.stage_name] ?? st.stage_name}
+                        {st.stage_name === "comfy_execute"
+                          ? engineShortName
+                          : (STAGE_LABELS[st.stage_name] ?? st.stage_name)}
                       </div>
                       <div className="mt-0.5 flex items-baseline justify-between">
                         <span className="font-mono text-[11px] font-semibold text-slate-200 tabular-nums">
