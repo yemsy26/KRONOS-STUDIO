@@ -278,6 +278,95 @@ def test_workflow_builder_generates_valid_t2i_and_edit_graphs() -> None:
         builder.build_edit(plan=_sample_plan("edit"), comfy_input_image="   ")
 
 
+def test_workflow_builder_generates_valid_sdxl_t2i_and_img2img_graphs() -> None:
+    builder = FluxKontextWorkflowBuilder(Settings())
+    sdxl_plan = PromptPlan(
+        mode="t2i",
+        profile_id="realism",
+        image_engine="sdxl_checkpoint",
+        checkpoint_name="unrealvisionXLPhotoreal_cinematicEdition.safetensors",
+        positive_prompt="Candid 85mm studio portrait with natural skin pores and crisp daylight.",
+        negative_prompt="anime, cartoon, blurry, deformed hands",
+        params=GenerationParams(
+            width=832,
+            height=1216,
+            steps=20,
+            guidance=5.5,
+            seed=4242,
+            sampler_name="dpmpp_2m",
+            scheduler="karras",
+            denoise=1.0,
+        ),
+        brain_provider="ollama",
+        brain_model="dolphin-mistral:7b",
+    )
+
+    t2i_wf = builder.build_sdxl_t2i(plan=sdxl_plan, filename_prefix="kronos_sdxl_test")
+    assert t2i_wf["1"]["class_type"] == "CheckpointLoaderSimple"
+    assert t2i_wf["1"]["inputs"]["ckpt_name"] == "unrealvisionXLPhotoreal_cinematicEdition.safetensors"
+    assert t2i_wf["2"]["inputs"]["text"] == sdxl_plan.positive_prompt
+    assert t2i_wf["3"]["inputs"]["text"] == sdxl_plan.negative_prompt
+    assert t2i_wf["4"]["inputs"]["width"] == 832
+    assert t2i_wf["4"]["inputs"]["height"] == 1216
+    assert t2i_wf["5"]["inputs"]["cfg"] == 5.5
+    assert t2i_wf["5"]["inputs"]["sampler_name"] == "dpmpp_2m"
+    assert t2i_wf["5"]["inputs"]["scheduler"] == "karras"
+    assert t2i_wf["5"]["inputs"]["steps"] == 20
+
+    sdxl_edit_plan = sdxl_plan.model_copy(
+        update={
+            "mode": "edit",
+            "params": sdxl_plan.params.model_copy(update={"denoise": 0.65}),
+        }
+    )
+    img2img_wf = builder.build_sdxl_img2img(
+        plan=sdxl_edit_plan,
+        comfy_input_image="kronos_ref_sdxl.png",
+        filename_prefix="kronos_sdxl_edit_test",
+    )
+    assert img2img_wf["2"]["inputs"]["image"] == "kronos_ref_sdxl.png"
+    assert img2img_wf["3"]["class_type"] == "ImageScaleToTotalPixels"
+    assert img2img_wf["6"]["inputs"]["text"] == sdxl_plan.negative_prompt
+    assert img2img_wf["7"]["inputs"]["cfg"] == 5.5
+    assert img2img_wf["7"]["inputs"]["denoise"] == 0.65
+
+
+async def test_orchestrator_dispatches_sdxl_checkpoint(tmp_path: Path) -> None:
+    settings = Settings(kronos_data_dir=tmp_path / "data_sdxl")
+    settings.ensure_data_dirs()
+    db = Database(settings.db_path)
+    db.initialize()
+    repo = KronosRepository(db)
+
+    engine = StubImageEngine()
+    orch = KronosOrchestrator(
+        repository=repo,
+        settings=settings,
+        vram_manager=StubVRAMManager(settings),
+        lmstudio_client=StubLLM(),
+        image_engine=engine,
+    )
+    chat = repo.create_chat(title="SDXL test", brain_provider="lmstudio", brain_model="stub-vlm")
+
+    res = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="Retrato cinematográfico de un relojero en su taller",
+        profile_id="realism",
+        image_engine="sdxl_checkpoint",
+        checkpoint_name="unrealvisionXLPhotoreal_cinematicEdition.safetensors",
+        quality_preset="fast",
+    )
+    assert res.generation["status"] == "completed"
+    assert res.generation["engine_name"] == "comfyui_sdxl"
+    assert res.generation["checkpoint_name"] == "unrealvisionXLPhotoreal_cinematicEdition.safetensors"
+    assert engine.last_plan is not None
+    assert engine.last_plan.image_engine == "sdxl_checkpoint"
+    assert engine.last_plan.params.guidance == 5.5
+    assert engine.last_plan.params.sampler_name == "dpmpp_2m"
+    assert engine.last_plan.params.scheduler == "karras"
+    assert engine.last_plan.params.steps == 20
+
+
 async def test_orchestrator_end_to_end_t2i_edit_and_stage_persistence(tmp_path: Path) -> None:
     settings = Settings(kronos_data_dir=tmp_path / "data")
     settings.ensure_data_dirs()

@@ -23,7 +23,7 @@ from backend.image_engine.base import (
     ProgressCallback,
 )
 from backend.image_engine.comfyui_client import ComfyUIClient
-from backend.llm.base import BaseLLMClient
+from backend.llm.base import BaseLLMClient, ImageEngineId
 from backend.llm.lmstudio_client import LMStudioClient
 from backend.llm.ollama_client import OllamaClient
 from backend.llm.prompt_translator import PromptTranslator
@@ -208,6 +208,8 @@ class KronosOrchestrator:
         brain_provider: Literal["lmstudio", "ollama"] | None = None,
         brain_model: str | None = None,
         profile_id: str | None = None,
+        image_engine: ImageEngineId = "flux_kontext",
+        checkpoint_name: str | None = None,
         input_asset_id: str | None = None,
         param_overrides: dict[str, Any] | None = None,
         quality_preset: str | None = None,
@@ -264,6 +266,18 @@ class KronosOrchestrator:
             content=user_prompt.strip(),
             input_asset_id=input_asset_id,
         )
+        resolved_engine_name = (
+            "comfyui_sdxl" if image_engine == "sdxl_checkpoint" else self.image_engine.engine_name
+        )
+        if image_engine == "sdxl_checkpoint":
+            available_ckpts = self.settings.list_local_sdxl_checkpoints()
+            resolved_checkpoint = (
+                checkpoint_name
+                or (available_ckpts[0] if available_ckpts else self.settings.sdxl_default_checkpoint)
+            )
+        else:
+            resolved_checkpoint = self.settings.flux_kontext_unet
+
         generation = self.repo.create_generation(
             chat_id=chat_id,
             user_message_id=user_msg["id"],
@@ -272,8 +286,8 @@ class KronosOrchestrator:
             brain_provider=provider,
             brain_model=model_id,
             profile_id=active_profile,
-            engine_name=self.image_engine.engine_name,
-            checkpoint_name=self.settings.flux_kontext_unet,
+            engine_name=resolved_engine_name,
+            checkpoint_name=resolved_checkpoint,
             input_asset_id=input_asset_id,
             params=param_overrides or {},
         )
@@ -370,6 +384,8 @@ class KronosOrchestrator:
                     model_id=model_id,
                     user_prompt=user_prompt,
                     profile_id=active_profile,
+                    image_engine=image_engine,
+                    checkpoint_name=resolved_checkpoint,
                     input_image_path=input_image_path,
                     chat_history=prior_messages,
                     param_overrides=param_overrides,
@@ -431,7 +447,11 @@ class KronosOrchestrator:
                 self._check_cancelled(gen_id)
                 st5 = await begin_stage(
                     "comfy_execute",
-                    "Ejecutando FLUX.1 Kontext Dev en ComfyUI...",
+                    (
+                        f"Ejecutando SDXL ({resolved_checkpoint}) en ComfyUI..."
+                        if image_engine == "sdxl_checkpoint"
+                        else "Ejecutando FLUX.1 Kontext Dev en ComfyUI..."
+                    ),
                 )
 
                 async def forward_comfy_progress(ev: PipelineProgressEvent) -> None:
@@ -499,6 +519,7 @@ class KronosOrchestrator:
                 final_params["actual_width"] = exec_result.width
                 final_params["actual_height"] = exec_result.height
                 final_params["quality_preset"] = quality_preset or "fast"
+                final_params["image_engine"] = image_engine
                 final_params["comfy_prompt_id"] = exec_result.prompt_id
 
                 self.repo.update_generation(

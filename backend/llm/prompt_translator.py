@@ -21,10 +21,17 @@ from backend.llm.base import (
     BaseLLMClient,
     ChatMessageInput,
     GenerationParams,
+    ImageEngineId,
     PromptPlan,
     PromptTranslationError,
     strip_thinking_tags,
 )
+
+SDXL_PRESET_STEPS: dict[QualityPresetId, int] = {
+    "fast": 20,
+    "balanced": 26,
+    "quality": 32,
+}
 
 CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", flags=re.DOTALL | re.IGNORECASE)
 TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
@@ -310,15 +317,21 @@ class PromptTranslator:
         *,
         profile: GenerationProfile,
         mode: Literal["t2i", "edit"],
+        image_engine: ImageEngineId,
         has_vision: bool,
         is_full_body: bool,
         posture: PostureKind,
         target_width: int,
         target_height: int,
     ) -> str:
+        engine_label = (
+            "SDXL photorealistic checkpoint (real CFG + active negative_prompt)"
+            if image_engine == "sdxl_checkpoint"
+            else "FLUX.1 Kontext Dev"
+        )
         mode_instructions = (
-            "MODE: IMAGE EDIT / TRANSFORMATION (FLUX.1 Kontext Dev with ReferenceLatent).\n"
-            "- Write `positive_prompt` as a direct, clear ENGLISH editing instruction for FLUX.1 Kontext.\n"
+            f"MODE: IMAGE EDIT / TRANSFORMATION ({engine_label}).\n"
+            "- Write `positive_prompt` as a direct, clear ENGLISH editing/scene instruction.\n"
             "- Explicitly specify BOTH what must change AND what must stay strictly unchanged "
             "(subject identity, pose, lighting, background, proportions).\n"
             "- Populate `edit_instruction` with a concise 1-sentence ENGLISH summary of the exact edit.\n"
@@ -329,7 +342,7 @@ class PromptTranslator:
                 else "- An input image will be supplied to ComfyUI; rely strictly on the user's description.\n"
             )
             if mode == "edit"
-            else "MODE: TEXT-TO-IMAGE FROM SCRATCH (FLUX.1 Kontext Dev T2I).\n"
+            else f"MODE: TEXT-TO-IMAGE FROM SCRATCH ({engine_label} T2I).\n"
             "- Write `positive_prompt` as a concrete, vivid, direct ENGLISH visual description of the scene.\n"
             "- NEVER start with 'I will generate...', 'Generaré una imagen...', or any Spanish words.\n"
             "- Leave `edit_instruction` as an empty string `\"\"`.\n"
@@ -375,7 +388,7 @@ class PromptTranslator:
 
         return (
             "You are the Lead Visual Prompt Engineer inside KRONOS STUDIO.\n"
-            "Translate the user's request into ONE strict JSON object for ComfyUI running FLUX.1 Kontext Dev.\n"
+            f"Translate the user's request into ONE strict JSON object for ComfyUI running {engine_label}.\n"
             "Be concise and fast: do NOT write lengthy internal thoughts; output ONLY the JSON object immediately.\n\n"
             f"ACTIVE PROFILE: {profile.name} (`{profile.id}`)\n"
             f"PROFILE GUIDANCE:\n{profile.system_guidance}\n"
@@ -404,6 +417,8 @@ class PromptTranslator:
         model_id: str,
         user_prompt: str,
         profile_id: str,
+        image_engine: ImageEngineId = "flux_kontext",
+        checkpoint_name: str | None = None,
         input_image_path: Path | None = None,
         chat_history: list[dict[str, str]] | None = None,
         param_overrides: dict[str, Any] | None = None,
@@ -435,6 +450,7 @@ class PromptTranslator:
         system_prompt = self.build_system_prompt(
             profile=profile,
             mode=mode,
+            image_engine=image_engine,
             has_vision=has_vision,
             is_full_body=is_full_body,
             posture=posture,
@@ -490,6 +506,8 @@ class PromptTranslator:
                 default_width=default_w,
                 default_height=default_h,
                 mode=mode,
+                image_engine=image_engine,
+                checkpoint_name=checkpoint_name,
                 is_full_body=is_full_body,
                 posture=posture,
                 has_vision=has_vision,
@@ -541,6 +559,8 @@ class PromptTranslator:
                     default_width=default_w,
                     default_height=default_h,
                     mode=mode,
+                    image_engine=image_engine,
+                    checkpoint_name=checkpoint_name,
                     is_full_body=is_full_body,
                     posture=posture,
                     has_vision=has_vision,
@@ -566,6 +586,8 @@ class PromptTranslator:
         default_width: int,
         default_height: int,
         mode: Literal["t2i", "edit"],
+        image_engine: ImageEngineId,
+        checkpoint_name: str | None,
         is_full_body: bool,
         posture: PostureKind,
         has_vision: bool,
@@ -631,12 +653,20 @@ class PromptTranslator:
         elif mode == "t2i":
             edit_instruction = ""
 
+        is_sdxl = image_engine == "sdxl_checkpoint"
+        resolved_ckpt = checkpoint_name or (
+            "unrealvisionXLPhotoreal_cinematicEdition.safetensors"
+            if is_sdxl
+            else "flux1-kontext-dev-Q4_K_M.gguf"
+        )
+        engine_display = "SDXL" if is_sdxl else "FLUX.1 Kontext Dev"
+
         assistant_reply = str(raw_obj.get("assistant_reply") or "").strip()
         if not assistant_reply:
             assistant_reply = (
-                f"Editando imagen con perfil {profile.name} en FLUX.1 Kontext Dev."
+                f"Editando imagen con perfil {profile.name} en {engine_display}."
                 if mode == "edit"
-                else f"Generando imagen con perfil {profile.name} en FLUX.1 Kontext Dev."
+                else f"Generando imagen con perfil {profile.name} en {engine_display}."
             )
 
         reasoning = str(raw_obj.get("reasoning") or "").strip()
@@ -654,16 +684,25 @@ class PromptTranslator:
             except (TypeError, ValueError):
                 seed = _generate_seed()
 
-        default_guidance = (
-            profile.defaults.guidance_edit if mode == "edit" else profile.defaults.guidance_t2i
-        )
+        if is_sdxl:
+            default_guidance = 5.5
+            default_steps = SDXL_PRESET_STEPS.get(preset_id, 24)
+            default_sampler = "dpmpp_2m"
+            default_scheduler = "karras"
+            default_denoise = 0.65 if mode == "edit" else 1.0
+        else:
+            default_guidance = (
+                profile.defaults.guidance_edit if mode == "edit" else profile.defaults.guidance_t2i
+            )
+            default_steps = max(preset_steps, profile.defaults.steps) if mode == "edit" else preset_steps
+            default_sampler = profile.defaults.sampler_name
+            default_scheduler = profile.defaults.scheduler
+            default_denoise = profile.defaults.denoise
 
         # Respect explicit user overrides; otherwise use deterministic preset + inferred aspect
         width = param_overrides.get("width") or default_width
         height = param_overrides.get("height") or default_height
-        steps = param_overrides.get("steps") or (
-            max(preset_steps, profile.defaults.steps) if mode == "edit" else preset_steps
-        )
+        steps = param_overrides.get("steps") or default_steps
         guidance = param_overrides.get("guidance") or default_guidance
 
         params = GenerationParams(
@@ -672,14 +711,16 @@ class PromptTranslator:
             steps=steps,
             guidance=guidance,
             seed=seed,
-            sampler_name=str(param_overrides.get("sampler_name") or profile.defaults.sampler_name),
-            scheduler=str(param_overrides.get("scheduler") or profile.defaults.scheduler),
-            denoise=float(param_overrides.get("denoise") or profile.defaults.denoise),
+            sampler_name=str(param_overrides.get("sampler_name") or default_sampler),
+            scheduler=str(param_overrides.get("scheduler") or default_scheduler),
+            denoise=float(param_overrides.get("denoise") or default_denoise),
         )
 
         return PromptPlan(
             mode=mode,
             profile_id=profile.id,
+            image_engine=image_engine,
+            checkpoint_name=resolved_ckpt,
             positive_prompt=positive,
             negative_prompt=negative,
             edit_instruction=edit_instruction,

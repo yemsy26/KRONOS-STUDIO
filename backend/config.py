@@ -53,6 +53,10 @@ class Settings(BaseSettings):
     flux_t5_encoder: str = "t5-v1_1-xxl-encoder-Q5_K_M.gguf"
     flux_vae: str = "ae.safetensors"
 
+    # Secondary local SDXL checkpoint engine (referenced externally, never copied)
+    sdxl_default_checkpoint: str = "unrealvisionXLPhotoreal_cinematicEdition.safetensors"
+    sdxl_extra_checkpoints_dir: Path = Path(r"F:\stable-diffusion-webui\models\Stable-diffusion")
+
     # Memory guardrails (RTX 4060 8 GB VRAM + 32 GB RAM)
     vram_min_free_mb_for_comfy: int = 5500
     ram_min_free_mb_for_comfy: int = 6000
@@ -105,6 +109,27 @@ class Settings(BaseSettings):
             key: {"path": str(path), "exists": path.exists()}
             for key, path in targets.items()
         }
+
+    def list_local_sdxl_checkpoints(self) -> list[str]:
+        """Discover installed SDXL checkpoints across ComfyUI and external linked directories."""
+        candidates = [
+            self.comfyui_models_root / "checkpoints",
+            self.comfyui_root / "models" / "checkpoints",
+            self.sdxl_extra_checkpoints_dir,
+        ]
+        found: set[str] = set()
+        for folder in candidates:
+            if not folder.exists():
+                continue
+            for item in folder.iterdir():
+                if item.is_file() and item.suffix.lower() in (".safetensors", ".ckpt"):
+                    found.add(item.name)
+
+        ordered = sorted(found)
+        if self.sdxl_default_checkpoint in ordered:
+            ordered.remove(self.sdxl_default_checkpoint)
+            ordered.insert(0, self.sdxl_default_checkpoint)
+        return ordered
 
 
 @lru_cache(maxsize=1)

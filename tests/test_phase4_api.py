@@ -80,7 +80,13 @@ async def test_system_status_telemetry_models_profiles_and_vram_free(tmp_path: P
 
         profiles = await client.get("/api/system/profiles")
         assert profiles.status_code == 200
-        assert len(profiles.json()["profiles"]) == 6
+        prof_body = profiles.json()
+        assert len(prof_body["profiles"]) == 6
+        engine_ids = [e["id"] for e in prof_body["image_engines"]]
+        assert engine_ids == ["flux_kontext", "sdxl_checkpoint"]
+        sdxl_meta = next(e for e in prof_body["image_engines"] if e["id"] == "sdxl_checkpoint")
+        assert sdxl_meta["available"] is True
+        assert "unrealvisionXLPhotoreal_cinematicEdition.safetensors" in sdxl_meta["checkpoints"]
 
         free = await client.post("/api/system/vram/free")
         assert free.status_code == 200

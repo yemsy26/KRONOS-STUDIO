@@ -13,6 +13,8 @@ import type {
   ChatThread,
   GenerationParamsOverride,
   GenerationProfile,
+  ImageEngineId,
+  ImageEngineOption,
   ModelsResponse,
   PipelineProgressEvent,
   QualityPresetId,
@@ -30,11 +32,14 @@ export function App() {
   const [telemetry, setTelemetry] = useState<TelemetryPayload | null>(null);
   const [modelsData, setModelsData] = useState<ModelsResponse | null>(null);
   const [profiles, setProfiles] = useState<GenerationProfile[]>([]);
+  const [imageEngines, setImageEngines] = useState<ImageEngineOption[]>([]);
 
   // Composer state synced to active chat
   const [provider, setProvider] = useState<BrainProvider>("lmstudio");
   const [modelId, setModelId] = useState("");
   const [profileId, setProfileId] = useState("realism");
+  const [imageEngine, setImageEngine] = useState<ImageEngineId>("flux_kontext");
+  const [checkpointName, setCheckpointName] = useState("");
   const [qualityPreset, setQualityPreset] = useState<QualityPresetId>("fast");
   const [prompt, setPrompt] = useState("");
   const [attachedAsset, setAttachedAsset] = useState<AssetRecord | null>(null);
@@ -80,6 +85,11 @@ export function App() {
     setSystemStatus(status);
     setModelsData(models);
     setProfiles(profData.profiles);
+    setImageEngines(profData.imageEngines);
+    const sdxlDef = profData.imageEngines.find((e) => e.id === "sdxl_checkpoint")?.default_checkpoint;
+    if (sdxlDef) {
+      setCheckpointName((prev) => prev || sdxlDef);
+    }
     return { status, models };
   }, []);
 
@@ -324,6 +334,8 @@ export function App() {
         brain_provider: provider,
         brain_model: modelId,
         profile_id: profileId,
+        image_engine: imageEngine,
+        checkpoint_name: imageEngine === "sdxl_checkpoint" ? checkpointName || null : null,
         quality_preset: qualityPreset,
         input_asset_id: currentAsset?.id ?? null,
         params: Object.keys(paramsOverride).length > 0 ? paramsOverride : undefined,
@@ -464,6 +476,9 @@ export function App() {
           provider={provider}
           modelId={modelId}
           profileId={profileId}
+          imageEngine={imageEngine}
+          checkpointName={checkpointName}
+          imageEngines={imageEngines}
           qualityPreset={qualityPreset}
           lmstudioModels={modelsData?.lmstudio ?? []}
           ollamaModels={modelsData?.ollama ?? []}
@@ -476,6 +491,8 @@ export function App() {
           onProviderChange={(p) => void handleProviderChange(p)}
           onModelChange={(m) => void handleModelChange(m)}
           onProfileChange={(p) => void handleProfileChange(p)}
+          onImageEngineChange={setImageEngine}
+          onCheckpointChange={setCheckpointName}
           onQualityPresetChange={setQualityPreset}
           onParamsChange={setParamsOverride}
           onFileSelected={(f) => void handleFileUpload(f)}

@@ -64,11 +64,14 @@ class LLMResponse(BaseModel):
     context_length: int | None = None
 
 
+ImageEngineId = Literal["flux_kontext", "sdxl_checkpoint"]
+
+
 class GenerationParams(BaseModel):
     width: int = Field(default=1024, ge=512, le=1536)
     height: int = Field(default=1024, ge=512, le=1536)
     steps: int = Field(default=20, ge=8, le=40)
-    guidance: float = Field(default=2.5, ge=1.0, le=7.0)
+    guidance: float = Field(default=2.5, ge=1.0, le=12.0)
     seed: int = Field(default=0, ge=0, le=9_007_199_254_740_991)
     sampler_name: str = "euler"
     scheduler: str = "simple"
@@ -95,7 +98,7 @@ class GenerationParams(BaseModel):
     def _clamp_guidance(cls, value: object) -> float:
         if value is None:
             return 2.5
-        return round(max(1.0, min(7.0, float(value))), 2)
+        return round(max(1.0, min(12.0, float(value))), 2)
 
 
 class PromptPlan(BaseModel):
@@ -103,6 +106,8 @@ class PromptPlan(BaseModel):
 
     mode: Literal["t2i", "edit"]
     profile_id: str
+    image_engine: ImageEngineId = "flux_kontext"
+    checkpoint_name: str = "flux1-kontext-dev-Q4_K_M.gguf"
     positive_prompt: str = Field(min_length=5)
     negative_prompt: str = ""
     edit_instruction: str = ""

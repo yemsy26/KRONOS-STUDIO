@@ -20,7 +20,7 @@ from backend.image_engine import (
     MediaGenerationCancelledError,
     PipelineProgressEvent,
 )
-from backend.llm import BaseLLMClient, LMStudioClient, OllamaClient, PromptTranslator
+from backend.llm import BaseLLMClient, ImageEngineId, LMStudioClient, OllamaClient, PromptTranslator
 
 
 @dataclass
@@ -67,6 +67,8 @@ class JobStreamManager:
         brain_provider: Literal["lmstudio", "ollama"] | None = None,
         brain_model: str | None = None,
         profile_id: str | None = None,
+        image_engine: ImageEngineId = "flux_kontext",
+        checkpoint_name: str | None = None,
         input_asset_id: str | None = None,
         param_overrides: dict[str, Any] | None = None,
         quality_preset: str | None = None,
@@ -93,6 +95,8 @@ class JobStreamManager:
                     brain_provider=brain_provider,
                     brain_model=brain_model,
                     profile_id=profile_id,
+                    image_engine=image_engine,
+                    checkpoint_name=checkpoint_name,
                     input_asset_id=input_asset_id,
                     param_overrides=param_overrides,
                     quality_preset=quality_preset,

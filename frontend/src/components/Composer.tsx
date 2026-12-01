@@ -1,5 +1,6 @@
 import {
   Brain,
+  Cpu,
   Eye,
   Gauge,
   Paperclip,
@@ -15,6 +16,8 @@ import type {
   BrainProvider,
   GenerationParamsOverride,
   GenerationProfile,
+  ImageEngineId,
+  ImageEngineOption,
   LLMModelInfo,
   QualityPresetId,
 } from "../types";
@@ -38,6 +41,9 @@ interface ComposerProps {
   provider: BrainProvider;
   modelId: string;
   profileId: string;
+  imageEngine: ImageEngineId;
+  checkpointName: string;
+  imageEngines: ImageEngineOption[];
   qualityPreset: QualityPresetId;
   lmstudioModels: LLMModelInfo[];
   ollamaModels: LLMModelInfo[];
@@ -50,6 +56,8 @@ interface ComposerProps {
   onProviderChange: (p: BrainProvider) => void;
   onModelChange: (m: string) => void;
   onProfileChange: (p: string) => void;
+  onImageEngineChange: (engine: ImageEngineId) => void;
+  onCheckpointChange: (ckpt: string) => void;
   onQualityPresetChange: (q: QualityPresetId) => void;
   onParamsChange: (next: GenerationParamsOverride) => void;
   onFileSelected: (file: File) => void;
@@ -62,6 +70,9 @@ export function Composer({
   provider,
   modelId,
   profileId,
+  imageEngine,
+  checkpointName,
+  imageEngines,
   qualityPreset,
   lmstudioModels,
   ollamaModels,
@@ -74,6 +85,8 @@ export function Composer({
   onProviderChange,
   onModelChange,
   onProfileChange,
+  onImageEngineChange,
+  onCheckpointChange,
   onQualityPresetChange,
   onParamsChange,
   onFileSelected,
@@ -85,6 +98,9 @@ export function Composer({
 
   const modelsForProvider = provider === "lmstudio" ? lmstudioModels : ollamaModels;
   const selectedModelMeta = modelsForProvider.find((m) => m.id === modelId);
+  const sdxlOption = imageEngines.find((e) => e.id === "sdxl_checkpoint");
+  const sdxlCheckpoints = sdxlOption?.checkpoints ?? [];
+  const sdxlAvailable = Boolean(sdxlOption?.available);
   const canSubmit = prompt.trim().length > 0 && !isGenerating && !isUploading && modelId.length > 0;
 
   return (
@@ -159,7 +175,61 @@ export function Composer({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {/* Image Engine Compact Switch: FLUX.1 Kontext (default) | SDXL */}
+            <div
+              className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
+              title="Motor de generación de imagen en ComfyUI"
+            >
+              <Cpu className="mx-1.5 h-3 w-3 text-slate-500" />
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => onImageEngineChange("flux_kontext")}
+                className={`rounded-md px-2 py-0.5 font-medium transition ${
+                  imageEngine === "flux_kontext"
+                    ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/35"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+                title="FLUX.1 Kontext Dev Q4_K_M (por defecto · T2I y edición guiada)"
+              >
+                FLUX.1 Kontext
+              </button>
+              <button
+                type="button"
+                disabled={isGenerating || !sdxlAvailable}
+                onClick={() => onImageEngineChange("sdxl_checkpoint")}
+                className={`rounded-md px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                  imageEngine === "sdxl_checkpoint"
+                    ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/35"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+                title={
+                  sdxlAvailable
+                    ? `SDXL con CFG y prompt negativo real (${checkpointName || sdxlCheckpoints[0]})`
+                    : "No se detectaron checkpoints SDXL locales"
+                }
+              >
+                SDXL
+              </button>
+            </div>
+
+            {imageEngine === "sdxl_checkpoint" && sdxlCheckpoints.length > 1 && (
+              <select
+                aria-label="Seleccionar checkpoint SDXL"
+                disabled={isGenerating}
+                value={checkpointName}
+                onChange={(e) => onCheckpointChange(e.target.value)}
+                className="max-w-[200px] truncate rounded-lg border border-sky-500/40 bg-[#090b10] px-2 py-1 text-[11px] text-sky-200 outline-none"
+              >
+                {sdxlCheckpoints.map((ckpt) => (
+                  <option key={ckpt} value={ckpt}>
+                    {ckpt}
+                  </option>
+                ))}
+              </select>
+            )}
+
             {/* Speed / Quality Preset Selector */}
             <div
               className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
@@ -271,7 +341,19 @@ export function Composer({
                   type="number"
                   min={8}
                   max={40}
-                  placeholder={qualityPreset === "fast" ? "16" : qualityPreset === "balanced" ? "20" : "24"}
+                  placeholder={
+                    imageEngine === "sdxl_checkpoint"
+                      ? qualityPreset === "fast"
+                        ? "20"
+                        : qualityPreset === "balanced"
+                          ? "26"
+                          : "32"
+                      : qualityPreset === "fast"
+                        ? "16"
+                        : qualityPreset === "balanced"
+                          ? "20"
+                          : "24"
+                  }
                   value={paramsOverride.steps ?? ""}
                   onChange={(e) =>
                     onParamsChange({
@@ -285,8 +367,10 @@ export function Composer({
                   type="number"
                   step={0.1}
                   min={1}
-                  max={7}
-                  placeholder={attachedAsset ? "2.5" : "3.3"}
+                  max={12}
+                  placeholder={
+                    imageEngine === "sdxl_checkpoint" ? "5.5" : attachedAsset ? "2.5" : "3.3"
+                  }
                   value={paramsOverride.guidance ?? ""}
                   onChange={(e) =>
                     onParamsChange({

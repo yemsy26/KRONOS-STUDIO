@@ -1,5 +1,16 @@
 export type BrainProvider = "lmstudio" | "ollama";
+export type ImageEngineId = "flux_kontext" | "sdxl_checkpoint";
 export type QualityPresetId = "fast" | "balanced" | "quality";
+
+export interface ImageEngineOption {
+  id: ImageEngineId;
+  label: string;
+  description: string;
+  default_checkpoint: string;
+  checkpoints: string[];
+  available: boolean;
+  supports_negative_cfg: boolean;
+}
 
 export interface QualityPreset {
   id: QualityPresetId;

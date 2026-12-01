@@ -6,6 +6,8 @@ import type {
   ChatThread,
   GenerationParamsOverride,
   GenerationProfile,
+  ImageEngineId,
+  ImageEngineOption,
   ModelsResponse,
   QualityPreset,
   QualityPresetId,
@@ -37,14 +39,17 @@ export const api = {
   getProfiles: async (): Promise<{
     profiles: GenerationProfile[];
     qualityPresets: QualityPreset[];
+    imageEngines: ImageEngineOption[];
   }> => {
     const data = await requestJson<{
       profiles: GenerationProfile[];
       quality_presets?: QualityPreset[];
+      image_engines?: ImageEngineOption[];
     }>("/api/system/profiles");
     return {
       profiles: data.profiles,
       qualityPresets: data.quality_presets ?? [],
+      imageEngines: data.image_engines ?? [],
     };
   },
   freeVram: () =>
@@ -110,6 +115,8 @@ export const api = {
       brain_provider?: BrainProvider;
       brain_model?: string;
       profile_id?: string;
+      image_engine?: ImageEngineId;
+      checkpoint_name?: string | null;
       quality_preset?: QualityPresetId;
       input_asset_id?: string | null;
       params?: GenerationParamsOverride;

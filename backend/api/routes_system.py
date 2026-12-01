@@ -101,11 +101,38 @@ async def list_available_models(container: ContainerDep) -> dict[str, Any]:
 
 
 @router.get("/profiles")
-async def get_profiles() -> dict[str, Any]:
-    """Return specialized V1 image generation profiles and speed/quality presets."""
+async def get_profiles(container: ContainerDep) -> dict[str, Any]:
+    """Return specialized V1 image profiles, quality presets, and available local image engines."""
+    sdxl_ckpts = container.settings.list_local_sdxl_checkpoints()
+    flux_ready = (
+        container.settings.comfyui_models_root / "unet" / container.settings.flux_kontext_unet
+    ).exists()
+    image_engines = [
+        {
+            "id": "flux_kontext",
+            "label": "FLUX.1 Kontext",
+            "description": "Motor por defecto · T2I y edición guiada con ReferenceLatent",
+            "default_checkpoint": container.settings.flux_kontext_unet,
+            "checkpoints": [container.settings.flux_kontext_unet] if flux_ready else [],
+            "available": flux_ready,
+            "supports_negative_cfg": False,
+        },
+        {
+            "id": "sdxl_checkpoint",
+            "label": "SDXL",
+            "description": "Checkpoints SDXL locales · CFG + prompt negativo real, muestreo ágil",
+            "default_checkpoint": (
+                sdxl_ckpts[0] if sdxl_ckpts else container.settings.sdxl_default_checkpoint
+            ),
+            "checkpoints": sdxl_ckpts,
+            "available": len(sdxl_ckpts) > 0,
+            "supports_negative_cfg": True,
+        },
+    ]
     return {
         "profiles": [p.model_dump() for p in list_profiles()],
         "quality_presets": [q.model_dump() for q in list_quality_presets()],
+        "image_engines": image_engines,
     }
 
 

@@ -38,14 +38,17 @@ logger = logging.getLogger(__name__)
 NODE_STAGE_LABELS: dict[str, str] = {
     "UnetLoaderGGUF": "Cargando FLUX.1 Kontext Dev (Q4_K_M GGUF)",
     "DualCLIPLoaderGGUF": "Cargando codificadores CLIP-L + T5-XXL",
+    "CheckpointLoaderSimple": "Cargando checkpoint SDXL",
     "VAELoader": "Cargando VAE de FLUX",
     "LoadImage": "Cargando imagen de referencia",
     "FluxKontextImageScale": "Escalando referencia a resolución óptima Kontext",
+    "ImageScaleToTotalPixels": "Escalando referencia a 1 MP (SDXL)",
     "VAEEncode": "Codificando latente de referencia",
     "CLIPTextEncode": "Codificando prompt de texto",
     "ReferenceLatent": "Vinculando referencia visual Kontext",
     "FluxGuidance": "Aplicando guía FLUX",
     "EmptySD3LatentImage": "Preparando latente inicial",
+    "EmptyLatentImage": "Preparando latente inicial SDXL",
     "KSampler": "Generando imagen (KSampler)",
     "VAEDecode": "Decodificando imagen final (VAE)",
     "SaveImage": "Guardando imagen generada",
@@ -339,22 +342,47 @@ class ComfyUIClient(BaseMediaEngine):
         output_dir.mkdir(parents=True, exist_ok=True)
         short_id = generation_id[:10]
 
-        if plan.mode == "edit":
-            if input_image_path is None:
-                raise MediaEngineError("Edit mode requires `input_image_path`.")
-            uploaded_name = await self.upload_image(input_image_path)
-            workflow = self.workflow_builder.build_edit(
-                plan=plan,
-                comfy_input_image=uploaded_name,
-                filename_prefix=f"kronos_edit_{short_id}",
-            )
-            sampler_node_id = "11"
+        is_sdxl = plan.image_engine == "sdxl_checkpoint"
+        if is_sdxl:
+            active_engine_name = "comfyui_sdxl"
+            active_checkpoint = plan.checkpoint_name or self.settings.sdxl_default_checkpoint
+            if plan.mode == "edit":
+                if input_image_path is None:
+                    raise MediaEngineError("Edit mode requires `input_image_path`.")
+                uploaded_name = await self.upload_image(input_image_path)
+                workflow = self.workflow_builder.build_sdxl_img2img(
+                    plan=plan,
+                    comfy_input_image=uploaded_name,
+                    checkpoint_name=active_checkpoint,
+                    filename_prefix=f"kronos_sdxl_edit_{short_id}",
+                )
+                sampler_node_id = "7"
+            else:
+                workflow = self.workflow_builder.build_sdxl_t2i(
+                    plan=plan,
+                    checkpoint_name=active_checkpoint,
+                    filename_prefix=f"kronos_sdxl_t2i_{short_id}",
+                )
+                sampler_node_id = "5"
         else:
-            workflow = self.workflow_builder.build_t2i(
-                plan=plan,
-                filename_prefix=f"kronos_t2i_{short_id}",
-            )
-            sampler_node_id = "8"
+            active_engine_name = self.engine_name
+            active_checkpoint = self.settings.flux_kontext_unet
+            if plan.mode == "edit":
+                if input_image_path is None:
+                    raise MediaEngineError("Edit mode requires `input_image_path`.")
+                uploaded_name = await self.upload_image(input_image_path)
+                workflow = self.workflow_builder.build_edit(
+                    plan=plan,
+                    comfy_input_image=uploaded_name,
+                    filename_prefix=f"kronos_edit_{short_id}",
+                )
+                sampler_node_id = "11"
+            else:
+                workflow = self.workflow_builder.build_t2i(
+                    plan=plan,
+                    filename_prefix=f"kronos_t2i_{short_id}",
+                )
+                sampler_node_id = "8"
 
         client_id = uuid.uuid4().hex
         ws_url = f"{self.ws_base_url}/ws?clientId={client_id}"
@@ -481,8 +509,8 @@ class ComfyUIClient(BaseMediaEngine):
         return MediaExecutionResult(
             modality="image",
             mode=plan.mode,
-            engine_name=self.engine_name,
-            checkpoint_name=self.settings.flux_kontext_unet,
+            engine_name=active_engine_name,
+            checkpoint_name=active_checkpoint,
             output_path=dest_path,
             relative_path=relative_path,
             mime_type=mime_type,

@@ -127,11 +127,11 @@ def test_strip_thinking_and_extract_json_variants() -> None:
 
 
 def test_generation_params_snapping_and_clamping() -> None:
-    params = GenerationParams(width=1030, height=400, steps=99, guidance=12.0, seed=12345)
+    params = GenerationParams(width=1030, height=400, steps=99, guidance=15.0, seed=12345)
     assert params.width == 1024  # snapped to multiple of 16
     assert params.height == 512  # clamped minimum
     assert params.steps == 40
-    assert params.guidance == 7.0
+    assert params.guidance == 12.0
     assert params.seed == 12345
 
 

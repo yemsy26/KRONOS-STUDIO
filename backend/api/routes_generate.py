@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from backend.api.deps import ContainerDep
 from backend.core.profiles import PROFILES
+from backend.llm import ImageEngineId
 
 router = APIRouter(tags=["generation"])
 
@@ -23,7 +24,7 @@ class GenerateParamsInput(BaseModel):
     width: int | None = Field(default=None, ge=512, le=1536)
     height: int | None = Field(default=None, ge=512, le=1536)
     steps: int | None = Field(default=None, ge=8, le=40)
-    guidance: float | None = Field(default=None, ge=1.0, le=7.0)
+    guidance: float | None = Field(default=None, ge=1.0, le=12.0)
     seed: int | None = Field(default=None, ge=0, le=9_007_199_254_740_991)
 
 
@@ -32,6 +33,8 @@ class GenerateRequest(BaseModel):
     brain_provider: Literal["lmstudio", "ollama"] | None = None
     brain_model: str | None = None
     profile_id: str | None = None
+    image_engine: ImageEngineId = "flux_kontext"
+    checkpoint_name: str | None = None
     quality_preset: Literal["fast", "balanced", "quality"] | None = "fast"
     input_asset_id: str | None = None
     params: GenerateParamsInput | None = None
@@ -117,6 +120,8 @@ async def start_generation(
             brain_provider=payload.brain_provider,
             brain_model=payload.brain_model,
             profile_id=payload.profile_id,
+            image_engine=payload.image_engine,
+            checkpoint_name=payload.checkpoint_name,
             input_asset_id=payload.input_asset_id,
             param_overrides=overrides,
             quality_preset=payload.quality_preset,

@@ -22,6 +22,8 @@ class FluxKontextWorkflowBuilder:
         self.settings = settings or get_settings()
         self._t2i_path = self.settings.workflows_dir / "image" / "flux_kontext_t2i.json"
         self._edit_path = self.settings.workflows_dir / "image" / "flux_kontext_edit.json"
+        self._sdxl_t2i_path = self.settings.workflows_dir / "image" / "sdxl_t2i.json"
+        self._sdxl_edit_path = self.settings.workflows_dir / "image" / "sdxl_img2img.json"
 
     def _load_template(self, path: Path) -> dict[str, Any]:
         if not path.exists():
@@ -110,6 +112,94 @@ class FluxKontextWorkflowBuilder:
                 "ReferenceLatent",
                 "FluxGuidance",
                 "KSampler",
+                "SaveImage",
+            },
+        )
+        return wf
+
+    def build_sdxl_t2i(
+        self,
+        *,
+        plan: PromptPlan,
+        checkpoint_name: str | None = None,
+        filename_prefix: str = "kronos_sdxl_t2i",
+    ) -> dict[str, Any]:
+        """Build a deterministic SDXL Text-to-Image graph with real CFG and negative prompt."""
+        ckpt = (checkpoint_name or plan.checkpoint_name or self.settings.sdxl_default_checkpoint).strip()
+        if not ckpt:
+            raise WorkflowValidationError("`checkpoint_name` is required for SDXL T2I workflow.")
+
+        wf = self._load_template(self._sdxl_t2i_path)
+        wf["1"]["inputs"]["ckpt_name"] = ckpt
+        wf["2"]["inputs"]["text"] = plan.positive_prompt
+        wf["3"]["inputs"]["text"] = plan.negative_prompt
+
+        wf["4"]["inputs"]["width"] = int(plan.params.width)
+        wf["4"]["inputs"]["height"] = int(plan.params.height)
+        wf["4"]["inputs"]["batch_size"] = 1
+
+        wf["5"]["inputs"]["seed"] = int(plan.params.seed)
+        wf["5"]["inputs"]["steps"] = int(plan.params.steps)
+        wf["5"]["inputs"]["cfg"] = float(plan.params.guidance)
+        wf["5"]["inputs"]["sampler_name"] = plan.params.sampler_name
+        wf["5"]["inputs"]["scheduler"] = plan.params.scheduler
+        wf["5"]["inputs"]["denoise"] = 1.0
+
+        wf["7"]["inputs"]["filename_prefix"] = filename_prefix
+
+        self.validate_graph(
+            wf,
+            required_classes={
+                "CheckpointLoaderSimple",
+                "CLIPTextEncode",
+                "EmptyLatentImage",
+                "KSampler",
+                "VAEDecode",
+                "SaveImage",
+            },
+        )
+        return wf
+
+    def build_sdxl_img2img(
+        self,
+        *,
+        plan: PromptPlan,
+        comfy_input_image: str,
+        checkpoint_name: str | None = None,
+        filename_prefix: str = "kronos_sdxl_edit",
+    ) -> dict[str, Any]:
+        """Build a deterministic SDXL Img2Img graph with real CFG and negative prompt."""
+        if not comfy_input_image.strip():
+            raise WorkflowValidationError("`comfy_input_image` is required for SDXL Img2Img workflow.")
+        ckpt = (checkpoint_name or plan.checkpoint_name or self.settings.sdxl_default_checkpoint).strip()
+        if not ckpt:
+            raise WorkflowValidationError("`checkpoint_name` is required for SDXL Img2Img workflow.")
+
+        wf = self._load_template(self._sdxl_edit_path)
+        wf["1"]["inputs"]["ckpt_name"] = ckpt
+        wf["2"]["inputs"]["image"] = comfy_input_image
+        wf["5"]["inputs"]["text"] = plan.positive_prompt
+        wf["6"]["inputs"]["text"] = plan.negative_prompt
+
+        wf["7"]["inputs"]["seed"] = int(plan.params.seed)
+        wf["7"]["inputs"]["steps"] = int(plan.params.steps)
+        wf["7"]["inputs"]["cfg"] = float(plan.params.guidance)
+        wf["7"]["inputs"]["sampler_name"] = plan.params.sampler_name
+        wf["7"]["inputs"]["scheduler"] = plan.params.scheduler
+        wf["7"]["inputs"]["denoise"] = float(plan.params.denoise)
+
+        wf["9"]["inputs"]["filename_prefix"] = filename_prefix
+
+        self.validate_graph(
+            wf,
+            required_classes={
+                "CheckpointLoaderSimple",
+                "LoadImage",
+                "ImageScaleToTotalPixels",
+                "VAEEncode",
+                "CLIPTextEncode",
+                "KSampler",
+                "VAEDecode",
                 "SaveImage",
             },
         )
