@@ -73,6 +73,7 @@ class LLMResponse(BaseModel):
 
 ImageEngineId = Literal["flux_kontext", "sdxl_checkpoint"]
 DetailerMode = Literal["off", "face", "face_hands"]
+DetailerPreference = Literal["auto", "off", "face", "face_hands"]
 
 
 class GenerationParams(BaseModel):
@@ -126,6 +127,9 @@ class PromptPlan(BaseModel):
     assistant_reply: str = ""
     reasoning: str = ""
     params: GenerationParams
+    detailer_auto: bool = False
+    anatomy_guards: list[str] = Field(default_factory=list)
+    auto_detailer_reason: str = ""
     used_vision: bool = False
     brain_provider: Literal["lmstudio", "ollama"]
     brain_model: str

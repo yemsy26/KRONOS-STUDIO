@@ -248,6 +248,7 @@ export interface PipelineProgressEvent {
 }
 
 export type DetailerMode = "off" | "face" | "face_hands";
+export type DetailerPreference = "auto" | DetailerMode;
 
 export interface DetailerCapabilities {
   available: boolean;
@@ -266,5 +267,5 @@ export interface GenerationParamsOverride {
   guidance?: number;
   denoise?: number;
   seed?: number;
-  detailer_mode?: DetailerMode;
+  detailer_mode?: DetailerPreference;
 }

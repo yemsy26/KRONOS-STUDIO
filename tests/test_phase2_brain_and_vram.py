@@ -914,5 +914,157 @@ async def test_spanish_typo_pre_translator_and_interpreted_spanish_chain() -> No
     assert plan_en.interpreted_spanish == ""
 
 
+async def test_smart_auto_hand_and_foot_activation_rules(tmp_path: Path) -> None:
+    from backend.api.routes_generate import GenerateParamsInput
+
+    # API schema accepts 'auto' alongside manual modes
+    parsed_api_params = GenerateParamsInput(detailer_mode="auto")
+    assert parsed_api_params.detailer_mode == "auto"
+
+    translator = PromptTranslator()
+    ref_img = tmp_path / "auto_ref.png"
+    Image.new("RGB", (512, 512), (110, 110, 110)).save(ref_img)
+
+    async def _run(pos: str, **kwargs: Any) -> Any:
+        fake = FakeLLMClient(
+            responses=[
+                (
+                    f'{{"positive_prompt": "{pos}", "negative_prompt": "blurry", '
+                    '"edit_instruction": "", "assistant_reply": "Listo.", "reasoning": "Auto."}'
+                )
+            ],
+            supports_vision=False,
+        )
+        return await translator.translate(client=fake, model_id="mock-llm", **kwargs)
+
+    # 1. Non-human scene in SDXL quality + detailer=auto: zero extra detailer or human guards
+    p_obj = await _run(
+        "Ceramic coffee mug resting on a rustic dark oak table with warm window light.",
+        user_prompt="una taza de café sobre un escritorio de madera",
+        profile_id=AUTO_PROFILE_ID,
+        image_engine="sdxl_checkpoint",
+        quality_preset="quality",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_obj.detailer_auto is True
+    assert p_obj.params.detailer_mode == "off"
+    assert p_obj.anatomy_guards == []
+
+    # 2. Full-body barefoot in SDXL balanced/quality -> auto face_hands + hand & foot guards
+    p_full_bal = await _run(
+        "Distant wide full-body shot, full head, face and feet completely visible inside the frame, "
+        "ample headroom, solo young Asian woman standing barefoot on a sunlit beach.",
+        user_prompt="mujer asiática descalza cuerpo completo en la playa",
+        profile_id=AUTO_PROFILE_ID,
+        image_engine="sdxl_checkpoint",
+        quality_preset="balanced",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_full_bal.detailer_auto is True
+    assert p_full_bal.params.detailer_mode == "face_hands"
+    assert set(p_full_bal.anatomy_guards) == {"face", "hands", "feet"}
+    assert "five toes" in p_full_bal.positive_prompt.lower()
+    assert "extra toes" in p_full_bal.negative_prompt.lower()
+    assert "mutated hands" in p_full_bal.negative_prompt.lower()
+
+    # 3. Same full-body barefoot in 'fast' (Ágil) stays fast (no YOLO pass) but keeps zero-cost guards
+    p_full_fast = await _run(
+        "Distant wide full-body shot, full head, face and feet completely visible inside the frame, "
+        "ample headroom, solo young Asian woman standing barefoot on a sunlit beach.",
+        user_prompt="mujer asiática descalza cuerpo completo en la playa",
+        profile_id=AUTO_PROFILE_ID,
+        image_engine="sdxl_checkpoint",
+        quality_preset="fast",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_full_fast.params.detailer_mode == "off"
+    assert "hands" in p_full_fast.anatomy_guards
+    assert "feet" in p_full_fast.anatomy_guards
+    assert "five toes" in p_full_fast.positive_prompt.lower()
+
+    # 4. Full-body wearing boots does NOT inject bare 'five toes'
+    p_boots = await _run(
+        "Distant wide full-body shot, full head, face and feet completely visible inside the frame, "
+        "ample headroom, solo woman standing in leather boots on a city street.",
+        user_prompt="mujer cuerpo completo con botas de cuero en la calle",
+        profile_id=AUTO_PROFILE_ID,
+        image_engine="sdxl_checkpoint",
+        quality_preset="balanced",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_boots.params.detailer_mode == "face_hands"
+    assert "five toes" not in p_boots.positive_prompt.lower()
+    assert "feet" not in p_boots.anatomy_guards
+
+    # 5. Foot-only edit under Auto: no face/hand YOLO bypass, raises denoise to 0.62, injects foot guards
+    p_feet_edit = await _run(
+        "Preserve the exact subject, pose, and lighting while fixing the bare feet cleanly.",
+        user_prompt="corrige los dedos de los pies que salen mal formados",
+        profile_id=AUTO_PROFILE_ID,
+        image_engine="sdxl_checkpoint",
+        input_image_path=ref_img,
+        quality_preset="balanced",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_feet_edit.profile_id == "enhance_fix"
+    assert p_feet_edit.params.detailer_mode == "off"
+    assert p_feet_edit.params.denoise == 0.62
+    assert p_feet_edit.anatomy_guards == ["feet"]
+    assert "five toes" in p_feet_edit.positive_prompt.lower()
+    assert "polydactyly" in p_feet_edit.negative_prompt.lower()
+
+    # 6. Combined hands + feet edit under Auto: full KSampler (denoise 0.62) + face_hands + both guards
+    p_both_edit = await _run(
+        "Preserve exact subject and room while fixing both hands and bare feet cleanly.",
+        user_prompt="corrige los dedos de las manos y de los pies mal formados",
+        profile_id=AUTO_PROFILE_ID,
+        image_engine="sdxl_checkpoint",
+        input_image_path=ref_img,
+        quality_preset="balanced",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_both_edit.params.denoise == 0.62
+    assert p_both_edit.params.detailer_mode == "face_hands"
+    assert set(p_both_edit.anatomy_guards) == {"face", "hands", "feet"}
+    assert "five toes" in p_both_edit.positive_prompt.lower()
+    assert "five fingers" in p_both_edit.positive_prompt.lower()
+
+    # 7. Masked local inpaint under Auto locks outside pixels (detailer off) + denoise 0.82
+    p_mask_feet = await _run(
+        "Natural bare human feet with realistic skin texture and warm indoor light.",
+        user_prompt="corrige los dedos del pie",
+        profile_id=AUTO_PROFILE_ID,
+        image_engine="sdxl_checkpoint",
+        input_image_path=ref_img,
+        has_mask=True,
+        quality_preset="balanced",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_mask_feet.params.detailer_mode == "off"
+    assert p_mask_feet.params.denoise == 0.82
+    assert "feet" in p_mask_feet.anatomy_guards
+
+    # 8. Portrait in SDXL: Estándar skips extra detailer; Máxima enables FaceDetailer only
+    p_port_bal = await _run(
+        "Candid DSLR close portrait of a solo young woman by a window, natural light.",
+        user_prompt="retrato de una mujer joven junto a una ventana",
+        profile_id=AUTO_PROFILE_ID,
+        image_engine="sdxl_checkpoint",
+        quality_preset="balanced",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_port_bal.params.detailer_mode == "off"
+
+    p_port_qual = await _run(
+        "Candid DSLR close portrait of a solo young woman by a window, natural light.",
+        user_prompt="retrato de una mujer joven junto a una ventana",
+        profile_id=AUTO_PROFILE_ID,
+        image_engine="sdxl_checkpoint",
+        quality_preset="quality",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_port_qual.params.detailer_mode == "face"
+
+
 async def _async_return(val: Any) -> Any:
     return val

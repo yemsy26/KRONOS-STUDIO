@@ -27,6 +27,7 @@ from backend.llm.agent_guard import (
     audit_prompt_hallucinations,
     looks_like_english_only,
     normalize_user_prompt,
+    resolve_auto_anatomy_plan,
     resolve_auto_profile,
     sanitize_spanish_proofread,
 )
@@ -885,16 +886,43 @@ class PromptTranslator:
 
         lowered_user = user_prompt.lower()
         mentions_feet = any(cue in lowered_user for cue in FOOT_ANATOMY_CUES)
-        mentions_hands = any(cue in lowered_user for cue in HAND_EDIT_CUES)
+        # Strip Spanish toe phrases before hand-cue detection so 'dedos de los pies' never triggers hands
+        user_without_toe_phrases = re.sub(
+            r"\b(?:dedos?|debo)\s+(?:de\s+los\s+pies|del\s+pie)\b",
+            "",
+            lowered_user,
+        )
+        mentions_hands = any(cue in user_without_toe_phrases for cue in HAND_EDIT_CUES)
         mentions_deformity = any(cue in lowered_user for cue in ANATOMY_DEFORMITY_CUES)
+        raw_detailer = str(param_overrides.get("detailer_mode") or "").strip().lower()
+        is_auto_detailer = raw_detailer == "auto"
 
-        if mentions_feet and "five toes" not in lowered_pos and "foot anatomy" not in lowered_pos:
+        anatomy_plan = resolve_auto_anatomy_plan(
+            user_prompt=user_prompt,
+            positive_prompt=positive,
+            mode=mode,
+            profile_id=profile.id,
+            image_engine=image_engine,
+            quality_preset=preset_id,
+            is_full_body=is_full_body,
+            posture=effective_posture,
+            has_mask=has_mask,
+            subject_count=intent.subject_count if intent is not None else "unspecified",
+            mentions_hands=mentions_hands,
+            mentions_feet=mentions_feet,
+            mentions_deformity=mentions_deformity,
+            auto_detailer=is_auto_detailer,
+        )
+
+        if (
+            anatomy_plan.apply_foot_positive
+            and "five toes" not in lowered_pos
+            and "foot anatomy" not in lowered_pos
+        ):
             positive = f"{positive.rstrip('.')}, five toes, natural foot anatomy."
             lowered_pos = positive.lower()
         if (
-            mode == "edit"
-            and mentions_hands
-            and mentions_deformity
+            anatomy_plan.apply_hand_positive
             and "five fingers" not in lowered_pos
             and "hand anatomy" not in lowered_pos
         ):
@@ -930,9 +958,9 @@ class PromptTranslator:
                 extra_neg_guards.extend(
                     ("extra head", "second face", "miniature person", "double head", "duplicate face")
                 )
-        if mentions_feet:
+        if anatomy_plan.apply_foot_negative:
             extra_neg_guards.extend(SDXL_FOOT_NEGATIVE_GUARDS)
-        if mode == "edit" and mentions_hands and mentions_deformity:
+        if anatomy_plan.apply_hand_negative:
             extra_neg_guards.extend(SDXL_HAND_ANATOMY_NEGATIVE_GUARDS)
         if extra_neg_guards:
             neg_lower = negative.lower()
@@ -996,7 +1024,7 @@ class PromptTranslator:
                 )
             # Malformed toes/feet or explicit anatomical deformities need stronger denoise (>= 0.62)
             # in global SDXL img2img so extra/fused digits can actually be redrawn instead of preserved.
-            elif mode == "edit" and (mentions_feet or mentions_deformity):
+            elif anatomy_plan.boost_anatomy_denoise:
                 default_denoise = max(default_denoise, 0.62)
             default_pag_scale = sdxl_recipe.pag_scale
             default_hires_polish = sdxl_recipe.hires_polish if mode == "t2i" else False
@@ -1011,17 +1039,25 @@ class PromptTranslator:
             default_pag_scale = 0.0
             default_hires_polish = False
 
-        # Resolve optional Face/Hand Detailer mode (Option 2: Off by default in all presets):
-        # - Explicit 'face' / 'face_hands' from UI/API is always honored on any preset or engine.
-        # - In 'enhance_fix' edit mode on SDXL, automatically enables surgical Face/Hand detailing
-        #   UNLESS the request targets feet/toes (not detectable by face/hand YOLO models).
-        # - In all other cases ('fast', 'balanced', 'quality', FLUX), remains 'off' unless selected.
-        raw_detailer = str(param_overrides.get("detailer_mode") or "").strip().lower()
+        # Resolve Face/Hand Detailer mode:
+        # - Manual explicit 'off' / 'face' / 'face_hands' from UI/API is strictly honored.
+        # - Intelligent 'auto' mode delegates to `anatomy_plan.detailer_mode` (context-aware).
+        # - Omitted (legacy/direct API): 'off' by default except surgical SDXL enhance_fix edits.
         resolved_detailer: DetailerMode = "off"
         if raw_detailer in ("face", "face_hands"):
             resolved_detailer = raw_detailer  # type: ignore[assignment]
+        elif raw_detailer == "off":
+            resolved_detailer = "off"
+        elif is_auto_detailer:
+            resolved_detailer = anatomy_plan.detailer_mode
         elif is_sdxl and mode == "edit" and profile.id == "enhance_fix" and not mentions_feet:
             resolved_detailer = "face_hands" if mentions_hands else "face"
+
+        final_anatomy_guards = list(anatomy_plan.anatomy_guards)
+        if resolved_detailer in ("face", "face_hands") and "face" not in final_anatomy_guards:
+            final_anatomy_guards.insert(0, "face")
+        if resolved_detailer == "face_hands" and "hands" not in final_anatomy_guards:
+            final_anatomy_guards.append("hands")
 
         # Respect explicit user overrides; otherwise use deterministic preset + inferred aspect
         width = param_overrides.get("width") or default_width
@@ -1057,6 +1093,9 @@ class PromptTranslator:
             assistant_reply=assistant_reply,
             reasoning=reasoning or f"Preset '{preset_id}' ({params.width}x{params.height}, {params.steps} pasos).",
             params=params,
+            detailer_auto=is_auto_detailer,
+            anatomy_guards=final_anatomy_guards,
+            auto_detailer_reason=anatomy_plan.reason if is_auto_detailer else "",
             used_vision=has_vision,
             brain_provider=client_provider,
             brain_model=model_id,

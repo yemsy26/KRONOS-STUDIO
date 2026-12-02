@@ -59,6 +59,7 @@ interface ComposerProps {
   prompt: string;
   provider: BrainProvider;
   modelId: string;
+  autoMode: boolean;
   profileId: string;
   imageEngine: ImageEngineId;
   checkpointName: string;
@@ -77,6 +78,7 @@ interface ComposerProps {
   onPromptChange: (val: string) => void;
   onProviderChange: (p: BrainProvider) => void;
   onModelChange: (m: string) => void;
+  onAutoModeChange: (auto: boolean) => void;
   onProfileChange: (p: string) => void;
   onImageEngineChange: (engine: ImageEngineId) => void;
   onCheckpointChange: (ckpt: string) => void;
@@ -94,6 +96,7 @@ export function Composer({
   prompt,
   provider,
   modelId,
+  autoMode,
   profileId,
   imageEngine,
   checkpointName,
@@ -112,6 +115,7 @@ export function Composer({
   onPromptChange,
   onProviderChange,
   onModelChange,
+  onAutoModeChange,
   onProfileChange,
   onImageEngineChange,
   onCheckpointChange,
@@ -285,66 +289,101 @@ export function Composer({
               ))}
             </div>
 
-            <button
-              type="button"
-              onClick={() => setShowAdvanced((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition ${
-                showAdvanced
-                  ? "border-amber-500/50 bg-amber-500/10 text-amber-200"
-                  : "border-slate-800 bg-[#090b10] text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              Parámetros
-            </button>
+            {!autoMode && (
+              <button
+                type="button"
+                onClick={() => setShowAdvanced((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition ${
+                  showAdvanced
+                    ? "border-amber-500/50 bg-amber-500/10 text-amber-200"
+                    : "border-slate-800 bg-[#090b10] text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                Parámetros
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Specialized Profiles Pills + Optional Face/Hand Detailer Switch */}
+        {/* Studio Mode Bar: Clean Auto vs Expandable Manual Controls */}
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="mr-0.5 inline-flex items-center gap-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-              <Sparkles className="h-3 w-3 text-amber-400/80" />
-              Perfil:
-            </span>
-            <button
-              type="button"
-              disabled={isGenerating}
-              onClick={() => onProfileChange("auto")}
-              title="Auto: detecta el perfil ideal según tu mandato y evita conflictos entre creación y edición"
-              className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
-                profileId === "auto"
-                  ? "border-emerald-400/60 bg-emerald-500/15 text-emerald-200"
-                  : "border-slate-800 bg-[#090b10] text-slate-400 hover:border-slate-700 hover:text-slate-200"
-              }`}
-            >
-              Auto
-            </button>
-            {profiles.map((prof) => {
-              const active = prof.id === profileId;
-              return (
-                <button
-                  key={prof.id}
-                  type="button"
-                  disabled={isGenerating}
-                  onClick={() => onProfileChange(prof.id)}
-                  title={prof.description}
-                  className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
-                    active
-                      ? "border-amber-400/60 bg-amber-500/15 text-amber-200"
-                      : "border-slate-800 bg-[#090b10] text-slate-400 hover:border-slate-700 hover:text-slate-200"
-                  }`}
-                >
-                  {prof.short_label}
-                </button>
-              );
-            })}
-          </div>
-
-          {detailerCapabilities?.available && (
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Auto / Manual Segmented Switch */}
             <div
               className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
-              title="Refinado local FaceDetailer (Impact Pack + YOLO)"
+              title="Auto oculta los ajustes manuales y decide perfil, encuadre y refinado de rostro/manos/pies según tu solicitud"
+            >
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => {
+                  setShowAdvanced(false);
+                  onAutoModeChange(true);
+                }}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 font-medium transition ${
+                  autoMode
+                    ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Sparkles className="h-3 w-3" />
+                Auto
+              </button>
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => onAutoModeChange(false)}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 font-medium transition ${
+                  !autoMode
+                    ? "bg-amber-500/20 text-amber-200 ring-1 ring-amber-500/40"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <SlidersHorizontal className="h-3 w-3" />
+                Manual
+              </button>
+            </div>
+
+            {autoMode ? (
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/20 bg-emerald-500/[0.06] px-2.5 py-0.5 text-[11px] text-slate-300">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                <span>
+                  Automático activo · perfil, encuadre y refinado inteligente (rostro · manos · pies)
+                </span>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                  Perfil:
+                </span>
+                {profiles.map((prof) => {
+                  const active = prof.id === profileId;
+                  return (
+                    <button
+                      key={prof.id}
+                      type="button"
+                      disabled={isGenerating}
+                      onClick={() => onProfileChange(prof.id)}
+                      title={prof.description}
+                      className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
+                        active
+                          ? "border-amber-400/60 bg-amber-500/15 text-amber-200"
+                          : "border-slate-800 bg-[#090b10] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                      }`}
+                    >
+                      {prof.short_label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {!autoMode && detailerCapabilities?.available && (
+            <div
+              className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
+              title="Control manual de FaceDetailer (Impact Pack + YOLO). Las guardas de pies/dedos siguen activas automáticamente si los mencionas."
             >
               <ScanFace className="mx-1.5 h-3 w-3 text-violet-400/80" />
               {DETAILER_OPTIONS.map((opt) => {
@@ -371,8 +410,8 @@ export function Composer({
           )}
         </div>
 
-        {/* Optional Collapsible Parameter Overrides */}
-        {showAdvanced && (
+        {/* Optional Collapsible Parameter Overrides (Manual mode only) */}
+        {!autoMode && showAdvanced && (
           <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-800 bg-[#090b10] p-3 text-xs sm:grid-cols-4">
             <div className="sm:col-span-2">
               <label className="block text-[10px] font-semibold tracking-wider text-slate-400 uppercase">

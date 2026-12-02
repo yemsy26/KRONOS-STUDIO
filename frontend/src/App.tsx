@@ -29,6 +29,27 @@ const STORAGE_KEY_ENGINE = "kronos_image_engine";
 const STORAGE_KEY_CHECKPOINT = "kronos_sdxl_checkpoint";
 const STORAGE_KEY_PRESET = "kronos_quality_preset";
 const STORAGE_KEY_DETAILER = "kronos_detailer_mode";
+const STORAGE_KEY_AUTO_MODE = "kronos_auto_mode";
+const STORAGE_KEY_MANUAL_PROFILE = "kronos_manual_profile";
+
+function readStoredAutoMode(): boolean {
+  try {
+    const val = window.localStorage.getItem(STORAGE_KEY_AUTO_MODE);
+    if (val === "false") return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function readStoredManualProfile(): string {
+  try {
+    const val = window.localStorage.getItem(STORAGE_KEY_MANUAL_PROFILE);
+    return val && val !== "auto" ? val : "realism";
+  } catch {
+    return "realism";
+  }
+}
 
 function readStoredDetailer(): DetailerMode {
   try {
@@ -83,11 +104,13 @@ export function App() {
   // Composer state synced to active chat + persisted studio preferences
   const [provider, setProvider] = useState<BrainProvider>("lmstudio");
   const [modelId, setModelId] = useState("");
-  const [profileId, setProfileId] = useState("auto");
+  const [autoMode, setAutoMode] = useState<boolean>(readStoredAutoMode);
+  const [manualProfileId, setManualProfileId] = useState<string>(readStoredManualProfile);
   const [imageEngine, setImageEngine] = useState<ImageEngineId>(readStoredEngine);
   const [checkpointName, setCheckpointName] = useState<string>(readStoredCheckpoint);
   const [qualityPreset, setQualityPreset] = useState<QualityPresetId>(readStoredPreset);
   const [detailerMode, setDetailerMode] = useState<DetailerMode>(readStoredDetailer);
+  const profileId = autoMode ? "auto" : manualProfileId;
   const [prompt, setPrompt] = useState("");
   const [attachedAsset, setAttachedAsset] = useState<AssetRecord | null>(null);
   const [maskAsset, setMaskAsset] = useState<AssetRecord | null>(null);
@@ -122,7 +145,9 @@ export function App() {
     setActiveChatId(chatId);
     setProvider(data.chat.brain_provider);
     setModelId(data.chat.brain_model);
-    setProfileId(data.chat.profile_id);
+    if (data.chat.profile_id && data.chat.profile_id !== "auto") {
+      setManualProfileId(data.chat.profile_id);
+    }
   }, []);
 
   const refreshSystem = useCallback(async () => {
@@ -262,9 +287,11 @@ export function App() {
     };
   }, [attachJobStream, loadChats, loadThread, refreshSystem, showNotice]);
 
-  // Persist engine, checkpoint, quality preset, and detailer mode across reloads
+  // Persist studio mode, engine, checkpoint, quality preset, manual profile & detailer across reloads
   useEffect(() => {
     try {
+      window.localStorage.setItem(STORAGE_KEY_AUTO_MODE, String(autoMode));
+      window.localStorage.setItem(STORAGE_KEY_MANUAL_PROFILE, manualProfileId);
       window.localStorage.setItem(STORAGE_KEY_ENGINE, imageEngine);
       window.localStorage.setItem(STORAGE_KEY_PRESET, qualityPreset);
       window.localStorage.setItem(STORAGE_KEY_DETAILER, detailerMode);
@@ -274,7 +301,7 @@ export function App() {
     } catch {
       // ignore storage quota / private mode failures
     }
-  }, [imageEngine, qualityPreset, checkpointName, detailerMode]);
+  }, [autoMode, manualProfileId, imageEngine, qualityPreset, checkpointName, detailerMode]);
 
   // Live hardware telemetry polling (every 3s)
   useEffect(() => {
@@ -316,8 +343,22 @@ export function App() {
     }
   };
 
+  const handleAutoModeChange = async (nextAuto: boolean) => {
+    setAutoMode(nextAuto);
+    const nextProfile = nextAuto ? "auto" : manualProfileId;
+    if (activeChatId) {
+      await api.updateChat(activeChatId, { profile_id: nextProfile });
+      await loadChats(searchQuery);
+    }
+  };
+
   const handleProfileChange = async (nextProfile: string) => {
-    setProfileId(nextProfile);
+    if (nextProfile === "auto") {
+      await handleAutoModeChange(true);
+      return;
+    }
+    setAutoMode(false);
+    setManualProfileId(nextProfile);
     if (activeChatId) {
       await api.updateChat(activeChatId, { profile_id: nextProfile });
       await loadChats(searchQuery);
@@ -418,15 +459,17 @@ export function App() {
     const currentMask = maskAsset;
 
     try {
-      const mergedParams: GenerationParamsOverride = {
-        ...paramsOverride,
-        ...(detailerCaps?.available ? { detailer_mode: detailerMode } : {}),
-      };
+      const mergedParams: GenerationParamsOverride = autoMode
+        ? { detailer_mode: "auto" }
+        : {
+            ...paramsOverride,
+            ...(detailerCaps?.available ? { detailer_mode: detailerMode } : {}),
+          };
       const job = await api.startGeneration(activeChatId, {
         prompt: currentPrompt,
         brain_provider: provider,
         brain_model: modelId,
-        profile_id: profileId,
+        profile_id: autoMode ? "auto" : manualProfileId,
         image_engine: imageEngine,
         checkpoint_name: imageEngine === "sdxl_checkpoint" ? checkpointName || null : null,
         quality_preset: qualityPreset,
@@ -559,12 +602,15 @@ export function App() {
             showNotice("info", "Imagen cargada como referencia. Puedes pintar máscara para editar solo una zona.");
           }}
           onReuseSeed={(seed) => {
+            setAutoMode(false);
             setParamsOverride((prev) => ({ ...prev, seed }));
-            showNotice("info", `Semilla ${seed} aplicada en Parámetros.`);
+            showNotice("info", `Modo Manual activado con semilla ${seed} en Parámetros.`);
           }}
           onPickStarter={(starterPrompt, starterProfile) => {
             setPrompt(starterPrompt);
-            void handleProfileChange(starterProfile);
+            if (!autoMode) {
+              void handleProfileChange(starterProfile);
+            }
           }}
         />
 
@@ -572,6 +618,7 @@ export function App() {
           prompt={prompt}
           provider={provider}
           modelId={modelId}
+          autoMode={autoMode}
           profileId={profileId}
           imageEngine={imageEngine}
           checkpointName={checkpointName}
@@ -590,6 +637,7 @@ export function App() {
           onPromptChange={setPrompt}
           onProviderChange={(p) => void handleProviderChange(p)}
           onModelChange={(m) => void handleModelChange(m)}
+          onAutoModeChange={(nextAuto) => void handleAutoModeChange(nextAuto)}
           onProfileChange={(p) => void handleProfileChange(p)}
           onImageEngineChange={setImageEngine}
           onCheckpointChange={setCheckpointName}

@@ -255,6 +255,12 @@ function AssistantGenerationCard({
   const hiresPolish = Boolean(gen?.params?.hires_polish);
   const detailerMode =
     typeof gen?.params?.detailer_mode === "string" ? gen.params.detailer_mode : "off";
+  const detailerAuto = Boolean(gen?.params?.detailer_auto);
+  const autoDetailerReason =
+    typeof gen?.params?.auto_detailer_reason === "string" ? gen.params.auto_detailer_reason : "";
+  const anatomyGuards = Array.isArray(gen?.params?.anatomy_guards)
+    ? gen.params.anatomy_guards.filter((g): g is string => typeof g === "string")
+    : [];
   const maskedInpaint = Boolean(gen?.params?.masked_inpaint);
   const requestedAuto = gen?.params?.requested_profile === "auto";
   const interpretedSpanish =
@@ -539,9 +545,38 @@ function AssistantGenerationCard({
                 Hi-Res 1.25×
               </span>
             )}
-            {detailerMode !== "off" && (
-              <span className="rounded bg-violet-500/15 px-2 py-0.5 font-mono text-violet-300">
-                {detailerMode === "face_hands" ? "Face+Hands Detailer" : "FaceDetailer"}
+            {detailerAuto ? (
+              <span
+                className="rounded bg-violet-500/15 px-2 py-0.5 font-mono text-violet-300"
+                title={autoDetailerReason || "Refinado inteligente automático"}
+              >
+                {detailerMode === "face_hands"
+                  ? "Refinado Auto → Rostro+Manos"
+                  : detailerMode === "face"
+                    ? "Refinado Auto → Rostro"
+                    : "Refinado Auto → Sin pasos extra"}
+              </span>
+            ) : (
+              detailerMode !== "off" && (
+                <span className="rounded bg-violet-500/15 px-2 py-0.5 font-mono text-violet-300">
+                  {detailerMode === "face_hands" ? "Face+Hands Detailer" : "FaceDetailer"}
+                </span>
+              )
+            )}
+            {anatomyGuards.includes("feet") && (
+              <span
+                className="rounded bg-teal-500/15 px-2 py-0.5 font-mono text-teal-300"
+                title="Guardas anatómicas de pies y dedos activas automáticamente"
+              >
+                Guardas Pies/Dedos
+              </span>
+            )}
+            {anatomyGuards.includes("hands") && detailerMode !== "face_hands" && (
+              <span
+                className="rounded bg-indigo-500/15 px-2 py-0.5 font-mono text-indigo-300"
+                title="Guardas anatómicas de manos/dedos activas sin paso YOLO extra"
+              >
+                Guardas Manos
               </span>
             )}
             {maskedInpaint && (

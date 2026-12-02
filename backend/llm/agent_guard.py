@@ -784,3 +784,185 @@ def build_detailer_region_prompts(
         "hand_positive": hand_pos,
         "hand_negative": hand_neg,
     }
+
+
+HUMAN_SUBJECT_CUES: tuple[str, ...] = (
+    "mujer", "hombre", "chica", "chico", "persona", "personas", "joven", "modelo",
+    "retrato", "rostro", "cara", "desnuda", "desnudo", "cuerpo", "manos", "pies", "dedos",
+    "arquitecta", "violinista", "fotógrafa", "fotografa", "pianista", "guerrero", "guerrera",
+    "princesa", "samurái", "samurai", "ella", "woman", "women", "girl", "girls", "man",
+    "men", "boy", "person", "people", "portrait", "face", "nude", "naked", "body",
+    "hands", "fingers", "feet", "toes", "model", "human", "1girl", "1boy", "solo",
+)
+
+HAND_ACTION_CUES: tuple[str, ...] = (
+    "sosteniendo", "agarrando", "sujetando", "tocando", "escribiendo", "señalando",
+    "apuntando", "uñas", "anillo", "violín", "violin", "guitarra", "piano", "pianista",
+    "taza", "copa", "teléfono", "telefono", "cámara", "camara", "espada", "libro",
+    "holding", "grasping", "playing", "touching", "pointing", "nails", "ring",
+    "guitar", "cup", "phone", "camera", "sword",
+)
+
+BAREFOOT_CONTEXT_CUES: tuple[str, ...] = (
+    "descalza", "descalzo", "barefoot", "sin zapatos", "desnuda", "desnudo", "nude",
+    "naked", "bikini", "bañador", "playa", "piscina", "cama", "colchón", "colchon",
+    "ducha", "baño", "beach", "pool", "bed", "shower", "bath", "sand", "arena",
+    "toes", "pies", "el pie", "un pie", "su pie",
+)
+
+FOOTWEAR_CUES: tuple[str, ...] = (
+    "zapatos", "zapatillas", "botas", "tacones", "tenis", "sandalias", "calzado",
+    "shoes", "sneakers", "boots", "heels", "footwear", "socks", "calcetines", "medias",
+)
+
+FACE_FOCUS_CUES: tuple[str, ...] = (
+    "rostro", "cara", "ojos", "mirada", "labios", "sonrisa", "retrato",
+    "face", "eyes", "lips", "portrait",
+)
+
+
+class AnatomyAutoPlan(BaseModel):
+    """Context-aware automatic plan for face/hand detailers and hand/foot anatomy guards."""
+
+    detailer_mode: Literal["off", "face", "face_hands"] = "off"
+    apply_hand_positive: bool = False
+    apply_hand_negative: bool = False
+    apply_foot_positive: bool = False
+    apply_foot_negative: bool = False
+    boost_anatomy_denoise: bool = False
+    anatomy_guards: list[str] = Field(default_factory=list)
+    reason: str = ""
+
+
+def resolve_auto_anatomy_plan(
+    *,
+    user_prompt: str,
+    positive_prompt: str,
+    mode: Literal["t2i", "edit"],
+    profile_id: str,
+    image_engine: str,
+    quality_preset: str,
+    is_full_body: bool,
+    posture: str,
+    has_mask: bool,
+    subject_count: str,
+    mentions_hands: bool,
+    mentions_feet: bool,
+    mentions_deformity: bool,
+    auto_detailer: bool,
+) -> AnatomyAutoPlan:
+    """Decide face/hand YOLO detailer and hand/foot anatomical guards from full context."""
+    user_low = f" {user_prompt.lower()} "
+    combined_low = f" {user_prompt.lower()} {positive_prompt.lower()} "
+
+    has_human = subject_count in ("single", "multiple") or any(
+        cue in combined_low for cue in HUMAN_SUBJECT_CUES
+    )
+    has_hand_focus = mentions_hands or (
+        has_human and any(cue in combined_low for cue in HAND_ACTION_CUES)
+    )
+    has_footwear = any(cue in combined_low for cue in FOOTWEAR_CUES)
+    has_barefoot_visibility = mentions_feet or (
+        has_human
+        and (is_full_body or posture == "lying")
+        and any(cue in combined_low for cue in BAREFOOT_CONTEXT_CUES)
+        and not has_footwear
+    )
+    mentions_face_focus = any(cue in user_low for cue in FACE_FOCUS_CUES)
+
+    # Zero-cost anatomical prompt/negative guards (safe across all presets, including 'fast')
+    apply_foot_negative = mentions_feet or (auto_detailer and has_barefoot_visibility)
+    apply_foot_positive = mentions_feet or (
+        auto_detailer and has_barefoot_visibility and (is_full_body or posture == "lying")
+    )
+    apply_hand_negative = (mode == "edit" and mentions_hands and mentions_deformity) or (
+        auto_detailer and has_human and (has_hand_focus or is_full_body)
+    )
+    apply_hand_positive = (mode == "edit" and mentions_hands and mentions_deformity) or (
+        auto_detailer and has_human and (mentions_hands or (has_hand_focus and is_full_body))
+    )
+    boost_anatomy_denoise = mode == "edit" and not has_mask and (mentions_feet or mentions_deformity)
+
+    detailer: Literal["off", "face", "face_hands"] = "off"
+    reason = ""
+
+    if auto_detailer:
+        if not has_human:
+            detailer = "off"
+            reason = "Auto: escena sin sujeto humano (sin pasos extra)"
+        elif mode == "edit" and has_mask:
+            detailer = "off"
+            reason = (
+                "Auto: máscara local + guardas de pies (resto pixel-bloqueado)"
+                if mentions_feet
+                else "Auto: máscara local activa (DifferentialDiffusion 1024 px, resto bloqueado)"
+            )
+        elif mode == "edit":
+            if mentions_feet and not mentions_hands:
+                detailer = "off"
+                reason = "Auto: pies/dedos → guardas anatómicas + denoise 0.62 (sin YOLO de manos)"
+            elif mentions_feet and mentions_hands:
+                detailer = "face_hands"
+                reason = "Auto: manos + pies → KSampler reforzado + Rostro/Manos Detailer"
+            elif mentions_hands and (
+                profile_id == "enhance_fix"
+                or mentions_deformity
+                or image_engine == "sdxl_checkpoint"
+            ):
+                detailer = "face_hands"
+                reason = "Auto: foco en manos → Rostro+Manos Detailer"
+            elif profile_id == "enhance_fix" or mentions_face_focus:
+                detailer = "face"
+                reason = "Auto: mejora de rostro → FaceDetailer"
+            else:
+                detailer = "off"
+                reason = "Auto: edición general (sin pasos extra de detailer)"
+        else:
+            # T2I mode: balance speed ('fast') vs full-body/hand precision ('balanced'/'quality')
+            if image_engine == "sdxl_checkpoint":
+                if mentions_hands:
+                    detailer = "face_hands"
+                    reason = "Auto: manos destacadas → Rostro+Manos Detailer"
+                elif quality_preset in ("balanced", "quality") and (is_full_body or has_hand_focus):
+                    detailer = "face_hands"
+                    reason = (
+                        "Auto: cuerpo completo → Rostro+Manos Detailer + guardas de pies"
+                        if apply_foot_negative
+                        else "Auto: cuerpo completo / manos visibles → Rostro+Manos Detailer"
+                    )
+                elif quality_preset == "quality":
+                    detailer = "face"
+                    reason = "Auto: preset Máxima con sujeto humano → FaceDetailer"
+                else:
+                    detailer = "off"
+                    reason = (
+                        "Auto: modo Ágil (guardas manos/pies activas, sin pasos extra)"
+                        if (apply_hand_negative or apply_foot_negative)
+                        else "Auto: modo Ágil (sin pasos extra)"
+                    )
+            else:
+                if quality_preset == "quality" and (mentions_hands or mentions_deformity):
+                    detailer = "face_hands"
+                    reason = "Auto: FLUX Máxima con manos → Rostro+Manos Detailer"
+                else:
+                    detailer = "off"
+                    reason = "Auto: FLUX nativo (sin pasos extra)"
+
+    guards: list[str] = []
+    if detailer in ("face", "face_hands"):
+        guards.append("face")
+    if detailer == "face_hands" or apply_hand_positive or apply_hand_negative:
+        guards.append("hands")
+    if apply_foot_positive or apply_foot_negative:
+        guards.append("feet")
+
+    return AnatomyAutoPlan(
+        detailer_mode=detailer,
+        apply_hand_positive=apply_hand_positive,
+        apply_hand_negative=apply_hand_negative,
+        apply_foot_positive=apply_foot_positive,
+        apply_foot_negative=apply_foot_negative,
+        boost_anatomy_denoise=boost_anatomy_denoise,
+        anatomy_guards=guards,
+        reason=reason,
+    )

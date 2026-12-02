@@ -425,6 +425,11 @@ class KronosOrchestrator:
                 initial_params = plan.params.model_dump()
                 if plan.interpreted_spanish:
                     initial_params["interpreted_spanish"] = plan.interpreted_spanish
+                initial_params["detailer_auto"] = plan.detailer_auto
+                if plan.anatomy_guards:
+                    initial_params["anatomy_guards"] = plan.anatomy_guards
+                if plan.auto_detailer_reason:
+                    initial_params["auto_detailer_reason"] = plan.auto_detailer_reason
                 self.repo.update_generation(
                     gen_id,
                     profile_id=plan.profile_id,
@@ -447,6 +452,9 @@ class KronosOrchestrator:
                         "context_length": plan.context_length,
                         "seed": plan.params.seed,
                         "interpreted_spanish": plan.interpreted_spanish,
+                        "detailer_auto": plan.detailer_auto,
+                        "detailer_mode": plan.params.detailer_mode,
+                        "anatomy_guards": plan.anatomy_guards,
                     },
                 )
 
@@ -566,6 +574,11 @@ class KronosOrchestrator:
                 )
                 final_params["masked_inpaint"] = mask_image_path is not None
                 final_params["requested_profile"] = requested_profile
+                final_params["detailer_auto"] = plan.detailer_auto
+                if plan.anatomy_guards:
+                    final_params["anatomy_guards"] = plan.anatomy_guards
+                if plan.auto_detailer_reason:
+                    final_params["auto_detailer_reason"] = plan.auto_detailer_reason
                 if plan.interpreted_spanish:
                     final_params["interpreted_spanish"] = plan.interpreted_spanish
                 final_params["comfy_prompt_id"] = exec_result.prompt_id
