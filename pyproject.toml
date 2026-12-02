@@ -1,7 +1,10 @@
 [project]
 name = "kronos-studio"
 version = "1.0.0"
-description = "Local AI image generation and editing studio backed by Ollama, LM Studio, and ComfyUI (FLUX.1 Kontext Dev)."
+description = "Local AI image generation and editing studio backed by LM Studio, Ollama, and ComfyUI (FLUX.1 Kontext Dev & SDXL)."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Ramón Antonio Burgos Jerez" }]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.115.0",
@@ -14,6 +17,11 @@ dependencies = [
     "pydantic-settings>=2.7.0",
     "python-multipart>=0.0.20",
 ]
+
+[project.urls]
+Homepage = "https://github.com/yemsy26/KRONOS-STUDIO"
+Repository = "https://github.com/yemsy26/KRONOS-STUDIO"
+Issues = "https://github.com/yemsy26/KRONOS-STUDIO/issues"
 
 [dependency-groups]
 dev = [

@@ -11,8 +11,34 @@ from backend.config import Settings
 from backend.db import CURRENT_SCHEMA_VERSION, Database, KronosRepository
 
 
-def test_settings_defaults_and_real_comfyui_assets() -> None:
-    settings = Settings()
+def test_settings_defaults_and_comfyui_asset_verification(tmp_path: Path) -> None:
+    comfy_root = tmp_path / "ComfyUI"
+    comfy_root.mkdir()
+    comfy_py = tmp_path / "python.exe"
+    comfy_py.write_text("", encoding="utf-8")
+    models_root = tmp_path / "models"
+    for rel in (
+        "unet/flux1-kontext-dev-Q4_K_M.gguf",
+        "text_encoders/clip_l.safetensors",
+        "text_encoders/t5-v1_1-xxl-encoder-Q5_K_M.gguf",
+        "vae/ae.safetensors",
+        "checkpoints/demo_sdxl.safetensors",
+        "ultralytics/bbox/face_yolov8m.pt",
+        "ultralytics/bbox/hand_yolov8s.pt",
+    ):
+        p = models_root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("", encoding="utf-8")
+    (comfy_root / "custom_nodes" / "ComfyUI-Impact-Pack").mkdir(parents=True)
+    (comfy_root / "custom_nodes" / "ComfyUI-Impact-Subpack").mkdir(parents=True)
+
+    settings = Settings(
+        _env_file=None,
+        comfyui_root=comfy_root,
+        comfyui_python=comfy_py,
+        comfyui_models_root=models_root,
+        sdxl_extra_checkpoints_dir=None,
+    )
     assert settings.lmstudio_context_length == 8192
     assert settings.comfyui_lowvram is True
     assert settings.flux_kontext_unet == "flux1-kontext-dev-Q4_K_M.gguf"
@@ -20,6 +46,12 @@ def test_settings_defaults_and_real_comfyui_assets() -> None:
     assets = settings.verify_comfyui_assets()
     missing = [k for k, v in assets.items() if not v["exists"]]
     assert missing == [], f"Missing expected ComfyUI/FLUX assets: {missing}"
+    assert settings.list_local_sdxl_checkpoints() == ["demo_sdxl.safetensors"]
+
+    detailer = settings.detect_local_detailer_models()
+    assert detailer["available"] is True
+    assert detailer["face_ready"] is True
+    assert detailer["hand_ready"] is True
 
 
 def test_database_wal_mode_and_idempotent_init(tmp_path: Path) -> None:
@@ -49,7 +81,7 @@ def test_chat_crud_rename_and_archive(tmp_path: Path) -> None:
     c1 = repo.create_chat(
         title="Retratos realistas",
         brain_provider="lmstudio",
-        brain_model="huihui-gemma-4-26b-a4b-it-qat-unquantized-abliterated",
+        brain_model="gemma-4-26b-a4b-it",
         profile_id="realism",
     )
     c2 = repo.create_chat(

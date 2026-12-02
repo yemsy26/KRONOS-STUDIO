@@ -6,7 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -27,21 +27,21 @@ class Settings(BaseSettings):
     kronos_data_dir: Path = Path("data")
 
     # LM Studio
-    lmstudio_base_url: str = "http://127.0.0.1:1235"
+    lmstudio_base_url: str = "http://127.0.0.1:1234"
     lmstudio_context_length: int = Field(default=8192, ge=1024, le=16384)
     lmstudio_request_timeout_sec: int = 180
-    lmstudio_default_model: str = "huihui-gemma-4-26b-a4b-it-qat-unquantized-abliterated"
+    lmstudio_default_model: str = "gemma-4-26b-a4b-it"
 
     # Ollama
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_request_timeout_sec: int = 180
 
-    # ComfyUI runtime (external, never copied into project)
+    # ComfyUI runtime (external installation, never copied into repository)
     comfyui_base_url: str = "http://127.0.0.1:8188"
-    comfyui_root: Path = Path(r"C:\EstudioCineIA_Runtime\ComfyUI")
-    comfyui_python: Path = Path(r"C:\EstudioCineIA_Runtime\venv\Scripts\python.exe")
-    comfyui_launch_script: Path = Path(r"C:\EstudioCineIA_Runtime\launch_comfyui.ps1")
-    comfyui_models_root: Path = Path(r"C:\EstudioCineIA_Runtime\modelos_activos")
+    comfyui_root: Path = Path("ComfyUI")
+    comfyui_python: Path = Path("python")
+    comfyui_launch_script: Path | None = None
+    comfyui_models_root: Path = Path("ComfyUI/models")
     comfyui_lowvram: bool = True
     comfyui_reserve_vram_gb: float = 0.75
     comfyui_auto_start: bool = True
@@ -54,10 +54,14 @@ class Settings(BaseSettings):
     flux_vae: str = "ae.safetensors"
 
     # Secondary local SDXL checkpoint engine (referenced externally, never copied)
-    sdxl_default_checkpoint: str = "unrealvisionXLPhotoreal_cinematicEdition.safetensors"
-    sdxl_extra_checkpoints_dir: Path = Path(r"F:\stable-diffusion-webui\models\Stable-diffusion")
+    sdxl_default_checkpoint: str = "sdxl_checkpoint.safetensors"
+    sdxl_extra_checkpoints_dir: Path | None = None
 
-    # Memory guardrails (RTX 4060 8 GB VRAM + 32 GB RAM)
+    # Optional Impact Pack Face/Hand Detailer models (external ComfyUI runtime)
+    detailer_face_model: str = "bbox/face_yolov8m.pt"
+    detailer_hand_model: str = "bbox/hand_yolov8s.pt"
+
+    # Memory guardrails (tuned for 8 GB VRAM GPU + 16-32 GB RAM)
     vram_min_free_mb_for_comfy: int = 5500
     ram_min_free_mb_for_comfy: int = 6000
     vram_release_poll_timeout_sec: int = 30
@@ -65,6 +69,13 @@ class Settings(BaseSettings):
     # Defaults for new chat threads
     default_brain_provider: Literal["lmstudio", "ollama"] = "lmstudio"
     default_profile_id: str = "realism"
+
+    @field_validator("comfyui_launch_script", "sdxl_extra_checkpoints_dir", mode="before")
+    @classmethod
+    def _empty_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @property
     def data_path(self) -> Path:
@@ -96,15 +107,16 @@ class Settings(BaseSettings):
 
     def verify_comfyui_assets(self) -> dict[str, dict[str, str | bool]]:
         """Check that required external ComfyUI runtime and FLUX.1 Kontext files exist."""
-        targets = {
+        targets: dict[str, Path] = {
             "comfyui_root": self.comfyui_root,
             "comfyui_python": self.comfyui_python,
-            "comfyui_launch_script": self.comfyui_launch_script,
             "flux_kontext_unet": self.comfyui_models_root / "unet" / self.flux_kontext_unet,
             "flux_clip_l": self.comfyui_models_root / "text_encoders" / self.flux_clip_l,
             "flux_t5_encoder": self.comfyui_models_root / "text_encoders" / self.flux_t5_encoder,
             "flux_vae": self.comfyui_models_root / "vae" / self.flux_vae,
         }
+        if self.comfyui_launch_script is not None:
+            targets["comfyui_launch_script"] = self.comfyui_launch_script
         return {
             key: {"path": str(path), "exists": path.exists()}
             for key, path in targets.items()
@@ -112,11 +124,12 @@ class Settings(BaseSettings):
 
     def list_local_sdxl_checkpoints(self) -> list[str]:
         """Discover installed SDXL checkpoints across ComfyUI and external linked directories."""
-        candidates = [
+        candidates: list[Path] = [
             self.comfyui_models_root / "checkpoints",
             self.comfyui_root / "models" / "checkpoints",
-            self.sdxl_extra_checkpoints_dir,
         ]
+        if self.sdxl_extra_checkpoints_dir is not None:
+            candidates.append(self.sdxl_extra_checkpoints_dir)
         found: set[str] = set()
         for folder in candidates:
             if not folder.exists():
@@ -130,6 +143,37 @@ class Settings(BaseSettings):
             ordered.remove(self.sdxl_default_checkpoint)
             ordered.insert(0, self.sdxl_default_checkpoint)
         return ordered
+
+    def detect_local_detailer_models(self) -> dict[str, object]:
+        """Inspect local ComfyUI custom_nodes and YOLO bbox folders for Face/Hand Detailer readiness."""
+        custom_nodes_dir = self.comfyui_root / "custom_nodes"
+        nodes_ready = (custom_nodes_dir / "ComfyUI-Impact-Pack").exists() and (
+            custom_nodes_dir / "ComfyUI-Impact-Subpack"
+        ).exists()
+
+        bbox_dirs = [
+            self.comfyui_models_root / "ultralytics" / "bbox",
+            self.comfyui_root / "models" / "ultralytics" / "bbox",
+        ]
+        found_bbox: set[str] = set()
+        for folder in bbox_dirs:
+            if not folder.exists():
+                continue
+            for item in folder.iterdir():
+                if item.is_file() and item.suffix.lower() in (".pt", ".pth", ".onnx"):
+                    found_bbox.add(f"bbox/{item.name}")
+
+        face_ready = nodes_ready and self.detailer_face_model in found_bbox
+        hand_ready = nodes_ready and self.detailer_hand_model in found_bbox
+        return {
+            "available": face_ready,
+            "nodes_installed": nodes_ready,
+            "face_ready": face_ready,
+            "hand_ready": hand_ready,
+            "face_model": self.detailer_face_model,
+            "hand_model": self.detailer_hand_model,
+            "bbox_models": sorted(found_bbox),
+        }
 
 
 @lru_cache(maxsize=1)

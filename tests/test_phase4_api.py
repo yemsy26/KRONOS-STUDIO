@@ -17,7 +17,24 @@ from tests.test_phase3_engine_and_orchestrator import StubImageEngine, StubLLM, 
 
 
 def _build_test_app(tmp_path: Path, *, cancel_on_execute: bool = False) -> tuple[Any, AppContainer]:
-    settings = Settings(kronos_data_dir=tmp_path / "api_data")
+    mock_comfy = tmp_path / "mock_comfy"
+    (mock_comfy / "custom_nodes" / "ComfyUI-Impact-Pack").mkdir(parents=True)
+    (mock_comfy / "custom_nodes" / "ComfyUI-Impact-Subpack").mkdir(parents=True)
+    mock_models = tmp_path / "mock_models"
+    (mock_models / "checkpoints").mkdir(parents=True)
+    (mock_models / "checkpoints" / "demo_sdxl_photoreal.safetensors").write_text("", encoding="utf-8")
+    (mock_models / "ultralytics" / "bbox").mkdir(parents=True)
+    (mock_models / "ultralytics" / "bbox" / "face_yolov8m.pt").write_text("", encoding="utf-8")
+    (mock_models / "ultralytics" / "bbox" / "hand_yolov8s.pt").write_text("", encoding="utf-8")
+
+    settings = Settings(
+        _env_file=None,
+        kronos_data_dir=tmp_path / "api_data",
+        comfyui_root=mock_comfy,
+        comfyui_models_root=mock_models,
+        sdxl_default_checkpoint="demo_sdxl_photoreal.safetensors",
+        sdxl_extra_checkpoints_dir=None,
+    )
     settings.ensure_data_dirs()
     vram = StubVRAMManager(settings)
     llm = StubLLM()
@@ -86,7 +103,10 @@ async def test_system_status_telemetry_models_profiles_and_vram_free(tmp_path: P
         assert engine_ids == ["flux_kontext", "sdxl_checkpoint"]
         sdxl_meta = next(e for e in prof_body["image_engines"] if e["id"] == "sdxl_checkpoint")
         assert sdxl_meta["available"] is True
-        assert "unrealvisionXLPhotoreal_cinematicEdition.safetensors" in sdxl_meta["checkpoints"]
+        assert "demo_sdxl_photoreal.safetensors" in sdxl_meta["checkpoints"]
+        assert prof_body["detailer"]["available"] is True
+        assert prof_body["detailer"]["face_ready"] is True
+        assert prof_body["detailer"]["hand_ready"] is True
 
         free = await client.post("/api/system/vram/free")
         assert free.status_code == 200

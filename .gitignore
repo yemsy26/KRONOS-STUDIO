@@ -11,20 +11,27 @@ __pycache__/
 .coverage
 htmlcov/
 
-# Environment & secrets
+# Environment & secrets (keep `.env.example` tracked)
 .env
 .env.local
 .env.*.local
 
-# Runtime data, SQLite databases & generated media
-data/
+# Runtime data, SQLite databases & generated media (preserve only data/.gitkeep)
+data/*
+!data/.gitkeep
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/outputs/
+data/uploads/
+data/temp/
 *.db
 *.db-wal
 *.db-shm
 *.sqlite
-*.sqlite3
+*.sqlite*
 
-# AI models & large binaries (never stored inside repo)
+# AI model weights & heavy binaries (never stored inside repo)
 *.safetensors
 *.ckpt
 *.gguf
@@ -34,7 +41,26 @@ data/
 *.onnx
 *.sft
 
-# Frontend
+# Generated media & test outputs (allow curated docs assets explicitly)
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.png
+*.jpg
+*.jpeg
+*.webp
+!docs/assets/*.png
+!docs/assets/*.jpg
+!docs/assets/*.webp
+
+# Benchmark, audit & scratch scripts
+bench_*.py
+scratch/
+tmp/
+
+# Frontend build & dependencies
+node_modules/
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
@@ -42,7 +68,7 @@ frontend/.vite/
 npm-debug.log*
 pnpm-debug.log*
 
-# OS & editor artifacts
+# OS, logs & editor artifacts
 .DS_Store
 Thumbs.db
 desktop.ini
