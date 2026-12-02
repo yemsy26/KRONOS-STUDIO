@@ -28,11 +28,10 @@ import type {
 
 const DETAILER_OPTIONS: Array<{ id: DetailerMode; label: string; hint: string }> = [
   {
-    id: "auto",
-    label: "Auto",
-    hint: "Off en Ágil/Estándar/FLUX · Rostro automático en Máxima SDXL y Corregir/Mejorar",
+    id: "off",
+    label: "Off",
+    hint: "Off por defecto en todos los presets (en Corregir / Mejorar se activa automáticamente sobre rostro/manos)",
   },
-  { id: "off", label: "Off", hint: "Sin refinado local FaceDetailer (máxima velocidad)" },
   { id: "face", label: "Rostro", hint: "Refinado local YOLO + FaceDetailer sobre rostros detectados" },
   {
     id: "face_hands",

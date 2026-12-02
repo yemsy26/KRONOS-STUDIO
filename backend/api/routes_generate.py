@@ -27,7 +27,7 @@ class GenerateParamsInput(BaseModel):
     guidance: float | None = Field(default=None, ge=1.0, le=12.0)
     denoise: float | None = Field(default=None, ge=0.1, le=1.0)
     seed: int | None = Field(default=None, ge=0, le=9_007_199_254_740_991)
-    detailer_mode: Literal["auto", "off", "face", "face_hands"] | None = None
+    detailer_mode: Literal["off", "face", "face_hands"] | None = None
 
 
 class GenerateRequest(BaseModel):

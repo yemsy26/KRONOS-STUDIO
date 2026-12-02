@@ -32,10 +32,10 @@ const STORAGE_KEY_DETAILER = "kronos_detailer_mode";
 function readStoredDetailer(): DetailerMode {
   try {
     const val = window.localStorage.getItem(STORAGE_KEY_DETAILER);
-    if (val === "auto" || val === "off" || val === "face" || val === "face_hands") return val;
-    return "auto";
+    if (val === "off" || val === "face" || val === "face_hands") return val;
+    return "off";
   } catch {
-    return "auto";
+    return "off";
   }
 }
 

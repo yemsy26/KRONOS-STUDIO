@@ -247,7 +247,7 @@ export interface PipelineProgressEvent {
   details: Record<string, unknown>;
 }
 
-export type DetailerMode = "auto" | "off" | "face" | "face_hands";
+export type DetailerMode = "off" | "face" | "face_hands";
 
 export interface DetailerCapabilities {
   available: boolean;

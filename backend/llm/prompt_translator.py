@@ -765,25 +765,21 @@ class PromptTranslator:
             default_pag_scale = 0.0
             default_hires_polish = False
 
-        # Resolve optional Face/Hand Detailer mode:
-        # - Explicit 'off' / 'face' / 'face_hands' is always honored.
-        # - 'auto' enables FaceDetailer only on SDXL 'quality' (non-object profiles) or SDXL enhance_fix edits;
-        #   never slows down 'fast', 'balanced', or FLUX unless explicitly requested.
-        # - Omitted (None) defaults to 'off' for strict backwards compatibility.
+        # Resolve optional Face/Hand Detailer mode (Option 2: Off by default in all presets):
+        # - Explicit 'face' / 'face_hands' from UI/API is always honored on any preset or engine.
+        # - In 'enhance_fix' edit mode on SDXL, automatically enables surgical Face/Hand detailing.
+        # - In all other cases ('fast', 'balanced', 'quality', FLUX), remains 'off' unless selected.
         raw_detailer = str(param_overrides.get("detailer_mode") or "").strip().lower()
         resolved_detailer: DetailerMode = "off"
-        if raw_detailer in ("off", "face", "face_hands"):
+        if raw_detailer in ("face", "face_hands"):
             resolved_detailer = raw_detailer  # type: ignore[assignment]
-        elif raw_detailer == "auto" and is_sdxl:
-            if mode == "edit" and profile.id == "enhance_fix":
-                lowered_req = user_prompt.lower()
-                resolved_detailer = (
-                    "face_hands"
-                    if any(cue in lowered_req for cue in HAND_EDIT_CUES)
-                    else "face"
-                )
-            elif preset_id == "quality" and profile.id != "objects_apparel":
-                resolved_detailer = "face"
+        elif is_sdxl and mode == "edit" and profile.id == "enhance_fix":
+            lowered_req = user_prompt.lower()
+            resolved_detailer = (
+                "face_hands"
+                if any(cue in lowered_req for cue in HAND_EDIT_CUES)
+                else "face"
+            )
 
         # Respect explicit user overrides; otherwise use deterministic preset + inferred aspect
         width = param_overrides.get("width") or default_width

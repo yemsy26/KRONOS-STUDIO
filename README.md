@@ -181,7 +181,7 @@ SDXL_DEFAULT_CHECKPOINT=tu_checkpoint_sdxl.safetensors
   - **`Ágil` (`fast`):** FLUX `14p` (`euler/beta`) · SDXL `20p` 1 MP (`dpmpp_2m/karras`, sin sobrecoste PAG).
   - **`Estándar` (`balanced`):** FLUX `20p` (`euler/beta`) · SDXL `26p` (`dpmpp_2m_sde_gpu/karras` + `PAG 2.0`).
   - **`Máxima` (`quality`):** FLUX `26p` (`euler/beta`) · SDXL `30p` + `PAG 2.5` + **Hi-Res Polish `1.25×`** (`10p` extra `denoise=0.35`).
-- **Selector `Detalle` (`Auto | Off | Rostro | Rostro+Manos`):** aparece automáticamente cuando `Impact-Pack` y los modelos YOLO están instalados. En `Auto` no añade latencia a `Ágil`, `Estándar` ni `FLUX`, pero activa `FaceDetailer` en **`Máxima` SDXL** (perfiles con personas) y modo quirúrgico en **`Corregir / Mejorar`**.
+- **Selector `Detalle` (`Off | Rostro | Rostro+Manos`):** aparece automáticamente cuando `Impact-Pack` y los modelos YOLO están instalados. Viene en **`Off` por defecto en todos los presets** (`0 ms` de impacto en `Ágil`, `Estándar`, `Máxima` y `FLUX`), y se activa al seleccionarlo en el conmutador o automáticamente en modo edición con el perfil **`Corregir / Mejorar`**.
 - **Panel de diagnóstico y control de memoria:** cada respuesta muestra prompt positivo/negativo exacto enviado a ComfyUI, insignias de receta (`PAG`, `Hi-Res 1.25×`, `FaceDetailer`, `Seed` reutilizable), barras de tiempo por etapa y el botón superior **`Liberar VRAM`** para descargar todos los modelos en reposo.
 
 ---
