@@ -1,4 +1,4 @@
-import { Check, Film, Image as ImageIcon, Pencil, Plus, Search, Trash2, X } from "lucide-react";
+import { Check, Image as ImageIcon, Pencil, Plus, Search, Trash2, X } from "lucide-react";
 import { useState } from "react";
 import { formatRelativeTime } from "../api";
 import type { ChatSummary, GenerationProfile } from "../types";
@@ -239,23 +239,6 @@ export function Sidebar({
             );
           })
         )}
-      </div>
-
-      {/* Modality Footer (V1 Image active, V2 Video prepared) */}
-      <div className="border-t border-slate-800/80 p-3">
-        <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-[#090b10] p-1 ring-1 ring-slate-800/80">
-          <div className="flex items-center justify-center gap-1.5 rounded-md bg-slate-800/90 py-1.5 text-[11px] font-medium text-amber-300">
-            <ImageIcon className="h-3.5 w-3.5" />
-            Imagen V1
-          </div>
-          <div
-            className="flex cursor-not-allowed items-center justify-center gap-1.5 rounded-md py-1.5 text-[11px] text-slate-500"
-            title="Arquitectura preparada para fase futura (V2)"
-          >
-            <Film className="h-3.5 w-3.5" />
-            Video V2
-          </div>
-        </div>
       </div>
     </aside>
   );
