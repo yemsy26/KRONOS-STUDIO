@@ -40,6 +40,7 @@ from backend.llm.agent_guard import (
     normalize_user_prompt,
     resolve_recognizable_concept_hints,
 )
+from backend.llm.prompt_translator import detect_video_motion_isolation
 
 
 class ScriptedLLM(BaseLLMClient):
@@ -543,3 +544,134 @@ async def test_multihop_video_continuation_keeps_base_scene_lineage_and_fire_lig
     assert "melted face" in neg_low
     assert result.generation["params"]["is_continuation"] is True
     assert "dark oak workbench" in result.generation["params"]["scene_context"].lower()
+
+
+async def test_video_isolates_subject_motion_with_static_camera_and_respects_explicit_camera_motion(
+    tmp_path: Path,
+) -> None:
+    translator = PromptTranslator()
+
+    # 1. Helper unit checks: subject-only / looking at camera vs dynamic scenery vs explicit camera moves
+    assert detect_video_motion_isolation("que se prenda en llamas mirando a la cámara") == (
+        False,
+        True,
+        True,
+    )
+    assert detect_video_motion_isolation("olas rompiendo en la orilla al atardecer") == (
+        False,
+        True,
+        False,
+    )
+    for cam_prompt in (
+        "paneo lento alrededor de la figura en llamas",
+        "travelling lateral siguiendo al personaje",
+        "toma de dron sobre el edificio",
+        "acercamiento lento al rostro con zoom",
+        "seguimiento dinámico de cámara",
+    ):
+        assert detect_video_motion_isolation(cam_prompt) == (True, False, False)
+
+    # 2. I2V subject + fire effect WITHOUT camera motion: locks camera & background, strips leaked tracking,
+    #    isolates motion strictly to subject/effect, and injects all anti-global-motion negative guards
+    src_img = tmp_path / "figurine.png"
+    Image.new("RGB", (768, 448), (50, 120, 60)).save(src_img)
+    llm_static = ScriptedLLM(
+        responses=[
+            (
+                '{"scene_context": "Green silicone Hulk figurine on dark oak desk.", '
+                '"positive_prompt": "Slow tracking shot as flickering flames ignite along the silicone '
+                'Hulk figurine arms and shoulders with subtle handheld motion, warm orange firelight '
+                'reflecting across the figurine muscles and desk.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Ignite flames along figurine arms.", '
+                '"assistant_reply": "Animando llamas sobre la figura.", "reasoning": "Fuego localizado."}'
+            )
+        ]
+    )
+    plan_static = await translator.translate(
+        client=llm_static,
+        model_id="mock-coherence-llm",
+        user_prompt="que se prenda en llamas mirando a la cámara",
+        profile_id="auto",
+        modality="video",
+        input_image_path=src_img,
+        source_scene_prompt="Studio photo of green silicone Hulk figurine standing on a dark oak desk.",
+        quality_preset="fast",
+    )
+    sys_static = llm_static.calls[0][0].content
+    assert "MANDATORY STATIC CAMERA & SUBJECT-ISOLATED MOTION RULE" in sys_static
+
+    pos_static = plan_static.positive_prompt.lower()
+    neg_static = plan_static.negative_prompt.lower()
+    assert "tracking shot" not in pos_static
+    assert "handheld motion" not in pos_static
+    assert "locked-off static camera, fixed camera position, no camera movement" in pos_static
+    assert "completely static background, stationary scenery, locked environment, no background drift" in pos_static
+    assert "motion isolated strictly to the subject and requested effect" in pos_static
+    for guard in (
+        "moving background",
+        "shifting background",
+        "camera shake",
+        "handheld jitter",
+        "wobbling environment",
+        "background drift",
+        "full-frame motion",
+    ):
+        assert guard in neg_static
+
+    # 3. T2V subject action WITHOUT camera motion ALSO locks camera & background by default
+    llm_t2v_static = ScriptedLLM(
+        responses=[
+            (
+                '{"scene_context": "Candle burning steadily on a wooden desk inside a quiet library.", '
+                '"positive_prompt": "A brass candlestick flame flickers gently on an antique oak desk '
+                'casting warm amber light onto leather books.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Generando vela.", "reasoning": "Fondo inmóvil."}'
+            )
+        ]
+    )
+    plan_t2v_static = await translator.translate(
+        client=llm_t2v_static,
+        model_id="mock-coherence-llm",
+        user_prompt="una vela con fuego parpadeando sobre un escritorio de madera",
+        profile_id="auto",
+        modality="video",
+        quality_preset="fast",
+    )
+    assert "locked-off static camera, fixed camera position, no camera movement" in plan_t2v_static.positive_prompt.lower()
+    assert "completely static background" in plan_t2v_static.positive_prompt.lower()
+    assert "moving background" in plan_t2v_static.negative_prompt.lower()
+    assert "full-frame motion" in plan_t2v_static.negative_prompt.lower()
+
+    # 4. Explicit camera movement request is strictly respected (no static locks or contradictory negatives)
+    llm_moving = ScriptedLLM(
+        responses=[
+            (
+                '{"scene_context": "Green silicone Hulk figurine burning on a dark oak desk.", '
+                '"positive_prompt": "Slow cinematic tracking shot orbiting around the burning silicone Hulk '
+                'figurine as bright flames and glowing embers swirl around its shoulders, casting dynamic '
+                'orange firelight across the wooden studio desk.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Orbiting camera around burning figurine.", '
+                '"assistant_reply": "Animando con paneo alrededor de la figura.", "reasoning": "Cámara en movimiento pedida."}'
+            )
+        ]
+    )
+    plan_moving = await translator.translate(
+        client=llm_moving,
+        model_id="mock-coherence-llm",
+        user_prompt="paneo lento de cámara alrededor de la figura mientras se prende en llamas",
+        profile_id="auto",
+        modality="video",
+        input_image_path=src_img,
+        quality_preset="fast",
+    )
+    assert "MANDATORY STATIC CAMERA & SUBJECT-ISOLATED MOTION RULE" not in llm_moving.calls[0][0].content
+    pos_moving = plan_moving.positive_prompt.lower()
+    neg_moving = plan_moving.negative_prompt.lower()
+    assert "tracking shot" in pos_moving
+    assert "no camera movement" not in pos_moving
+    assert "completely static background" not in pos_moving
+    assert "moving background" not in neg_moving
+    assert "camera movement" not in neg_moving
+    assert "panning" not in neg_moving
+

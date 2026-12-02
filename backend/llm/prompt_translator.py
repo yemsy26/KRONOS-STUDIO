@@ -84,6 +84,20 @@ VIDEO_CONTINUATION_NEGATIVE_GUARDS = (
     "lighting shift",
     "sudden background change",
 )
+VIDEO_STATIC_CAMERA_NEGATIVE_GUARDS = (
+    "camera shake",
+    "handheld jitter",
+    "camera movement",
+    "panning",
+    "zooming",
+)
+VIDEO_STATIC_BACKGROUND_NEGATIVE_GUARDS = (
+    "moving background",
+    "shifting background",
+    "wobbling environment",
+    "background drift",
+    "full-frame motion",
+)
 VIDEO_I2V_CHARACTER_CUES = (
     "personaje",
     "bob esponja",
@@ -195,13 +209,172 @@ VIDEO_NO_ZOOM_PATTERNS = (
     "no se acerque",
     "cámara fija",
     "camara fija",
+    "sin movimiento de cámara",
+    "sin movimiento de camara",
+    "sin mover la cámara",
+    "sin mover la camara",
     "trípode fijo",
     "tripode fijo",
     "static camera",
     "fixed camera",
+    "locked camera",
+    "locked-off",
+    "no camera movement",
     "do not zoom",
     "no close-up",
     "sin primer plano",
+)
+VIDEO_STATIC_BACKGROUND_EXPLICIT_PATTERNS = (
+    "fondo estático",
+    "fondo estatico",
+    "fondo fijo",
+    "fondo inmóvil",
+    "fondo inmovil",
+    "sin mover el fondo",
+    "fondo quieto",
+    "static background",
+    "stationary background",
+    "locked background",
+    "still background",
+)
+VIDEO_CAMERA_NON_MOTION_PHRASES = (
+    "mirando a la cámara",
+    "mirando a la camara",
+    "mira a la cámara",
+    "mira a la camara",
+    "hacia la cámara",
+    "hacia la camara",
+    "a la cámara",
+    "a la camara",
+    "frente a la cámara",
+    "frente a la camara",
+    "looking at the camera",
+    "at the camera",
+    "to the camera",
+    "toward the camera",
+    "towards the camera",
+)
+VIDEO_CAMERA_MOTION_PATTERNS = (
+    "cámara en movimiento",
+    "camara en movimiento",
+    "movimiento de cámara",
+    "movimiento de camara",
+    "mueve la cámara",
+    "mover la cámara",
+    "mueve la camara",
+    "mover la camara",
+    "recorrido de cámara",
+    "recorrido de camara",
+    "paneo",
+    "paneando",
+    "travelling",
+    "traveling",
+    "seguimiento",
+    "siguiendo al",
+    "siguiendo a la",
+    "sigue al",
+    "sigue a la",
+    "acercamiento",
+    "acercándose",
+    "acercandose",
+    "acerca la cámara",
+    "acerca la camara",
+    "alejándose",
+    "alejandose",
+    "aleja la cámara",
+    "aleja la camara",
+    "zoom",
+    "dolly",
+    "dron",
+    "drone",
+    "toma aérea",
+    "toma aerea",
+    "vuelo de cámara",
+    "vuelo de camara",
+    "órbita",
+    "orbita",
+    "orbitando",
+    "cámara gira",
+    "camara gira",
+    "gira alrededor",
+    "girando alrededor",
+    "cámara en mano",
+    "camara en mano",
+    "tracking shot",
+    "tracking camera",
+    "camera tracking",
+    "camera pan",
+    "panning",
+    "camera tilt",
+    "tilting",
+    "camera move",
+    "camera movement",
+    "moving camera",
+    "camera drift",
+    "camera push",
+    "push in",
+    "pull back",
+    "pull out",
+    "crane shot",
+    "steadicam",
+    "handheld",
+    "orbit shot",
+    "orbiting",
+)
+VIDEO_CAMERA_MOTION_RE = re.compile(
+    r"\b(?:movimiento\s+(?:\w+\s+)?de\s+c[aá]mara|c[aá]mara\s+(?:lenta\s+)?(?:en\s+movimiento|"
+    r"siguiendo|girando|acerc[aá]ndose|alej[aá]ndose|subiendo|bajando|desplaz[aá]ndose|din[aá]mica))\b",
+    re.IGNORECASE,
+)
+VIDEO_DYNAMIC_BACKGROUND_PATTERNS = (
+    "olas",
+    "oleaje",
+    "mar agitad",
+    "océano",
+    "oceano",
+    "río corriendo",
+    "rio corriendo",
+    "cascada",
+    "tormenta",
+    "lluvia",
+    "lloviendo",
+    "nieve cayendo",
+    "nevando",
+    "ventisca",
+    "tráfico",
+    "trafico",
+    "autos pasando",
+    "coches pasando",
+    "multitud",
+    "navegando",
+    "velero",
+    "volando sobre",
+    "caminando por",
+    "corriendo por",
+    "fondo en movimiento",
+    "entorno en movimiento",
+    "escenario en movimiento",
+    "paisaje pasando",
+    "nubes moviéndose",
+    "nubes moviendose",
+    "nubes pasando",
+    "ocean waves",
+    "waves",
+    "waterfall",
+    "flowing river",
+    "rain falling",
+    "snow falling",
+    "storm",
+    "moving background",
+    "moving scenery",
+    "moving environment",
+    "passing traffic",
+    "crowd walking",
+    "sailing",
+    "flying over",
+    "driving through",
+    "walking along",
+    "running through",
 )
 VIDEO_EXPLICIT_ZOOM_PATTERNS = (
     "acercamiento",
@@ -223,6 +396,16 @@ VIDEO_UNSOLICITED_ZOOM_RE = re.compile(
     r"(?:camera\s+)?"
     r"(?:zoom(?:s|ing)?\s+in|dolly[\s-]+in|dollying\s+in|push(?:es|ing)?\s+in|"
     r"moves?\s+closer|approaching\s+close(?:-up)?|close[\s-]+up(?:\s+shot)?)\b",
+    re.IGNORECASE,
+)
+VIDEO_UNSOLICITED_CAMERA_MOTION_RE = re.compile(
+    r"\b(?:(?:slow(?:ly)?|gentle|smooth(?:ly)?|subtle|dynamic|continuous|cinematic)\s+){0,2}"
+    r"(?:(?:handheld|tracking|dolly|drone|orbit(?:ing)?|crane|panning|tilting)\s+)?"
+    r"(?:camera\s+(?:drift|pan(?:ning)?|tilt(?:ing)?|push(?:\s+in)?|pull(?:\s+back|\s+out)?|"
+    r"orbit(?:ing)?|movement|motion|tracking|glide|sweep)|"
+    r"(?:tracking|dolly[\s-]*(?:in|out|back)?|panning|orbit(?:ing)?|drone|crane|handheld)\s+"
+    r"(?:shot|motion|movement|camera)|"
+    r"handheld\s+motion)\b",
     re.IGNORECASE,
 )
 
@@ -543,6 +726,33 @@ def detect_framing_intent(user_prompt: str) -> tuple[AspectKind, bool]:
         return "full_body", True
 
     return "square", False
+
+
+def detect_video_motion_isolation(user_prompt: str) -> tuple[bool, bool, bool]:
+    """Return `(wants_camera_motion, lock_static_camera, lock_static_background)` for video prompts.
+
+    Defaults to locked-off static camera + completely static background (motion isolated to the
+    subject and requested effect) unless the user explicitly asks for camera motion or a naturally
+    dynamic moving background.
+    """
+    lowered = user_prompt.lower()
+    explicit_static_cam = any(p in lowered for p in VIDEO_NO_ZOOM_PATTERNS)
+    explicit_static_bg = any(p in lowered for p in VIDEO_STATIC_BACKGROUND_EXPLICIT_PATTERNS)
+
+    cleaned = lowered
+    for phrase in (*VIDEO_NO_ZOOM_PATTERNS, *VIDEO_CAMERA_NON_MOTION_PHRASES):
+        cleaned = cleaned.replace(phrase, " ")
+
+    wants_camera_motion = (not explicit_static_cam) and (
+        any(p in cleaned for p in VIDEO_CAMERA_MOTION_PATTERNS)
+        or bool(VIDEO_CAMERA_MOTION_RE.search(cleaned))
+    )
+    has_dynamic_background = (not explicit_static_bg) and any(
+        p in cleaned for p in VIDEO_DYNAMIC_BACKGROUND_PATTERNS
+    )
+    lock_static_camera = not wants_camera_motion
+    lock_static_background = (not wants_camera_motion) and (not has_dynamic_background)
+    return wants_camera_motion, lock_static_camera, lock_static_background
 
 
 def detect_video_framing_guards(user_prompt: str) -> tuple[bool, bool, bool]:
@@ -899,6 +1109,8 @@ class PromptTranslator:
         source_scene_prompt: str | None = None,
         wants_wide_full_body: bool = False,
         block_unsolicited_zoom: bool = False,
+        lock_static_camera: bool = False,
+        lock_static_background: bool = False,
         is_continuation: bool = False,
         concept_hints: list[tuple[str, str]] | None = None,
         requested_effects: list[SceneEffectSpec] | None = None,
@@ -996,7 +1208,7 @@ class PromptTranslator:
                 "  1. Subject & Essential Visual Traits (distinctive identity, anatomy, colors, materials, attire).\n"
                 "  2. Scale & Proportions (explicit physical scale matched to surroundings).\n"
                 "  3. Continuous Physical Action (clear, fluid motion from start to end of the clip).\n"
-                "  4. Framing & Camera Behavior (shot type, perspective, and smooth camera trajectory).\n"
+                "  4. Framing & Camera Behavior (shot type, perspective, and locked-off fixed framing unless camera motion is explicitly requested).\n"
                 "  5. Lighting & Atmosphere (coherent light sources, dynamic reflections, weather/particles).\n"
                 "  6. Setting & Environment (specific grounded environment with zero contradictions).\n"
                 "- Write `positive_prompt` as a vivid, cinematic ENGLISH video shot description (50-95 words).\n"
@@ -1015,6 +1227,24 @@ class PromptTranslator:
                 framing_guard_block += (
                     "- STRICTLY FORBIDDEN: Do NOT add 'zoom in', 'zooming in', 'dolly-in', 'push in', or "
                     "'close-up' on your own. Keep camera distance stable/locked throughout the clip.\n"
+                )
+
+        static_lock_block = ""
+        if lock_static_camera:
+            static_lock_block = "\nMANDATORY STATIC CAMERA & SUBJECT-ISOLATED MOTION RULE:\n"
+            static_lock_block += (
+                "- The user did NOT ask for camera movement. Keep the camera 100% locked on a tripod: "
+                "include 'locked-off static camera, fixed camera position, no camera movement'.\n"
+                "- STRICTLY FORBIDDEN: Do NOT invent tracking shots, panning, tilting, dolly moves, "
+                "drone flights, orbiting, zoom, or handheld camera motion.\n"
+            )
+            if lock_static_background:
+                static_lock_block += (
+                    "- Keep the entire background/scenery 100% immobile: include 'completely static "
+                    "background, stationary scenery, locked environment, no background drift, motion "
+                    "isolated strictly to the subject and requested effect'.\n"
+                    "- Animate ONLY the subject (and any explicitly requested effect like flames/embers) "
+                    "while walls, furniture, floor, horizon, and background stay completely frozen.\n"
                 )
 
         scene_memory_block = ""
@@ -1048,6 +1278,7 @@ class PromptTranslator:
             f"TARGET VIDEO CLIP: {target_width}x{target_height} · {frames} frames @ {fps} fps (~{duration_s}s).\n\n"
             f"{mode_block}"
             f"{framing_guard_block}"
+            f"{static_lock_block}"
             f"{scene_memory_block}"
             f"{concept_reference_block}"
             f"{effect_guidance_block}\n"
@@ -1356,6 +1587,7 @@ class PromptTranslator:
         wants_wide_full_body, forbids_zoom, block_unsolicited_zoom = detect_video_framing_guards(
             clean_spanish
         )
+        _, lock_static_camera, lock_static_background = detect_video_motion_isolation(clean_spanish)
         aspect = detect_video_aspect(
             clean_spanish,
             input_image_path=input_image_path,
@@ -1385,6 +1617,8 @@ class PromptTranslator:
             source_scene_prompt=source_scene_prompt,
             wants_wide_full_body=wants_wide_full_body,
             block_unsolicited_zoom=block_unsolicited_zoom,
+            lock_static_camera=lock_static_camera,
+            lock_static_background=lock_static_background,
             is_continuation=is_continuation,
             concept_hints=concept_hints,
             requested_effects=requested_effects,
@@ -1438,6 +1672,11 @@ class PromptTranslator:
                 positive = VIDEO_UNSOLICITED_ZOOM_RE.sub("stable wide framing", positive)
                 positive = re.sub(r"\s{2,}", " ", positive).strip(" ,")
 
+            # Strip unrequested camera motion when static tripod camera is locked
+            if lock_static_camera:
+                positive = VIDEO_UNSOLICITED_CAMERA_MOTION_RE.sub("locked-off static camera", positive)
+                positive = re.sub(r"\s{2,}", " ", positive).strip(" ,")
+
             # Front-load wide full-body / stable framing anchor when requested
             pos_low = positive.lower()
             first_chunk = " ".join(pos_low.split()[:18])
@@ -1489,6 +1728,21 @@ class PromptTranslator:
                         "consistent character design and proportions."
                     )
 
+            # Anchor static camera, static background, and subject-isolated motion when unrequested
+            pos_low_lock = positive.lower()
+            if lock_static_camera and "fixed camera position" not in pos_low_lock:
+                positive = (
+                    f"{positive.rstrip('.')}, locked-off static camera, fixed camera position, "
+                    "no camera movement."
+                )
+                pos_low_lock = positive.lower()
+            if lock_static_background and "completely static background" not in pos_low_lock:
+                positive = (
+                    f"{positive.rstrip('.')}, completely static background, stationary scenery, "
+                    "locked environment, no background drift, motion isolated strictly to the "
+                    "subject and requested effect."
+                )
+
             negative = str(raw_obj.get("negative_prompt") or "").strip() or VIDEO_NEGATIVE_BASELINE
             neg_low = negative.lower()
             required_video_negs: list[str] = [
@@ -1505,6 +1759,10 @@ class PromptTranslator:
                     if has_emissive_effect and tok == "lighting shift":
                         continue
                     required_video_negs.append(tok)
+            if lock_static_camera:
+                required_video_negs.extend(VIDEO_STATIC_CAMERA_NEGATIVE_GUARDS)
+            if lock_static_background:
+                required_video_negs.extend(VIDEO_STATIC_BACKGROUND_NEGATIVE_GUARDS)
             if wants_wide_full_body or forbids_zoom:
                 required_video_negs.extend(VIDEO_WIDE_NEGATIVE_GUARDS)
             if block_unsolicited_zoom:
