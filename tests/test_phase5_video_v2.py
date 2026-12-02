@@ -619,4 +619,120 @@ async def test_video_auto_vertical_wide_anchor_no_zoom_and_i2v_aspect_preservati
     )
     assert plan_i2v_wide.video_mode == "i2v"
     assert (plan_i2v_wide.params.width, plan_i2v_wide.params.height) == (768, 448)
-    assert "STRICT I2V PRESERVATION RULE" in fake_i2v_wide.calls[0][0].content
+    assert "STRICT I2V ANTI-DEFORMATION & PRESERVATION RULE" in fake_i2v_wide.calls[0][0].content
+
+
+async def test_video_i2v_stability_hyperparams_anti_deformation_and_spanish_guard(
+    tmp_path: Path,
+) -> None:
+    translator = PromptTranslator()
+    builder = FluxKontextWorkflowBuilder(Settings())
+
+    # 1. Character dance I2V on 'fast' (Ágil): cfg=3.8, shift=5.5, steps>=20,
+    #    Spanish leak rejected & repaired into English, controlled-motion anchor & anti-deformation negatives
+    char_img = tmp_path / "character.png"
+    Image.new("RGB", (704, 704), (240, 210, 60)).save(char_img)
+    fake_i2v_char = MockVideoLLM(
+        responses=[
+            # Pass 1 reproduces exact DB bug: Spanish output slipped through old validator
+            (
+                '{"positive_prompt": "Un bot esponja realiza movimientos fluidos y coordinados '
+                'al preparar una hamburguesa con suavidad y ritmo", "negative_prompt": "blurry", '
+                '"edit_instruction": "baile", "assistant_reply": "Animando.", "reasoning": "Bad."}'
+            ),
+            # Pass 2 (repair): clean English controlled dance motion
+            (
+                '{"positive_prompt": "The stylized yellow sponge character performs a cheerful gentle '
+                'dance in place with smooth rhythmic movement and steady camera framing.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Gentle rhythmic dance in place.", '
+                '"assistant_reply": "Animando personaje.", "reasoning": "Movimiento controlado."}'
+            ),
+        ],
+        supports_vision=False,
+    )
+    plan_char = await translator.translate(
+        client=fake_i2v_char,
+        model_id="mock-video-llm",
+        user_prompt="que baile",
+        profile_id="auto",
+        modality="video",
+        input_image_path=char_img,
+        source_scene_prompt="Stylized SpongeBob character standing in a kitchen.",
+        quality_preset="fast",
+    )
+    assert len(fake_i2v_char.calls) == 2  # Spanish positive_prompt was caught and repaired!
+    assert plan_char.video_mode == "i2v"
+    assert plan_char.params.guidance == 3.8
+    assert plan_char.params.shift == 5.5
+    assert plan_char.params.steps == 20
+    pos_low = plan_char.positive_prompt.lower()
+    neg_low = plan_char.negative_prompt.lower()
+    assert "subtle rhythmic body sway" in pos_low
+    assert "gentle arm motion" in pos_low
+    assert "stable facial features" in pos_low
+    assert "consistent character design and proportions" in pos_low
+    for guard in (
+        "melted face",
+        "distorted eyes",
+        "asymmetric eyes",
+        "warping geometry",
+        "rubbery limbs",
+        "morphing character",
+        "hallucinated objects",
+    ):
+        assert guard in neg_low
+
+    # Verify ComfyUI graph wires cfg=3.8 and shift=5.5 cleanly for I2V
+    wf_i2v = builder.build_wan22_video(plan=plan_char, comfy_input_image="char.png", use_vhs=True)
+    assert wf_i2v["2"]["inputs"]["shift"] == 5.5
+    assert wf_i2v["8"]["inputs"]["cfg"] == 3.8
+    assert wf_i2v["8"]["inputs"]["steps"] == 20
+
+    # 2. Non-character scenery I2V on 'fast' (Ágil) uses cfg=3.8, shift=5.5, steps=18
+    scene_img = tmp_path / "ocean.png"
+    Image.new("RGB", (1216, 832), (30, 90, 140)).save(scene_img)
+    fake_i2v_scene = MockVideoLLM(
+        responses=[
+            (
+                '{"positive_prompt": "Gentle ocean waves roll calmly onto wet rocks under warm golden '
+                'sunset clouds, subtle water reflections shimmering steadily.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Calm ocean waves.", '
+                '"assistant_reply": "Animando paisaje.", "reasoning": "Movimiento sutil."}'
+            )
+        ],
+        supports_vision=False,
+    )
+    plan_scene = await translator.translate(
+        client=fake_i2v_scene,
+        model_id="mock-video-llm",
+        user_prompt="olas suaves moviéndose al atardecer",
+        profile_id="auto",
+        modality="video",
+        input_image_path=scene_img,
+        quality_preset="fast",
+    )
+    assert plan_scene.params.guidance == 3.8
+    assert plan_scene.params.shift == 5.5
+    assert plan_scene.params.steps == 18
+
+    # 3. T2V retains original cfg=5.0, shift=8.0, steps=16 on 'fast'
+    fake_t2v = MockVideoLLM(
+        responses=[
+            (
+                '{"positive_prompt": "Steady wide shot of ocean waves breaking gently on volcanic rocks at sunset.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Generando video.", "reasoning": "T2V base."}'
+            )
+        ]
+    )
+    plan_t2v = await translator.translate(
+        client=fake_t2v,
+        model_id="mock-video-llm",
+        user_prompt="olas suaves rompiendo sobre rocas al atardecer",
+        profile_id="auto",
+        modality="video",
+        quality_preset="fast",
+    )
+    assert plan_t2v.params.guidance == 5.0
+    assert plan_t2v.params.shift == 8.0
+    assert plan_t2v.params.steps == 16

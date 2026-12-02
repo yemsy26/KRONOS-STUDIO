@@ -8,7 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from backend.config import Settings, get_settings
-from backend.core.profiles import snap_video_dimension, snap_video_frames
+from backend.core.profiles import (
+    VIDEO_I2V_CFG,
+    VIDEO_I2V_SHIFT,
+    snap_video_dimension,
+    snap_video_frames,
+)
 from backend.llm.agent_guard import build_detailer_region_prompts
 from backend.llm.base import DetailerMode, PromptPlan
 
@@ -527,7 +532,9 @@ class FluxKontextWorkflowBuilder:
         height = snap_video_dimension(int(plan.params.height))
         frames = snap_video_frames(int(plan.params.frames or 49))
         fps = max(8, min(60, int(plan.params.fps or 24)))
-        shift = round(float(plan.params.shift or 8.0), 2)
+        default_shift = VIDEO_I2V_SHIFT if is_i2v else 8.0
+        shift = round(float(plan.params.shift if plan.params.shift is not None else default_shift), 2)
+        cfg_val = float(plan.params.guidance) if plan.params.guidance else (VIDEO_I2V_CFG if is_i2v else 5.0)
 
         wf["1"]["inputs"]["unet_name"] = self.settings.wan_video_unet
         wf["2"]["inputs"]["shift"] = shift
@@ -553,7 +560,7 @@ class FluxKontextWorkflowBuilder:
 
         wf["8"]["inputs"]["seed"] = int(plan.params.seed)
         wf["8"]["inputs"]["steps"] = int(plan.params.steps)
-        wf["8"]["inputs"]["cfg"] = float(plan.params.guidance)
+        wf["8"]["inputs"]["cfg"] = cfg_val
         wf["8"]["inputs"]["sampler_name"] = plan.params.sampler_name or "uni_pc"
         wf["8"]["inputs"]["scheduler"] = plan.params.scheduler or "simple"
         wf["8"]["inputs"]["denoise"] = 1.0

@@ -138,6 +138,13 @@ class VideoRecipe(BaseModel):
     resolutions: dict[VideoAspectKind, tuple[int, int]]
 
 
+# I2V-specific stability hyperparameters (lower CFG + shift prevent character/texture melting)
+VIDEO_I2V_CFG: float = 3.8
+VIDEO_I2V_SHIFT: float = 5.5
+VIDEO_I2V_MIN_STEPS_FAST: int = 18
+VIDEO_I2V_MIN_STEPS_CHARACTER: int = 20
+
+
 VIDEO_PRESET_RECIPES: dict[QualityPresetId, VideoRecipe] = {
     "fast": VideoRecipe(
         id="fast",

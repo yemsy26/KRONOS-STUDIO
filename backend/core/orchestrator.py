@@ -286,8 +286,10 @@ class KronosOrchestrator:
             "video" if is_video else ("edit" if input_image_path is not None else "t2i")
         )
 
-        # Pass prior chat history only for edits/I2V or explicit follow-up refinements
-        include_history = (mode == "edit") or (is_video and input_image_path is not None) or is_followup_refinement(user_prompt)
+        # Pass prior chat history only for image edits or explicit follow-up refinements;
+        # in I2V video mode rely strictly on `source_scene_prompt` of the attached asset so
+        # unrelated earlier turns (e.g. cooking/props) never bleed into the animation prompt.
+        include_history = (mode == "edit") or (not is_video and is_followup_refinement(user_prompt))
         prior_messages = (
             [
                 {"role": m["role"], "content": m["content"]}

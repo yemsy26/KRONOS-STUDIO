@@ -30,6 +30,7 @@ TYPO_CORRECTIONS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"\boptimo\s+prime\b", re.IGNORECASE), "Optimus Prime", "optimo prime -> Optimus Prime"),
     (re.compile(r"\btranforme\b", re.IGNORECASE), "Transformer", "tranforme -> Transformer"),
     (re.compile(r"\btranformer\b", re.IGNORECASE), "Transformer", "tranformer -> Transformer"),
+    (re.compile(r"\bbot\s+esponja\b", re.IGNORECASE), "Bob Esponja", "bot esponja -> Bob Esponja"),
     (re.compile(r"\bpisina\b", re.IGNORECASE), "piscina", "pisina -> piscina"),
     (re.compile(r"\bdebo\s+de\s+los\s+pies\b", re.IGNORECASE), "dedos de los pies", "debo -> dedos"),
     (re.compile(r"\bdebos\b", re.IGNORECASE), "dedos", "debos -> dedos"),

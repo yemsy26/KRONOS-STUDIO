@@ -12,6 +12,10 @@ from PIL import Image
 from pydantic import ValidationError
 
 from backend.core.profiles import (
+    VIDEO_I2V_CFG,
+    VIDEO_I2V_MIN_STEPS_CHARACTER,
+    VIDEO_I2V_MIN_STEPS_FAST,
+    VIDEO_I2V_SHIFT,
     AspectKind,
     GenerationProfile,
     QualityPresetId,
@@ -59,6 +63,74 @@ VIDEO_WIDE_NEGATIVE_GUARDS = (
     "close-up crop",
     "cut-off head",
     "cut-off legs",
+)
+VIDEO_I2V_NEGATIVE_GUARDS = (
+    "melted face",
+    "distorted eyes",
+    "asymmetric eyes",
+    "warping geometry",
+    "rubbery limbs",
+    "morphing character",
+    "hallucinated objects",
+)
+VIDEO_I2V_CHARACTER_CUES = (
+    "personaje",
+    "bob esponja",
+    "spongebob",
+    "mujer",
+    "hombre",
+    "chica",
+    "chico",
+    "persona",
+    "joven",
+    "modelo",
+    "niño",
+    "niña",
+    "anime",
+    "bail",
+    "danc",
+    "sonri",
+    "rostro",
+    "cara",
+    "ojos",
+    "cabello",
+    "pelo",
+    "manos",
+    "brazo",
+    "cuerpo",
+    "character",
+    "woman",
+    "man",
+    "girl",
+    "boy",
+    "person",
+    "portrait",
+    "face",
+    "smiling",
+    "robot",
+    "android",
+    "cartoon",
+    "mascot",
+    "creature",
+)
+VIDEO_I2V_DANCE_OR_ACTIVE_CUES = (
+    "baile",
+    "bailando",
+    "bailar",
+    "danza",
+    "dance",
+    "dancing",
+    "salta",
+    "saltando",
+    "jump",
+    "jumping",
+    "ritmo",
+    "gesto",
+    "gestos",
+    "saluda",
+    "saludando",
+    "waving",
+    "celebrando",
 )
 
 EXPLICIT_SQUARE_PATTERNS = (
@@ -263,10 +335,24 @@ SPANISH_STOPWORDS = {
     "una",
     "unos",
     "unas",
+    "los",
+    "las",
+    "del",
+    "con",
+    "por",
+    "como",
+    "pero",
     "para",
     "sobre",
+    "hacia",
+    "desde",
+    "hasta",
+    "entre",
+    "mientras",
     "playa",
     "chica",
+    "mujer",
+    "hombre",
     "cuerpo",
     "completo",
     "muñeco",
@@ -282,6 +368,21 @@ SPANISH_STOPWORDS = {
     "manteniendo",
     "cambia",
     "transforma",
+    "realiza",
+    "movimiento",
+    "movimientos",
+    "suavidad",
+    "suave",
+    "ritmo",
+    "preparar",
+    "preparando",
+    "bailando",
+    "cabello",
+    "rostro",
+    "ojos",
+    "manos",
+    "esponja",
+    "hamburguesa",
 }
 PHOTO_REALISM_CUES = (
     "photograph",
@@ -743,20 +844,26 @@ class PromptTranslator:
         if video_mode == "i2v":
             mode_block = (
                 "MODE: IMAGE-TO-VIDEO ANIMATION (Wan 2.2 TI2V 5B — Frame 0 is locked to the input image).\n"
-                "- Write `positive_prompt` as a focused ENGLISH motion prompt (35-80 words) describing "
-                "EXCLUSIVELY natural, continuous physical motion (breeze, hair movement, fabric sway, water "
-                "ripples, subtle blinking/breathing, shifting ambient light, or subtle camera motion if requested).\n"
-                "- STRICT I2V PRESERVATION RULE: Keep the starting image's exact face/identity, clothing, "
-                "initial pose, framing, and background environment 100% intact. NEVER invent new outfits, "
-                "extra people, scene cuts, or sudden framing jumps.\n"
-                "- NEVER merely repeat a static photo description without translating every movement, gesture, "
-                "and camera direction requested by the user.\n"
+                "- Write `positive_prompt` as a focused 100% ENGLISH motion prompt (35-75 words) describing "
+                "EXCLUSIVELY subtle, controlled, physically stable continuous motion anchored to the starting "
+                "image's existing anatomy and geometry (e.g. subtle rhythmic body sway, gentle arm motion, "
+                "soft breeze in hair/fabric, natural blinking, light shimmer, or gentle camera drift if asked).\n"
+                "- STRICT I2V ANTI-DEFORMATION & PRESERVATION RULE:\n"
+                "  * NEVER invent new objects, props, food, tools, outfits, extra characters, or complex "
+                "multi-step actions that do not already exist in the starting image.\n"
+                "  * Translate energetic requests (such as dancing or expressive gestures) into smooth, "
+                "controlled, anatomically anchored movement ('subtle rhythmic body sway, gentle arm motion, "
+                "stable facial features, consistent character design and proportions') so eyes, mouth, "
+                "limbs, and textures never deform or melt.\n"
+                "  * Keep the starting image's exact face/identity, clothing, initial pose, framing, and "
+                "background environment 100% intact.\n"
+                "- NEVER output Spanish in `positive_prompt` and NEVER merely copy a static description.\n"
                 + (
-                    "- The starting image is attached. Inspect it carefully and animate real visible elements naturally.\n"
+                    "- The starting image is attached. Inspect it carefully and animate ONLY real visible elements naturally.\n"
                     if has_vision
                     else "- CRITICAL (NO-VISION I2V MODE): You CANNOT see the attached starting image. "
-                    "Use the starting subject context ONLY to keep subject/setting accurate — DO NOT copy it verbatim; "
-                    "you MUST prominently describe the user's exact requested motion, expression, and camera behavior.\n"
+                    "Use the starting subject context ONLY to keep subject/setting accurate — DO NOT copy it verbatim "
+                    "and DO NOT invent any objects/actions not explicitly requested by the user.\n"
                 )
             )
         else:
@@ -1180,6 +1287,28 @@ class PromptTranslator:
             elif forbids_zoom and "stable framing" not in first_chunk and "steady framing" not in first_chunk:
                 positive = f"Stable wide framing, fixed camera distance, {positive}"
 
+            # In I2V mode, anchor character/dance requests to controlled, stable anatomy & geometry
+            combined_i2v_low = f"{clean_spanish} {positive} {source_scene_prompt or ''}".lower()
+            is_character_i2v = video_mode == "i2v" and any(
+                cue in combined_i2v_low for cue in VIDEO_I2V_CHARACTER_CUES
+            )
+            wants_active_motion_i2v = video_mode == "i2v" and any(
+                cue in f"{clean_spanish} {positive}".lower()
+                for cue in VIDEO_I2V_DANCE_OR_ACTIVE_CUES
+            )
+            if video_mode == "i2v":
+                pos_low_now = positive.lower()
+                if wants_active_motion_i2v and "stable facial features" not in pos_low_now:
+                    positive = (
+                        f"{positive.rstrip('.')}, subtle rhythmic body sway, gentle arm motion, "
+                        "stable facial features, consistent character design and proportions."
+                    )
+                elif is_character_i2v and "stable facial features" not in pos_low_now:
+                    positive = (
+                        f"{positive.rstrip('.')}, stable facial features, "
+                        "consistent character design and proportions."
+                    )
+
             negative = str(raw_obj.get("negative_prompt") or "").strip() or VIDEO_NEGATIVE_BASELINE
             neg_low = negative.lower()
             required_video_negs: list[str] = [
@@ -1189,6 +1318,8 @@ class PromptTranslator:
                 "flickering",
                 "watermark",
             ]
+            if video_mode == "i2v":
+                required_video_negs.extend(VIDEO_I2V_NEGATIVE_GUARDS)
             if wants_wide_full_body or forbids_zoom:
                 required_video_negs.extend(VIDEO_WIDE_NEGATIVE_GUARDS)
             if block_unsolicited_zoom:
@@ -1219,11 +1350,23 @@ class PromptTranslator:
                 except (TypeError, ValueError):
                     seed = _generate_seed()
 
+            if video_mode == "i2v":
+                default_steps = max(
+                    recipe.steps,
+                    VIDEO_I2V_MIN_STEPS_CHARACTER if is_character_i2v else VIDEO_I2V_MIN_STEPS_FAST,
+                )
+                default_cfg = VIDEO_I2V_CFG
+                default_shift = VIDEO_I2V_SHIFT
+            else:
+                default_steps = recipe.steps
+                default_cfg = recipe.cfg
+                default_shift = recipe.shift
+
             params = GenerationParams(
                 width=target_w,
                 height=target_h,
-                steps=int(overrides.get("steps") or recipe.steps),
-                guidance=float(overrides.get("guidance") or recipe.cfg),
+                steps=int(overrides.get("steps") or default_steps),
+                guidance=float(overrides.get("guidance") or default_cfg),
                 seed=seed,
                 sampler_name=str(overrides.get("sampler_name") or recipe.sampler_name),
                 scheduler=str(overrides.get("scheduler") or recipe.scheduler),
@@ -1233,7 +1376,7 @@ class PromptTranslator:
                 detailer_mode="off",
                 frames=target_frames,
                 fps=target_fps,
-                shift=float(overrides.get("shift") or recipe.shift),
+                shift=float(overrides.get("shift") or default_shift),
             )
             interpreted_es = "" if looks_like_english_only(clean_spanish) else clean_spanish
             return PromptPlan(
