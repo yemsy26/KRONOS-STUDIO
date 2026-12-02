@@ -5,6 +5,7 @@ import {
   Eye,
   Gauge,
   Paperclip,
+  ScanFace,
   Send,
   SlidersHorizontal,
   Sparkles,
@@ -15,6 +16,8 @@ import { useRef, useState } from "react";
 import type {
   AssetRecord,
   BrainProvider,
+  DetailerCapabilities,
+  DetailerMode,
   GenerationParamsOverride,
   GenerationProfile,
   ImageEngineId,
@@ -22,6 +25,21 @@ import type {
   LLMModelInfo,
   QualityPresetId,
 } from "../types";
+
+const DETAILER_OPTIONS: Array<{ id: DetailerMode; label: string; hint: string }> = [
+  {
+    id: "auto",
+    label: "Auto",
+    hint: "Off en Ágil/Estándar/FLUX · Rostro automático en Máxima SDXL y Corregir/Mejorar",
+  },
+  { id: "off", label: "Off", hint: "Sin refinado local FaceDetailer (máxima velocidad)" },
+  { id: "face", label: "Rostro", hint: "Refinado local YOLO + FaceDetailer sobre rostros detectados" },
+  {
+    id: "face_hands",
+    label: "Rostro+Manos",
+    hint: "Refinado local sobre rostros y manos detectadas",
+  },
+];
 
 const QUALITY_OPTIONS: Array<{ id: QualityPresetId; label: string; hint: string }> = [
   { id: "fast", label: "Ágil", hint: "FLUX 14p (euler/beta) · SDXL 20p 1 MP (dpmpp_2m/karras)" },
@@ -46,6 +64,8 @@ interface ComposerProps {
   checkpointName: string;
   imageEngines: ImageEngineOption[];
   qualityPreset: QualityPresetId;
+  detailerMode: DetailerMode;
+  detailerCapabilities: DetailerCapabilities | null;
   lmstudioModels: LLMModelInfo[];
   ollamaModels: LLMModelInfo[];
   profiles: GenerationProfile[];
@@ -60,6 +80,7 @@ interface ComposerProps {
   onImageEngineChange: (engine: ImageEngineId) => void;
   onCheckpointChange: (ckpt: string) => void;
   onQualityPresetChange: (q: QualityPresetId) => void;
+  onDetailerModeChange: (m: DetailerMode) => void;
   onParamsChange: (next: GenerationParamsOverride) => void;
   onFileSelected: (file: File) => void;
   onRemoveAttachment: () => void;
@@ -75,6 +96,8 @@ export function Composer({
   checkpointName,
   imageEngines,
   qualityPreset,
+  detailerMode,
+  detailerCapabilities,
   lmstudioModels,
   ollamaModels,
   profiles,
@@ -89,6 +112,7 @@ export function Composer({
   onImageEngineChange,
   onCheckpointChange,
   onQualityPresetChange,
+  onDetailerModeChange,
   onParamsChange,
   onFileSelected,
   onRemoveAttachment,
@@ -270,31 +294,62 @@ export function Composer({
           </div>
         </div>
 
-        {/* Specialized Profiles Pills */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="mr-0.5 inline-flex items-center gap-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-            <Sparkles className="h-3 w-3 text-amber-400/80" />
-            Perfil:
-          </span>
-          {profiles.map((prof) => {
-            const active = prof.id === profileId;
-            return (
-              <button
-                key={prof.id}
-                type="button"
-                disabled={isGenerating}
-                onClick={() => onProfileChange(prof.id)}
-                title={prof.description}
-                className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
-                  active
-                    ? "border-amber-400/60 bg-amber-500/15 text-amber-200"
-                    : "border-slate-800 bg-[#090b10] text-slate-400 hover:border-slate-700 hover:text-slate-200"
-                }`}
-              >
-                {prof.short_label}
-              </button>
-            );
-          })}
+        {/* Specialized Profiles Pills + Optional Face/Hand Detailer Switch */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-0.5 inline-flex items-center gap-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+              <Sparkles className="h-3 w-3 text-amber-400/80" />
+              Perfil:
+            </span>
+            {profiles.map((prof) => {
+              const active = prof.id === profileId;
+              return (
+                <button
+                  key={prof.id}
+                  type="button"
+                  disabled={isGenerating}
+                  onClick={() => onProfileChange(prof.id)}
+                  title={prof.description}
+                  className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                    active
+                      ? "border-amber-400/60 bg-amber-500/15 text-amber-200"
+                      : "border-slate-800 bg-[#090b10] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                  }`}
+                >
+                  {prof.short_label}
+                </button>
+              );
+            })}
+          </div>
+
+          {detailerCapabilities?.available && (
+            <div
+              className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
+              title="Refinado local FaceDetailer (Impact Pack + YOLO)"
+            >
+              <ScanFace className="mx-1.5 h-3 w-3 text-violet-400/80" />
+              {DETAILER_OPTIONS.map((opt) => {
+                const disabledOpt =
+                  isGenerating || (opt.id === "face_hands" && !detailerCapabilities.hand_ready);
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={disabledOpt}
+                    title={opt.hint}
+                    onClick={() => onDetailerModeChange(opt.id)}
+                    className={`rounded-md px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                      detailerMode === opt.id
+                        ? "bg-violet-500/20 text-violet-200 ring-1 ring-violet-500/40"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Optional Collapsible Parameter Overrides */}

@@ -584,5 +584,88 @@ async def test_sdxl_scoped_guards_adaptive_denoise_and_unclosed_think(tmp_path: 
         assert "NO-VISION EDIT MODE" in fake_edit.calls[0][0].content
 
 
+async def test_detailer_mode_resolution_rules(tmp_path: Path) -> None:
+    translator = PromptTranslator()
+    ref_img = tmp_path / "portrait.png"
+    Image.new("RGB", (512, 512), (100, 100, 120)).save(ref_img)
+
+    valid_json = (
+        '{"positive_prompt": "Natural editorial DSLR photograph of an architect in a studio '
+        'with soft daylight and sharp detail.", "negative_prompt": "blurry", '
+        '"edit_instruction": "", "assistant_reply": "Generando.", "reasoning": "Prueba."}'
+    )
+
+    async def _run(**kwargs: Any) -> Any:
+        fake = FakeLLMClient(responses=[valid_json])
+        return await translator.translate(client=fake, model_id="mock-vlm", **kwargs)
+
+    # 1. 'auto' keeps fast, balanced, FLUX quality, and SDXL objects_apparel at 'off'
+    p_fast = await _run(
+        user_prompt="retrato realista de una mujer",
+        profile_id="realism",
+        image_engine="sdxl_checkpoint",
+        quality_preset="fast",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_fast.params.detailer_mode == "off"
+
+    p_bal = await _run(
+        user_prompt="retrato realista de una mujer",
+        profile_id="realism",
+        image_engine="sdxl_checkpoint",
+        quality_preset="balanced",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_bal.params.detailer_mode == "off"
+
+    p_flux_q = await _run(
+        user_prompt="retrato realista de una mujer",
+        profile_id="realism",
+        image_engine="flux_kontext",
+        quality_preset="quality",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_flux_q.params.detailer_mode == "off"
+
+    p_obj_q = await _run(
+        user_prompt="una taza de café sobre madera",
+        profile_id="objects_apparel",
+        image_engine="sdxl_checkpoint",
+        quality_preset="quality",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_obj_q.params.detailer_mode == "off"
+
+    # 2. 'auto' activates 'face' on SDXL quality realism and 'face_hands' on enhance_fix edit with hands
+    p_sdxl_q = await _run(
+        user_prompt="retrato realista de una arquitecta",
+        profile_id="realism",
+        image_engine="sdxl_checkpoint",
+        quality_preset="quality",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_sdxl_q.params.detailer_mode == "face"
+
+    p_fix_hands = await _run(
+        user_prompt="corrige el rostro y los dedos de las manos",
+        profile_id="enhance_fix",
+        image_engine="sdxl_checkpoint",
+        input_image_path=ref_img,
+        quality_preset="fast",
+        param_overrides={"detailer_mode": "auto"},
+    )
+    assert p_fix_hands.params.detailer_mode == "face_hands"
+
+    # 3. Explicit override honored even on FLUX fast; omitted stays 'off'
+    p_explicit = await _run(
+        user_prompt="retrato de un pianista",
+        profile_id="realism",
+        image_engine="flux_kontext",
+        quality_preset="fast",
+        param_overrides={"detailer_mode": "face_hands"},
+    )
+    assert p_explicit.params.detailer_mode == "face_hands"
+
+
 async def _async_return(val: Any) -> Any:
     return val

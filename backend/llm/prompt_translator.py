@@ -22,11 +22,23 @@ from backend.core.profiles import (
 from backend.llm.base import (
     BaseLLMClient,
     ChatMessageInput,
+    DetailerMode,
     GenerationParams,
     ImageEngineId,
     PromptPlan,
     PromptTranslationError,
     strip_thinking_tags,
+)
+
+HAND_EDIT_CUES = (
+    "mano",
+    "manos",
+    "dedo",
+    "dedos",
+    "hand",
+    "hands",
+    "finger",
+    "fingers",
 )
 
 SDXL_UNIVERSAL_NEGATIVE_GUARDS = (
@@ -554,6 +566,7 @@ class PromptTranslator:
                 context_length=response.context_length,
                 llm_reasoning_extra=response.reasoning,
                 param_overrides=overrides,
+                user_prompt=clean_prompt,
             )
         except (PromptTranslationError, ValidationError) as first_err:
             repair_messages = [
@@ -607,6 +620,7 @@ class PromptTranslator:
                     context_length=repair_resp.context_length or response.context_length,
                     llm_reasoning_extra=response.reasoning,
                     param_overrides=overrides,
+                    user_prompt=clean_prompt,
                 )
             except (PromptTranslationError, ValidationError) as second_err:
                 raise PromptTranslationError(
@@ -634,6 +648,7 @@ class PromptTranslator:
         context_length: int | None,
         llm_reasoning_extra: str,
         param_overrides: dict[str, Any],
+        user_prompt: str = "",
     ) -> PromptPlan:
         positive = str(raw_obj.get("positive_prompt") or "").strip()
         if len(positive) < 12:
@@ -750,6 +765,26 @@ class PromptTranslator:
             default_pag_scale = 0.0
             default_hires_polish = False
 
+        # Resolve optional Face/Hand Detailer mode:
+        # - Explicit 'off' / 'face' / 'face_hands' is always honored.
+        # - 'auto' enables FaceDetailer only on SDXL 'quality' (non-object profiles) or SDXL enhance_fix edits;
+        #   never slows down 'fast', 'balanced', or FLUX unless explicitly requested.
+        # - Omitted (None) defaults to 'off' for strict backwards compatibility.
+        raw_detailer = str(param_overrides.get("detailer_mode") or "").strip().lower()
+        resolved_detailer: DetailerMode = "off"
+        if raw_detailer in ("off", "face", "face_hands"):
+            resolved_detailer = raw_detailer  # type: ignore[assignment]
+        elif raw_detailer == "auto" and is_sdxl:
+            if mode == "edit" and profile.id == "enhance_fix":
+                lowered_req = user_prompt.lower()
+                resolved_detailer = (
+                    "face_hands"
+                    if any(cue in lowered_req for cue in HAND_EDIT_CUES)
+                    else "face"
+                )
+            elif preset_id == "quality" and profile.id != "objects_apparel":
+                resolved_detailer = "face"
+
         # Respect explicit user overrides; otherwise use deterministic preset + inferred aspect
         width = param_overrides.get("width") or default_width
         height = param_overrides.get("height") or default_height
@@ -767,6 +802,7 @@ class PromptTranslator:
             denoise=float(param_overrides.get("denoise") or default_denoise),
             pag_scale=float(param_overrides.get("pag_scale", default_pag_scale)),
             hires_polish=bool(param_overrides.get("hires_polish", default_hires_polish)),
+            detailer_mode=resolved_detailer,
         )
 
         return PromptPlan(

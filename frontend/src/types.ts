@@ -247,6 +247,18 @@ export interface PipelineProgressEvent {
   details: Record<string, unknown>;
 }
 
+export type DetailerMode = "auto" | "off" | "face" | "face_hands";
+
+export interface DetailerCapabilities {
+  available: boolean;
+  nodes_installed: boolean;
+  face_ready: boolean;
+  hand_ready: boolean;
+  face_model: string;
+  hand_model: string;
+  bbox_models: string[];
+}
+
 export interface GenerationParamsOverride {
   width?: number;
   height?: number;
@@ -254,4 +266,5 @@ export interface GenerationParamsOverride {
   guidance?: number;
   denoise?: number;
   seed?: number;
+  detailer_mode?: DetailerMode;
 }

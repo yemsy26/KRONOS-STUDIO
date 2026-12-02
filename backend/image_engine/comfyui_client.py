@@ -53,6 +53,8 @@ NODE_STAGE_LABELS: dict[str, str] = {
     "EmptySD3LatentImage": "Preparando latente inicial",
     "EmptyLatentImage": "Preparando latente inicial SDXL",
     "KSampler": "Generando imagen (KSampler)",
+    "UltralyticsDetectorProvider": "Cargando detector YOLO (rostro/manos)",
+    "FaceDetailer": "Refinando detalle local (FaceDetailer)",
     "VAEDecode": "Decodificando imagen (VAE)",
     "SaveImage": "Guardando imagen generada",
 }
@@ -69,7 +71,7 @@ async def _emit_progress(
 
 
 class ComfyUIClient(BaseMediaEngine):
-    """Manages local ComfyUI server (`C:\\EstudioCineIA_Runtime\\ComfyUI`) and FLUX.1 Kontext runs."""
+    """Manages local external ComfyUI server and FLUX.1 Kontext / SDXL image workflows."""
 
     modality = "image"
     engine_name = "comfyui_flux_kontext"
@@ -331,6 +333,47 @@ class ComfyUIClient(BaseMediaEngine):
         except httpx.HTTPError:
             return False
 
+    async def get_detailer_capabilities(self) -> dict[str, Any]:
+        """Query live ComfyUI `/object_info` for FaceDetailer + YOLO bbox availability."""
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                fd_resp = await client.get(f"{self.base_url}/object_info/FaceDetailer")
+                ultra_resp = await client.get(
+                    f"{self.base_url}/object_info/UltralyticsDetectorProvider"
+                )
+            if fd_resp.status_code != 200 or ultra_resp.status_code != 200:
+                return {"available": False, "face_ready": False, "hand_ready": False, "bbox_models": []}
+            fd_data = fd_resp.json()
+            ultra_data = ultra_resp.json()
+            has_fd = "FaceDetailer" in fd_data
+            raw_models = (
+                ultra_data.get("UltralyticsDetectorProvider", {})
+                .get("input", {})
+                .get("required", {})
+                .get("model_name", [[]])
+            )
+            models = list(raw_models[0]) if raw_models and isinstance(raw_models[0], list) else []
+            face_ready = has_fd and self.settings.detailer_face_model in models
+            hand_ready = has_fd and self.settings.detailer_hand_model in models
+            return {
+                "available": face_ready,
+                "face_ready": face_ready,
+                "hand_ready": hand_ready,
+                "bbox_models": models,
+            }
+        except (httpx.HTTPError, ValueError, KeyError, IndexError):
+            return {"available": False, "face_ready": False, "hand_ready": False, "bbox_models": []}
+
+    @staticmethod
+    def _step_label_prefix(node_id: str, *, is_sdxl: bool) -> str:
+        if node_id == "21":
+            return "Refinando rostro"
+        if node_id == "23":
+            return "Refinando manos"
+        if node_id == "11" and is_sdxl:
+            return "Refinado Hi-Res"
+        return "Muestreando"
+
     async def execute(
         self,
         *,
@@ -340,10 +383,28 @@ class ComfyUIClient(BaseMediaEngine):
         input_image_path: Path | None = None,
         progress_callback: ProgressCallback | None = None,
     ) -> MediaExecutionResult:
-        """Execute a FLUX.1 Kontext T2I or Edit workflow with live WebSocket progress tracking."""
+        """Execute a FLUX.1 Kontext or SDXL workflow with optional FaceDetailer & WebSocket progress."""
         t0 = time.perf_counter()
         output_dir.mkdir(parents=True, exist_ok=True)
         short_id = generation_id[:10]
+
+        enable_detailer = False
+        if plan.params.detailer_mode != "off":
+            caps = await self.get_detailer_capabilities()
+            if caps["face_ready"]:
+                enable_detailer = True
+                if plan.params.detailer_mode == "face_hands" and not caps["hand_ready"]:
+                    logger.warning(
+                        "Hand detector '%s' not loaded in ComfyUI; falling back to face-only detailer.",
+                        self.settings.detailer_hand_model,
+                    )
+                    plan.params.detailer_mode = "face"
+            else:
+                logger.warning(
+                    "FaceDetailer or '%s' unavailable in ComfyUI; skipping detailer gracefully.",
+                    self.settings.detailer_face_model,
+                )
+                plan.params.detailer_mode = "off"
 
         is_sdxl = plan.image_engine == "sdxl_checkpoint"
         if is_sdxl:
@@ -358,13 +419,15 @@ class ComfyUIClient(BaseMediaEngine):
                     comfy_input_image=uploaded_name,
                     checkpoint_name=active_checkpoint,
                     filename_prefix=f"kronos_sdxl_edit_{short_id}",
+                    enable_detailer=enable_detailer,
                 )
-                sampler_node_ids = {"7"}
+                sampler_node_ids = {"7"} if "7" in workflow else set()
             else:
                 workflow = self.workflow_builder.build_sdxl_t2i(
                     plan=plan,
                     checkpoint_name=active_checkpoint,
                     filename_prefix=f"kronos_sdxl_t2i_{short_id}",
+                    enable_detailer=enable_detailer,
                 )
                 sampler_node_ids = {"5", "11"} if plan.params.hires_polish else {"5"}
         else:
@@ -378,14 +441,20 @@ class ComfyUIClient(BaseMediaEngine):
                     plan=plan,
                     comfy_input_image=uploaded_name,
                     filename_prefix=f"kronos_edit_{short_id}",
+                    enable_detailer=enable_detailer,
                 )
                 sampler_node_ids = {"11"}
             else:
                 workflow = self.workflow_builder.build_t2i(
                     plan=plan,
                     filename_prefix=f"kronos_t2i_{short_id}",
+                    enable_detailer=enable_detailer,
                 )
                 sampler_node_ids = {"8"}
+
+        for detailer_nid in ("21", "23"):
+            if detailer_nid in workflow:
+                sampler_node_ids.add(detailer_nid)
 
         client_id = uuid.uuid4().hex
         ws_url = f"{self.ws_base_url}/ws?clientId={client_id}"
@@ -453,11 +522,7 @@ class ComfyUIClient(BaseMediaEngine):
                         if step_max > 0 and step_key != last_reported_step:
                             last_reported_step = step_key
                             pct = round(min(100.0, (step_val / step_max) * 100.0), 1)
-                            label_prefix = (
-                                "Refinado Hi-Res"
-                                if step_node == "11" and is_sdxl
-                                else "Muestreando"
-                            )
+                            label_prefix = self._step_label_prefix(step_node, is_sdxl=is_sdxl)
                             await _emit_progress(
                                 progress_callback,
                                 PipelineProgressEvent(
@@ -490,11 +555,7 @@ class ComfyUIClient(BaseMediaEngine):
                             if step_max > 0 and step_key != last_reported_step:
                                 last_reported_step = step_key
                                 pct = round(min(100.0, (step_val / step_max) * 100.0), 1)
-                                label_prefix = (
-                                    "Refinado Hi-Res"
-                                    if nid == "11" and is_sdxl
-                                    else "Muestreando"
-                                )
+                                label_prefix = self._step_label_prefix(nid, is_sdxl=is_sdxl)
                                 await _emit_progress(
                                     progress_callback,
                                     PipelineProgressEvent(

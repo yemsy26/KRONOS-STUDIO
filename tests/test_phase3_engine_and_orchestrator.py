@@ -542,3 +542,84 @@ async def test_orchestrator_selective_t2i_history_prevents_scene_bleed(tmp_path:
     await orch.run_generation(chat_id=chat["id"], user_prompt="ahora hazlo de noche bajo lluvia")
     assert len(llm.received_messages[-1]) > 2
 
+
+def test_workflow_builder_splices_face_hand_detailer_and_surgical_enhance_fix() -> None:
+    builder = FluxKontextWorkflowBuilder(Settings())
+
+    # 1. SDXL Hi-Res + Face+Hands Detailer chains after Hi-Res VAEDecode ("12") -> "21" -> "23" -> SaveImage ("7")
+    sdxl_hires_plan = PromptPlan(
+        mode="t2i",
+        profile_id="realism",
+        image_engine="sdxl_checkpoint",
+        checkpoint_name="unrealvisionXLPhotoreal_cinematicEdition.safetensors",
+        positive_prompt="Full-body editorial portrait on beach at golden hour.",
+        negative_prompt="blurry, deformed hands",
+        params=GenerationParams(
+            width=832,
+            height=1216,
+            steps=30,
+            guidance=5.5,
+            seed=42,
+            sampler_name="dpmpp_2m_sde_gpu",
+            scheduler="karras",
+            pag_scale=2.5,
+            hires_polish=True,
+            detailer_mode="face_hands",
+        ),
+        brain_provider="ollama",
+        brain_model="dolphin-mistral:7b",
+    )
+    wf_hires = builder.build_sdxl_t2i(plan=sdxl_hires_plan)
+    assert wf_hires["20"]["class_type"] == "UltralyticsDetectorProvider"
+    assert wf_hires["20"]["inputs"]["model_name"] == "bbox/face_yolov8m.pt"
+    assert wf_hires["21"]["class_type"] == "FaceDetailer"
+    assert wf_hires["21"]["inputs"]["image"] == ["12", 0]
+    assert wf_hires["22"]["inputs"]["model_name"] == "bbox/hand_yolov8s.pt"
+    assert wf_hires["23"]["inputs"]["image"] == ["21", 0]
+    assert wf_hires["7"]["inputs"]["images"] == ["23", 0]
+
+    # Graceful disable when runtime lacks Impact Pack
+    wf_fallback = builder.build_sdxl_t2i(plan=sdxl_hires_plan, enable_detailer=False)
+    assert "20" not in wf_fallback
+    assert "21" not in wf_fallback
+    assert wf_fallback["7"]["inputs"]["images"] == ["12", 0]
+
+    # 2. Surgical enhance_fix SDXL edit skips global KSampler ("7") and details directly over LoadImage ("2")
+    surgical_plan = PromptPlan(
+        mode="edit",
+        profile_id="enhance_fix",
+        image_engine="sdxl_checkpoint",
+        checkpoint_name="unrealvisionXLPhotoreal_cinematicEdition.safetensors",
+        positive_prompt="Sharp natural facial features and realistic eyes.",
+        negative_prompt="blurry, distorted eyes",
+        params=GenerationParams(
+            width=1024,
+            height=1024,
+            steps=20,
+            guidance=5.5,
+            seed=99,
+            sampler_name="dpmpp_2m",
+            scheduler="karras",
+            denoise=0.38,
+            detailer_mode="face",
+        ),
+        brain_provider="lmstudio",
+        brain_model="stub-vlm",
+    )
+    wf_surgical = builder.build_sdxl_img2img(plan=surgical_plan, comfy_input_image="ref.png")
+    assert "7" not in wf_surgical  # No global KSampler re-encoding whole background
+    assert wf_surgical["21"]["class_type"] == "FaceDetailer"
+    assert wf_surgical["21"]["inputs"]["image"] == ["2", 0]
+    assert wf_surgical["9"]["inputs"]["images"] == ["21", 0]
+
+    # 3. FLUX Edit + FaceDetailer uses dedicated non-ReferenceLatent FluxGuidance ("19") and cfg=1.0
+    flux_edit_plan = _sample_plan("edit")
+    flux_edit_plan.params.detailer_mode = "face"
+    wf_flux = builder.build_edit(plan=flux_edit_plan, comfy_input_image="ref.png")
+    assert wf_flux["19"]["class_type"] == "FluxGuidance"
+    assert wf_flux["19"]["inputs"]["conditioning"] == ["7", 0]
+    assert wf_flux["21"]["inputs"]["positive"] == ["19", 0]
+    assert wf_flux["21"]["inputs"]["cfg"] == 1.0
+    assert wf_flux["13"]["inputs"]["images"] == ["21", 0]
+
+

@@ -11,6 +11,8 @@ import type {
   BrainProvider,
   ChatSummary,
   ChatThread,
+  DetailerCapabilities,
+  DetailerMode,
   GenerationParamsOverride,
   GenerationProfile,
   ImageEngineId,
@@ -25,6 +27,17 @@ import type {
 const STORAGE_KEY_ENGINE = "kronos_image_engine";
 const STORAGE_KEY_CHECKPOINT = "kronos_sdxl_checkpoint";
 const STORAGE_KEY_PRESET = "kronos_quality_preset";
+const STORAGE_KEY_DETAILER = "kronos_detailer_mode";
+
+function readStoredDetailer(): DetailerMode {
+  try {
+    const val = window.localStorage.getItem(STORAGE_KEY_DETAILER);
+    if (val === "auto" || val === "off" || val === "face" || val === "face_hands") return val;
+    return "auto";
+  } catch {
+    return "auto";
+  }
+}
 
 function readStoredEngine(): ImageEngineId {
   try {
@@ -64,6 +77,7 @@ export function App() {
   const [modelsData, setModelsData] = useState<ModelsResponse | null>(null);
   const [profiles, setProfiles] = useState<GenerationProfile[]>([]);
   const [imageEngines, setImageEngines] = useState<ImageEngineOption[]>([]);
+  const [detailerCaps, setDetailerCaps] = useState<DetailerCapabilities | null>(null);
 
   // Composer state synced to active chat + persisted studio preferences
   const [provider, setProvider] = useState<BrainProvider>("lmstudio");
@@ -72,6 +86,7 @@ export function App() {
   const [imageEngine, setImageEngine] = useState<ImageEngineId>(readStoredEngine);
   const [checkpointName, setCheckpointName] = useState<string>(readStoredCheckpoint);
   const [qualityPreset, setQualityPreset] = useState<QualityPresetId>(readStoredPreset);
+  const [detailerMode, setDetailerMode] = useState<DetailerMode>(readStoredDetailer);
   const [prompt, setPrompt] = useState("");
   const [attachedAsset, setAttachedAsset] = useState<AssetRecord | null>(null);
   const [paramsOverride, setParamsOverride] = useState<GenerationParamsOverride>({});
@@ -117,6 +132,7 @@ export function App() {
     setModelsData(models);
     setProfiles(profData.profiles);
     setImageEngines(profData.imageEngines);
+    setDetailerCaps(profData.detailer);
     const sdxlInfo = profData.imageEngines.find((e) => e.id === "sdxl_checkpoint");
     if (sdxlInfo && !sdxlInfo.available) {
       setImageEngine("flux_kontext");
@@ -243,18 +259,19 @@ export function App() {
     };
   }, [attachJobStream, loadChats, loadThread, refreshSystem, showNotice]);
 
-  // Persist engine, checkpoint, and quality preset across reloads
+  // Persist engine, checkpoint, quality preset, and detailer mode across reloads
   useEffect(() => {
     try {
       window.localStorage.setItem(STORAGE_KEY_ENGINE, imageEngine);
       window.localStorage.setItem(STORAGE_KEY_PRESET, qualityPreset);
+      window.localStorage.setItem(STORAGE_KEY_DETAILER, detailerMode);
       if (checkpointName) {
         window.localStorage.setItem(STORAGE_KEY_CHECKPOINT, checkpointName);
       }
     } catch {
       // ignore storage quota / private mode failures
     }
-  }, [imageEngine, qualityPreset, checkpointName]);
+  }, [imageEngine, qualityPreset, checkpointName, detailerMode]);
 
   // Live hardware telemetry polling (every 3s)
   useEffect(() => {
@@ -377,6 +394,10 @@ export function App() {
     const currentAsset = attachedAsset;
 
     try {
+      const mergedParams: GenerationParamsOverride = {
+        ...paramsOverride,
+        ...(detailerCaps?.available ? { detailer_mode: detailerMode } : {}),
+      };
       const job = await api.startGeneration(activeChatId, {
         prompt: currentPrompt,
         brain_provider: provider,
@@ -386,7 +407,7 @@ export function App() {
         checkpoint_name: imageEngine === "sdxl_checkpoint" ? checkpointName || null : null,
         quality_preset: qualityPreset,
         input_asset_id: currentAsset?.id ?? null,
-        params: Object.keys(paramsOverride).length > 0 ? paramsOverride : undefined,
+        params: Object.keys(mergedParams).length > 0 ? mergedParams : undefined,
       });
       setPrompt("");
       setAttachedAsset(null);
@@ -528,6 +549,8 @@ export function App() {
           checkpointName={checkpointName}
           imageEngines={imageEngines}
           qualityPreset={qualityPreset}
+          detailerMode={detailerMode}
+          detailerCapabilities={detailerCaps}
           lmstudioModels={modelsData?.lmstudio ?? []}
           ollamaModels={modelsData?.ollama ?? []}
           profiles={profiles}
@@ -542,6 +565,7 @@ export function App() {
           onImageEngineChange={setImageEngine}
           onCheckpointChange={setCheckpointName}
           onQualityPresetChange={setQualityPreset}
+          onDetailerModeChange={setDetailerMode}
           onParamsChange={setParamsOverride}
           onFileSelected={(f) => void handleFileUpload(f)}
           onRemoveAttachment={() => setAttachedAsset(null)}

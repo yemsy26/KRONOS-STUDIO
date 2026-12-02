@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.config import Settings, get_settings
-from backend.llm.base import PromptPlan
+from backend.llm.base import DetailerMode, PromptPlan
 
 
 class WorkflowValidationError(ValueError):
@@ -42,6 +42,7 @@ class FluxKontextWorkflowBuilder:
         *,
         plan: PromptPlan,
         filename_prefix: str = "kronos_t2i",
+        enable_detailer: bool = True,
     ) -> dict[str, Any]:
         """Build a deterministic FLUX.1 Kontext Dev Text-to-Image graph with ModelSamplingFlux."""
         wf = self._load_template(self._t2i_path)
@@ -71,17 +72,31 @@ class FluxKontextWorkflowBuilder:
 
         wf["10"]["inputs"]["filename_prefix"] = filename_prefix
 
-        self.validate_graph(
-            wf,
-            required_classes={
-                "UnetLoaderGGUF",
-                "ModelSamplingFlux",
-                "DualCLIPLoaderGGUF",
-                "FluxGuidance",
-                "KSampler",
-                "SaveImage",
-            },
-        )
+        required = {
+            "UnetLoaderGGUF",
+            "ModelSamplingFlux",
+            "DualCLIPLoaderGGUF",
+            "FluxGuidance",
+            "KSampler",
+            "SaveImage",
+        }
+        if enable_detailer and plan.params.detailer_mode != "off":
+            self._splice_detailer(
+                wf=wf,
+                plan=plan,
+                engine="flux",
+                image_ref=["9", 0],
+                model_ref=["11", 0],
+                clip_ref=["2", 0],
+                vae_ref=["3", 0],
+                positive_ref=["6", 0],
+                negative_ref=["5", 0],
+                save_node_id="10",
+                detailer_mode=plan.params.detailer_mode,
+            )
+            required.update({"UltralyticsDetectorProvider", "FaceDetailer"})
+
+        self.validate_graph(wf, required_classes=required)
         return wf
 
     def build_edit(
@@ -90,6 +105,7 @@ class FluxKontextWorkflowBuilder:
         plan: PromptPlan,
         comfy_input_image: str,
         filename_prefix: str = "kronos_edit",
+        enable_detailer: bool = True,
     ) -> dict[str, Any]:
         """Build a deterministic FLUX.1 Kontext Dev Edit graph with ReferenceLatent & ModelSamplingFlux."""
         if not comfy_input_image.strip():
@@ -119,20 +135,43 @@ class FluxKontextWorkflowBuilder:
 
         wf["13"]["inputs"]["filename_prefix"] = filename_prefix
 
-        self.validate_graph(
-            wf,
-            required_classes={
-                "UnetLoaderGGUF",
-                "ModelSamplingFlux",
-                "DualCLIPLoaderGGUF",
-                "LoadImage",
-                "FluxKontextImageScale",
-                "ReferenceLatent",
-                "FluxGuidance",
-                "KSampler",
-                "SaveImage",
-            },
-        )
+        required = {
+            "UnetLoaderGGUF",
+            "ModelSamplingFlux",
+            "DualCLIPLoaderGGUF",
+            "LoadImage",
+            "FluxKontextImageScale",
+            "ReferenceLatent",
+            "FluxGuidance",
+            "KSampler",
+            "SaveImage",
+        }
+        if enable_detailer and plan.params.detailer_mode != "off":
+            # Use clean non-ReferenceLatent FluxGuidance for local crop detailing
+            wf["19"] = {
+                "class_type": "FluxGuidance",
+                "inputs": {
+                    "conditioning": ["7", 0],
+                    "guidance": 3.0,
+                },
+                "_meta": {"title": "FLUX Guidance (Detailer Crop)"},
+            }
+            self._splice_detailer(
+                wf=wf,
+                plan=plan,
+                engine="flux",
+                image_ref=["12", 0],
+                model_ref=["14", 0],
+                clip_ref=["2", 0],
+                vae_ref=["3", 0],
+                positive_ref=["19", 0],
+                negative_ref=["8", 0],
+                save_node_id="13",
+                detailer_mode=plan.params.detailer_mode,
+            )
+            required.update({"UltralyticsDetectorProvider", "FaceDetailer"})
+
+        self.validate_graph(wf, required_classes=required)
         return wf
 
     def build_sdxl_t2i(
@@ -141,8 +180,9 @@ class FluxKontextWorkflowBuilder:
         plan: PromptPlan,
         checkpoint_name: str | None = None,
         filename_prefix: str = "kronos_sdxl_t2i",
+        enable_detailer: bool = True,
     ) -> dict[str, Any]:
-        """Build a deterministic SDXL T2I graph (optional PAG in balanced, 2-pass Hi-Res in quality)."""
+        """Build a deterministic SDXL T2I graph (optional PAG, Hi-Res Polish, and Face/Hand Detailer)."""
         ckpt = (checkpoint_name or plan.checkpoint_name or self.settings.sdxl_default_checkpoint).strip()
         if not ckpt:
             raise WorkflowValidationError("`checkpoint_name` is required for SDXL T2I workflow.")
@@ -175,20 +215,33 @@ class FluxKontextWorkflowBuilder:
             wf["11"]["inputs"]["denoise"] = 0.35
 
             wf["7"]["inputs"]["filename_prefix"] = filename_prefix
-            self.validate_graph(
-                wf,
-                required_classes={
-                    "CheckpointLoaderSimple",
-                    "PerturbedAttentionGuidance",
-                    "CLIPTextEncode",
-                    "EmptyLatentImage",
-                    "ImageScaleBy",
-                    "VAEEncode",
-                    "KSampler",
-                    "VAEDecode",
-                    "SaveImage",
-                },
-            )
+            required = {
+                "CheckpointLoaderSimple",
+                "PerturbedAttentionGuidance",
+                "CLIPTextEncode",
+                "EmptyLatentImage",
+                "ImageScaleBy",
+                "VAEEncode",
+                "KSampler",
+                "VAEDecode",
+                "SaveImage",
+            }
+            if enable_detailer and plan.params.detailer_mode != "off":
+                self._splice_detailer(
+                    wf=wf,
+                    plan=plan,
+                    engine="sdxl",
+                    image_ref=["12", 0],
+                    model_ref=["1", 0],
+                    clip_ref=["1", 1],
+                    vae_ref=["1", 2],
+                    positive_ref=["2", 0],
+                    negative_ref=["3", 0],
+                    save_node_id="7",
+                    detailer_mode=plan.params.detailer_mode,
+                )
+                required.update({"UltralyticsDetectorProvider", "FaceDetailer"})
+            self.validate_graph(wf, required_classes=required)
             return wf
 
         wf = self._load_template(self._sdxl_t2i_path)
@@ -231,6 +284,21 @@ class FluxKontextWorkflowBuilder:
         }
         if float(plan.params.pag_scale) > 0:
             required.add("PerturbedAttentionGuidance")
+        if enable_detailer and plan.params.detailer_mode != "off":
+            self._splice_detailer(
+                wf=wf,
+                plan=plan,
+                engine="sdxl",
+                image_ref=["6", 0],
+                model_ref=["1", 0],
+                clip_ref=["1", 1],
+                vae_ref=["1", 2],
+                positive_ref=["2", 0],
+                negative_ref=["3", 0],
+                save_node_id="7",
+                detailer_mode=plan.params.detailer_mode,
+            )
+            required.update({"UltralyticsDetectorProvider", "FaceDetailer"})
         self.validate_graph(wf, required_classes=required)
         return wf
 
@@ -241,8 +309,9 @@ class FluxKontextWorkflowBuilder:
         comfy_input_image: str,
         checkpoint_name: str | None = None,
         filename_prefix: str = "kronos_sdxl_edit",
+        enable_detailer: bool = True,
     ) -> dict[str, Any]:
-        """Build a deterministic SDXL Img2Img graph with real CFG, negative prompt, and optional PAG."""
+        """Build a deterministic SDXL Img2Img or surgical enhance_fix Detailer graph."""
         if not comfy_input_image.strip():
             raise WorkflowValidationError("`comfy_input_image` is required for SDXL Img2Img workflow.")
         ckpt = (checkpoint_name or plan.checkpoint_name or self.settings.sdxl_default_checkpoint).strip()
@@ -254,6 +323,42 @@ class FluxKontextWorkflowBuilder:
         wf["2"]["inputs"]["image"] = comfy_input_image
         wf["5"]["inputs"]["text"] = plan.positive_prompt
         wf["6"]["inputs"]["text"] = plan.negative_prompt
+        wf["9"]["inputs"]["filename_prefix"] = filename_prefix
+
+        # Surgical enhance_fix mode: refine ONLY detected faces/hands directly over LoadImage
+        # so 100% of background, clothing, lighting, and pose remain untouched.
+        if (
+            enable_detailer
+            and plan.profile_id == "enhance_fix"
+            and plan.params.detailer_mode in ("face", "face_hands")
+        ):
+            for unused_id in ("3", "4", "7", "8"):
+                wf.pop(unused_id, None)
+            self._splice_detailer(
+                wf=wf,
+                plan=plan,
+                engine="sdxl",
+                image_ref=["2", 0],
+                model_ref=["1", 0],
+                clip_ref=["1", 1],
+                vae_ref=["1", 2],
+                positive_ref=["5", 0],
+                negative_ref=["6", 0],
+                save_node_id="9",
+                detailer_mode=plan.params.detailer_mode,
+            )
+            self.validate_graph(
+                wf,
+                required_classes={
+                    "CheckpointLoaderSimple",
+                    "LoadImage",
+                    "CLIPTextEncode",
+                    "UltralyticsDetectorProvider",
+                    "FaceDetailer",
+                    "SaveImage",
+                },
+            )
+            return wf
 
         if float(plan.params.pag_scale) > 0:
             wf["10"] = {
@@ -273,22 +378,149 @@ class FluxKontextWorkflowBuilder:
         wf["7"]["inputs"]["scheduler"] = plan.params.scheduler
         wf["7"]["inputs"]["denoise"] = float(plan.params.denoise)
 
-        wf["9"]["inputs"]["filename_prefix"] = filename_prefix
+        required = {
+            "CheckpointLoaderSimple",
+            "LoadImage",
+            "ImageScaleToTotalPixels",
+            "VAEEncode",
+            "CLIPTextEncode",
+            "KSampler",
+            "VAEDecode",
+            "SaveImage",
+        }
+        if enable_detailer and plan.params.detailer_mode != "off":
+            self._splice_detailer(
+                wf=wf,
+                plan=plan,
+                engine="sdxl",
+                image_ref=["8", 0],
+                model_ref=["1", 0],
+                clip_ref=["1", 1],
+                vae_ref=["1", 2],
+                positive_ref=["5", 0],
+                negative_ref=["6", 0],
+                save_node_id="9",
+                detailer_mode=plan.params.detailer_mode,
+            )
+            required.update({"UltralyticsDetectorProvider", "FaceDetailer"})
 
-        self.validate_graph(
-            wf,
-            required_classes={
-                "CheckpointLoaderSimple",
-                "LoadImage",
-                "ImageScaleToTotalPixels",
-                "VAEEncode",
-                "CLIPTextEncode",
-                "KSampler",
-                "VAEDecode",
-                "SaveImage",
-            },
-        )
+        self.validate_graph(wf, required_classes=required)
         return wf
+
+    def _splice_detailer(
+        self,
+        *,
+        wf: dict[str, Any],
+        plan: PromptPlan,
+        engine: str,
+        image_ref: list[Any],
+        model_ref: list[Any],
+        clip_ref: list[Any],
+        vae_ref: list[Any],
+        positive_ref: list[Any],
+        negative_ref: list[Any],
+        save_node_id: str,
+        detailer_mode: DetailerMode,
+    ) -> None:
+        """Chain Impact Pack BBOX FaceDetailer (face and optional hands) before SaveImage."""
+        is_flux = engine == "flux"
+        base_seed = int(plan.params.seed)
+        sampler_name = "euler" if is_flux else "dpmpp_2m"
+        scheduler = "beta" if is_flux else "karras"
+        cfg_val = 1.0 if is_flux else round(max(4.5, float(plan.params.guidance) - 0.5), 2)
+
+        def _make_detailer_node(
+            *,
+            src_image: list[Any],
+            detector_id: str,
+            guide_size: int,
+            steps: int,
+            denoise: float,
+            seed_offset: int,
+            bbox_threshold: float,
+            bbox_dilation: int,
+            bbox_crop_factor: float,
+            title: str,
+        ) -> dict[str, Any]:
+            return {
+                "class_type": "FaceDetailer",
+                "inputs": {
+                    "image": src_image,
+                    "model": model_ref,
+                    "clip": clip_ref,
+                    "vae": vae_ref,
+                    "guide_size": float(guide_size),
+                    "guide_size_for": True,
+                    "max_size": 1024.0,
+                    "seed": base_seed + seed_offset,
+                    "steps": steps,
+                    "cfg": cfg_val,
+                    "sampler_name": sampler_name,
+                    "scheduler": scheduler,
+                    "positive": positive_ref,
+                    "negative": negative_ref,
+                    "denoise": denoise,
+                    "feather": 20,
+                    "noise_mask": True,
+                    "force_inpaint": True,
+                    "bbox_threshold": bbox_threshold,
+                    "bbox_dilation": bbox_dilation,
+                    "bbox_crop_factor": bbox_crop_factor,
+                    "sam_detection_hint": "center-1",
+                    "sam_dilation": 0,
+                    "sam_threshold": 0.93,
+                    "sam_bbox_expansion": 0,
+                    "sam_mask_hint_threshold": 0.7,
+                    "sam_mask_hint_use_negative": "False",
+                    "drop_size": 10,
+                    "bbox_detector": [detector_id, 0],
+                    "wildcard": "",
+                    "cycle": 1,
+                    "noise_mask_feather": 20,
+                },
+                "_meta": {"title": title},
+            }
+
+        wf["20"] = {
+            "class_type": "UltralyticsDetectorProvider",
+            "inputs": {"model_name": self.settings.detailer_face_model},
+            "_meta": {"title": "YOLO Face Detector"},
+        }
+        wf["21"] = _make_detailer_node(
+            src_image=image_ref,
+            detector_id="20",
+            guide_size=640 if is_flux else 768,
+            steps=10 if is_flux else 12,
+            denoise=0.35 if is_flux else 0.38,
+            seed_offset=101,
+            bbox_threshold=0.5,
+            bbox_dilation=16,
+            bbox_crop_factor=2.5,
+            title="FaceDetailer (Rostro)",
+        )
+        final_image_ref: list[Any] = ["21", 0]
+
+        if detailer_mode == "face_hands":
+            wf["22"] = {
+                "class_type": "UltralyticsDetectorProvider",
+                "inputs": {"model_name": self.settings.detailer_hand_model},
+                "_meta": {"title": "YOLO Hand Detector"},
+            }
+            wf["23"] = _make_detailer_node(
+                src_image=["21", 0],
+                detector_id="22",
+                guide_size=512 if is_flux else 576,
+                steps=10 if is_flux else 12,
+                denoise=0.35,
+                seed_offset=202,
+                bbox_threshold=0.45,
+                bbox_dilation=20,
+                bbox_crop_factor=2.2,
+                title="FaceDetailer (Manos)",
+            )
+            final_image_ref = ["23", 0]
+
+        wf[save_node_id]["inputs"]["images"] = final_image_ref
 
     @staticmethod
     def validate_graph(workflow: dict[str, Any], *, required_classes: set[str]) -> None:

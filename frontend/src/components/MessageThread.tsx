@@ -253,6 +253,8 @@ function AssistantGenerationCard({
   const qualityPreset = gen?.params?.quality_preset;
   const pagScale = typeof gen?.params?.pag_scale === "number" ? gen.params.pag_scale : 0;
   const hiresPolish = Boolean(gen?.params?.hires_polish);
+  const detailerMode =
+    typeof gen?.params?.detailer_mode === "string" ? gen.params.detailer_mode : "off";
   const denoise = typeof gen?.params?.denoise === "number" ? gen.params.denoise : null;
   const isSdxl =
     gen?.engine_name === "comfyui_sdxl" || gen?.params?.image_engine === "sdxl_checkpoint";
@@ -504,6 +506,11 @@ function AssistantGenerationCard({
             {hiresPolish && (
               <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-emerald-300">
                 Hi-Res 1.25×
+              </span>
+            )}
+            {detailerMode !== "off" && (
+              <span className="rounded bg-violet-500/15 px-2 py-0.5 font-mono text-violet-300">
+                {detailerMode === "face_hands" ? "Face+Hands Detailer" : "FaceDetailer"}
               </span>
             )}
             {gen.mode === "edit" && denoise !== null && (

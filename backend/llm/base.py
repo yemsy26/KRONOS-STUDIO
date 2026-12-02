@@ -65,6 +65,7 @@ class LLMResponse(BaseModel):
 
 
 ImageEngineId = Literal["flux_kontext", "sdxl_checkpoint"]
+DetailerMode = Literal["off", "face", "face_hands"]
 
 
 class GenerationParams(BaseModel):
@@ -78,6 +79,7 @@ class GenerationParams(BaseModel):
     denoise: float = Field(default=1.0, ge=0.1, le=1.0)
     pag_scale: float = Field(default=0.0, ge=0.0, le=10.0)
     hires_polish: bool = False
+    detailer_mode: DetailerMode = "off"
 
     @field_validator("width", "height", mode="before")
     @classmethod

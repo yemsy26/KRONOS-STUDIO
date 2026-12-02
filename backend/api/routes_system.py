@@ -133,6 +133,7 @@ async def get_profiles(container: ContainerDep) -> dict[str, Any]:
         "profiles": [p.model_dump() for p in list_profiles()],
         "quality_presets": [q.model_dump() for q in list_quality_presets()],
         "image_engines": image_engines,
+        "detailer": container.settings.detect_local_detailer_models(),
     }
 
 

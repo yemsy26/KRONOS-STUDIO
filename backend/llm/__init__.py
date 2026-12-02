@@ -3,6 +3,7 @@
 from backend.llm.base import (
     BaseLLMClient,
     ChatMessageInput,
+    DetailerMode,
     GenerationParams,
     ImageEngineId,
     LLMError,
@@ -27,6 +28,7 @@ from backend.llm.prompt_translator import (
 __all__ = [
     "BaseLLMClient",
     "ChatMessageInput",
+    "DetailerMode",
     "GenerationParams",
     "ImageEngineId",
     "LLMError",

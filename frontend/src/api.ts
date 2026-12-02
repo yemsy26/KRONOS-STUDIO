@@ -4,6 +4,7 @@ import type {
   BrainProvider,
   ChatSummary,
   ChatThread,
+  DetailerCapabilities,
   GenerationParamsOverride,
   GenerationProfile,
   ImageEngineId,
@@ -40,16 +41,19 @@ export const api = {
     profiles: GenerationProfile[];
     qualityPresets: QualityPreset[];
     imageEngines: ImageEngineOption[];
+    detailer: DetailerCapabilities | null;
   }> => {
     const data = await requestJson<{
       profiles: GenerationProfile[];
       quality_presets?: QualityPreset[];
       image_engines?: ImageEngineOption[];
+      detailer?: DetailerCapabilities;
     }>("/api/system/profiles");
     return {
       profiles: data.profiles,
       qualityPresets: data.quality_presets ?? [],
       imageEngines: data.image_engines ?? [],
+      detailer: data.detailer ?? null,
     };
   },
   freeVram: () =>
