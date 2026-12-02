@@ -183,8 +183,9 @@ SDXL_DEFAULT_CHECKPOINT=tu_checkpoint_sdxl.safetensors
   - **`Estándar` (`balanced`):** FLUX `20p` (`euler/beta`) · SDXL `26p` (`dpmpp_2m_sde_gpu/karras` + `PAG 2.0`).
   - **`Máxima` (`quality`):** FLUX `26p` (`euler/beta`) · SDXL `30p` + `PAG 2.5` + **Hi-Res Polish `1.25×`** (`10p` extra `denoise=0.35`).
 - **Edición quirúrgica con máscara (`Pintar máscara`):** al adjuntar una imagen puedes pintar con pincel únicamente la zona a cambiar (pies, manos, ropa u objeto). KRONOS usa `DifferentialDiffusion` + `ImageCropByMaskAndResize` + `ImageUncropByMask` para regenerar solo esa zona a 1024 px manteniendo rostro, cuerpo y fondo **100% intactos píxel a píxel**.
-- **Selector `Detalle` (`Off | Rostro | Rostro+Manos`):** aparece automáticamente cuando `Impact-Pack` y los modelos YOLO están instalados. Viene en **`Off` por defecto en todos los presets** (`0 ms` de impacto en `Ágil`, `Estándar`, `Máxima` y `FLUX`), y se activa al seleccionarlo en el conmutador o automáticamente en modo edición con el perfil **`Corregir / Mejorar`** (con prompts CLIP dedicados por región para rostro y manos).
-- **Panel de diagnóstico y control de memoria:** cada respuesta muestra prompt positivo/negativo exacto enviado a ComfyUI, insignias de receta (`PAG`, `Hi-Res 1.25×`, `FaceDetailer`, `Seed` reutilizable), barras de tiempo por etapa y el botón superior **`Liberar VRAM`** para descargar todos los modelos en reposo.
+- **Pre-traductor tolerante a errores en español (2 etapas):** limpia errores de escritura rápida en español (normalizador determinista + corrector contextual en caliente sin VRAM extra) antes de enrutar perfil/postura y traducir al inglés, mostrando la **`Intención interpretada (ES)`** en el diagnóstico.
+- **Modo `Auto` vs `Manual` (refinado de rostro, manos y pies):** el conmutador **`Auto | Manual`** (persistido en `localStorage`) mantiene el panel limpio ocultando ajustes manuales mientras **`Auto`** decide automáticamente perfil, encuadre, `Face/Hand Detailer` (cuando corresponde, omitiendo pasos extra en escenas sin personas o en `Ágil`) y guardas anatómicas + `denoise` para pies/manos; al cambiar a **`Manual`** despliega todos los perfiles, `Off | Rostro | Rostro+Manos` y `Parámetros`.
+- **Panel de diagnóstico y control de memoria:** cada respuesta muestra la intención interpretada en español, prompt positivo/negativo exacto enviado a ComfyUI, insignias de receta (`PAG`, `Hi-Res 1.25×`, `Refinado Auto`, `Guardas Pies/Dedos`, `Seed` reutilizable), barras de tiempo por etapa y el botón superior **`Liberar VRAM`** para descargar todos los modelos en reposo.
 
 ---
 
@@ -204,7 +205,7 @@ KRONOS STUDIO/
 │   └── src/                 # UI React 19 + TypeScript + Tailwind CSS v4
 ├── workflows/
 │   └── image/               # Plantillas JSON deterministas (FLUX y SDXL)
-├── tests/                   # Suite pytest (28 tests offline + 3 live)
+├── tests/                   # Suite pytest (33 tests offline + 3 live)
 ├── docs/
 │   ├── ARCHITECTURE.md      # Detalle interno de pipeline, DB y VRAM
 │   └── MODELS_SETUP.md      # Guía exacta de modelos, nodos y rutas

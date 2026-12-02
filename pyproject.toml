@@ -1,6 +1,6 @@
 [project]
 name = "kronos-studio"
-version = "1.0.0"
+version = "1.1.0"
 description = "Local AI image generation and editing studio backed by LM Studio, Ollama, and ComfyUI (FLUX.1 Kontext Dev & SDXL)."
 readme = "README.md"
 license = { text = "Apache-2.0" }
