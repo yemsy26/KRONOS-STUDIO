@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   Brain,
+  Brush,
   Cpu,
   Eye,
   Gauge,
@@ -69,6 +70,7 @@ interface ComposerProps {
   ollamaModels: LLMModelInfo[];
   profiles: GenerationProfile[];
   attachedAsset: AssetRecord | null;
+  maskAsset: AssetRecord | null;
   paramsOverride: GenerationParamsOverride;
   isUploading: boolean;
   isGenerating: boolean;
@@ -83,6 +85,8 @@ interface ComposerProps {
   onParamsChange: (next: GenerationParamsOverride) => void;
   onFileSelected: (file: File) => void;
   onRemoveAttachment: () => void;
+  onOpenMaskEditor: () => void;
+  onClearMask: () => void;
   onSubmit: () => void;
 }
 
@@ -101,6 +105,7 @@ export function Composer({
   ollamaModels,
   profiles,
   attachedAsset,
+  maskAsset,
   paramsOverride,
   isUploading,
   isGenerating,
@@ -115,6 +120,8 @@ export function Composer({
   onParamsChange,
   onFileSelected,
   onRemoveAttachment,
+  onOpenMaskEditor,
+  onClearMask,
   onSubmit,
 }: ComposerProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -300,6 +307,19 @@ export function Composer({
               <Sparkles className="h-3 w-3 text-amber-400/80" />
               Perfil:
             </span>
+            <button
+              type="button"
+              disabled={isGenerating}
+              onClick={() => onProfileChange("auto")}
+              title="Auto: detecta el perfil ideal según tu mandato y evita conflictos entre creación y edición"
+              className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                profileId === "auto"
+                  ? "border-emerald-400/60 bg-emerald-500/15 text-emerald-200"
+                  : "border-slate-800 bg-[#090b10] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+              }`}
+            >
+              Auto
+            </button>
             {profiles.map((prof) => {
               const active = prof.id === profileId;
               return (
@@ -481,10 +501,22 @@ export function Composer({
                   className="h-11 w-11 rounded-lg object-cover ring-1 ring-amber-500/40"
                 />
                 <div className="text-xs">
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-semibold text-amber-200">Modo Edición / Transformación</span>
-                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
-                      {imageEngine === "sdxl_checkpoint" ? "SDXL Img2Img" : "ReferenceLatent"}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-semibold text-amber-200">
+                      {maskAsset ? "Inpainting Local (Máscara activa)" : "Modo Edición / Transformación"}
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] ${
+                        maskAsset
+                          ? "bg-rose-500/20 text-rose-200"
+                          : "bg-amber-500/20 text-amber-300"
+                      }`}
+                    >
+                      {maskAsset
+                        ? "DifferentialDiffusion · Fondo 100% bloqueado"
+                        : imageEngine === "sdxl_checkpoint"
+                          ? "SDXL Img2Img"
+                          : "ReferenceLatent"}
                     </span>
                   </div>
                   <p className="mt-0.5 text-[11px] text-slate-400">
@@ -495,14 +527,41 @@ export function Composer({
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={onRemoveAttachment}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-                title="Quitar imagen adjunta"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={isGenerating || isUploading}
+                  onClick={onOpenMaskEditor}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                    maskAsset
+                      ? "border-rose-400/50 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
+                      : "border-amber-400/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                  }`}
+                  title="Pinta con pincel solo la zona a editar (pies, manos, ropa) manteniendo rostro y fondo intactos"
+                >
+                  <Brush className="h-3 w-3" />
+                  {maskAsset ? "Editar máscara" : "Pintar máscara"}
+                </button>
+                {maskAsset && (
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={onClearMask}
+                    className="rounded-lg border border-slate-700 bg-slate-800/70 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                    title="Quitar máscara local"
+                  >
+                    Quitar
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onRemoveAttachment}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                  title="Quitar imagen adjunta"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
 
             {selectedModelMeta && !selectedModelMeta.supports_vision && (

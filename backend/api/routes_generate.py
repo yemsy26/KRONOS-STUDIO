@@ -7,13 +7,13 @@ import json
 from collections.abc import AsyncIterator
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from backend.api.deps import ContainerDep
 from backend.core.profiles import PROFILES
-from backend.llm import ImageEngineId
+from backend.llm import AUTO_PROFILE_ID, ImageEngineId
 
 router = APIRouter(tags=["generation"])
 
@@ -39,6 +39,7 @@ class GenerateRequest(BaseModel):
     checkpoint_name: str | None = None
     quality_preset: Literal["fast", "balanced", "quality"] | None = "fast"
     input_asset_id: str | None = None
+    mask_asset_id: str | None = None
     params: GenerateParamsInput | None = None
 
 
@@ -47,8 +48,9 @@ async def upload_reference_image(
     chat_id: str,
     file: Annotated[UploadFile, File(...)],
     container: ContainerDep,
+    role: Annotated[Literal["upload", "mask"], Query()] = "upload",
 ) -> dict[str, Any]:
-    """Upload a reference image for editing, style transfer, or correction."""
+    """Upload a reference image or local inpainting mask for editing/correction."""
     if not container.repo.get_chat(chat_id):
         raise HTTPException(status_code=404, detail="Chat no encontrado.")
 
@@ -60,7 +62,8 @@ async def upload_reference_image(
         asset = container.orchestrator.register_upload(
             chat_id=chat_id,
             content_bytes=content,
-            original_filename=file.filename or "upload.png",
+            original_filename=file.filename or ("mask.png" if role == "mask" else "upload.png"),
+            role=role,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -103,13 +106,20 @@ async def start_generation(
     if not chat:
         raise HTTPException(status_code=404, detail="Chat no encontrado.")
 
-    if payload.profile_id is not None and payload.profile_id not in PROFILES:
+    if payload.profile_id is not None and payload.profile_id != AUTO_PROFILE_ID and payload.profile_id not in PROFILES:
         raise HTTPException(status_code=422, detail=f"Perfil inválido: '{payload.profile_id}'.")
 
     if payload.input_asset_id:
         asset = container.repo.get_asset(payload.input_asset_id)
         if not asset or asset["chat_id"] != chat_id:
             raise HTTPException(status_code=422, detail="Imagen adjunta inválida para este chat.")
+
+    if payload.mask_asset_id:
+        if not payload.input_asset_id:
+            raise HTTPException(status_code=422, detail="La máscara requiere una imagen adjunta.")
+        mask_asset = container.repo.get_asset(payload.mask_asset_id)
+        if not mask_asset or mask_asset["chat_id"] != chat_id:
+            raise HTTPException(status_code=422, detail="Máscara inválida para este chat.")
 
     overrides = (
         payload.params.model_dump(exclude_none=True) if payload.params is not None else None
@@ -125,6 +135,7 @@ async def start_generation(
             image_engine=payload.image_engine,
             checkpoint_name=payload.checkpoint_name,
             input_asset_id=payload.input_asset_id,
+            mask_asset_id=payload.mask_asset_id,
             param_overrides=overrides,
             quality_preset=payload.quality_preset,
         )

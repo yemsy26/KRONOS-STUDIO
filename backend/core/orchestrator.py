@@ -23,6 +23,7 @@ from backend.image_engine.base import (
     ProgressCallback,
 )
 from backend.image_engine.comfyui_client import ComfyUIClient
+from backend.llm.agent_guard import AUTO_PROFILE_ID, resolve_auto_profile
 from backend.llm.base import BaseLLMClient, ImageEngineId
 from backend.llm.lmstudio_client import LMStudioClient
 from backend.llm.ollama_client import OllamaClient
@@ -143,8 +144,9 @@ class KronosOrchestrator:
         chat_id: str,
         content_bytes: bytes,
         original_filename: str,
+        role: Literal["upload", "mask"] = "upload",
     ) -> dict[str, Any]:
-        """Validate and persist an uploaded image inside `data/uploads/` and SQLite `assets`."""
+        """Validate and persist an uploaded image or mask inside `data/uploads/` and SQLite `assets`."""
         if not self.repo.get_chat(chat_id):
             raise ValueError(f"Chat '{chat_id}' not found.")
         if not content_bytes:
@@ -171,7 +173,7 @@ class KronosOrchestrator:
         return self.repo.create_asset(
             asset_id=asset_id,
             chat_id=chat_id,
-            role="upload",
+            role=role,
             asset_type="image",
             file_path=f"uploads/{dest_path.name}",
             original_filename=original_filename,
@@ -211,6 +213,7 @@ class KronosOrchestrator:
         image_engine: ImageEngineId = "flux_kontext",
         checkpoint_name: str | None = None,
         input_asset_id: str | None = None,
+        mask_asset_id: str | None = None,
         param_overrides: dict[str, Any] | None = None,
         quality_preset: str | None = None,
         progress_callback: ProgressCallback | None = None,
@@ -227,10 +230,11 @@ class KronosOrchestrator:
                 model_id = self.settings.lmstudio_default_model
             else:
                 raise ValueError("Debes seleccionar un modelo de Ollama antes de generar.")
-        active_profile = profile_id or chat["profile_id"] or self.settings.default_profile_id
+        requested_profile = profile_id or chat["profile_id"] or self.settings.default_profile_id
 
         input_asset: dict[str, Any] | None = None
         input_image_path: Path | None = None
+        source_scene_prompt: str | None = None
         if input_asset_id:
             input_asset = self.repo.get_asset(input_asset_id)
             if not input_asset or input_asset["chat_id"] != chat_id:
@@ -238,13 +242,37 @@ class KronosOrchestrator:
             input_image_path = self.resolve_asset_path(input_asset)
             if not input_image_path.exists():
                 raise FileNotFoundError(f"Asset file missing on disk: {input_image_path}")
+            origin_gen = self.repo.get_asset_origin_generation(input_asset_id)
+            if origin_gen and origin_gen.get("positive_prompt"):
+                source_scene_prompt = str(origin_gen["positive_prompt"])
 
-        # Keep chat's last used brain/model/profile synced
+        mask_image_path: Path | None = None
+        if mask_asset_id:
+            if input_image_path is None:
+                raise ValueError("`mask_asset_id` requires an attached `input_asset_id`.")
+            mask_asset = self.repo.get_asset(mask_asset_id)
+            if not mask_asset or mask_asset["chat_id"] != chat_id:
+                raise ValueError(f"Mask asset '{mask_asset_id}' not found in chat '{chat_id}'.")
+            mask_image_path = self.resolve_asset_path(mask_asset)
+            if not mask_image_path.exists():
+                raise FileNotFoundError(f"Mask file missing on disk: {mask_image_path}")
+
+        active_profile = (
+            resolve_auto_profile(
+                user_prompt,
+                has_input_image=(input_image_path is not None),
+                has_mask=(mask_image_path is not None),
+            )
+            if requested_profile == AUTO_PROFILE_ID
+            else requested_profile
+        )
+
+        # Keep chat's last used brain/model/profile synced (preserve 'auto' selection on chat)
         self.repo.update_chat(
             chat_id,
             brain_provider=provider,
             brain_model=model_id,
-            profile_id=active_profile,
+            profile_id=requested_profile,
         )
 
         mode: Literal["t2i", "edit"] = "edit" if input_image_path is not None else "t2i"
@@ -387,6 +415,8 @@ class KronosOrchestrator:
                     image_engine=image_engine,
                     checkpoint_name=resolved_checkpoint,
                     input_image_path=input_image_path,
+                    has_mask=(mask_image_path is not None),
+                    source_scene_prompt=source_scene_prompt,
                     chat_history=prior_messages,
                     param_overrides=param_overrides,
                     quality_preset=quality_preset,
@@ -468,6 +498,7 @@ class KronosOrchestrator:
                     generation_id=gen_id,
                     output_dir=self.settings.outputs_dir,
                     input_image_path=input_image_path,
+                    mask_image_path=mask_image_path,
                     progress_callback=forward_comfy_progress,
                 )
 
@@ -525,7 +556,11 @@ class KronosOrchestrator:
                 final_params["actual_width"] = exec_result.width
                 final_params["actual_height"] = exec_result.height
                 final_params["quality_preset"] = quality_preset or "fast"
-                final_params["image_engine"] = image_engine
+                final_params["image_engine"] = (
+                    "sdxl_checkpoint" if exec_result.engine_name == "comfyui_sdxl" else image_engine
+                )
+                final_params["masked_inpaint"] = mask_image_path is not None
+                final_params["requested_profile"] = requested_profile
                 final_params["comfy_prompt_id"] = exec_result.prompt_id
 
                 self.repo.update_generation(

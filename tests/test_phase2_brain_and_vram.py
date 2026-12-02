@@ -20,6 +20,7 @@ from backend.core.vram_manager import (
     VRAMManager,
 )
 from backend.llm import (
+    AUTO_PROFILE_ID,
     BaseLLMClient,
     ChatMessageInput,
     GenerationParams,
@@ -34,6 +35,8 @@ from backend.llm import (
     detect_posture,
     encode_image_for_vlm,
     extract_json_object,
+    normalize_user_prompt,
+    resolve_auto_profile,
     strip_thinking_tags,
     validate_english_visual_prompt,
 )
@@ -698,6 +701,91 @@ async def test_foot_and_hand_anatomy_repair_guards_and_denoise(tmp_path: Path) -
     assert plan_hand.params.detailer_mode == "face_hands"
     assert "five fingers" in plan_hand.positive_prompt.lower()
     assert "polydactyly" in plan_hand.negative_prompt.lower()
+
+
+async def test_agentic_guard_auto_profile_anti_duplicate_and_hallucination_repair(
+    tmp_path: Path,
+) -> None:
+    # 1. Typo normalization (prevents 'chiba' -> dog and 'otimo prime' omission)
+    norm_chica, notes_1 = normalize_user_prompt("chiba rusa blanca en una pisina")
+    assert norm_chica == "chica rusa blanca en una piscina"
+    assert len(notes_1) == 2
+
+    norm_prime, _ = normalize_user_prompt("tranforme otimo prime")
+    assert "Optimus Prime" in norm_prime
+
+    # 2. Auto profile router never routes T2I to edit-only profiles
+    assert resolve_auto_profile("tranforme otimo prime", has_input_image=False) == "realism"
+    assert resolve_auto_profile("personaje para niños estilo anime", has_input_image=False) == "anime"
+    assert resolve_auto_profile("pásala a estilo anime", has_input_image=True) == "real_to_anime"
+    assert resolve_auto_profile("corrige los dedos del pie", has_input_image=True) == "enhance_fix"
+    assert (
+        resolve_auto_profile("cambia el vestido a rojo", has_input_image=True, has_mask=True)
+        == "objects_apparel"
+    )
+
+    translator = PromptTranslator()
+
+    # 3. Single standing woman in SDXL auto-switches to vertical 832x1216 + solo + anti-duplicate negatives
+    fake_single = FakeLLMClient(
+        responses=[
+            (
+                '{"positive_prompt": "A young blonde woman standing beside a sunlit swimming pool, '
+                'authentic natural lighting and realistic skin texture.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Generando retrato.", "reasoning": "Sujeto único."}'
+            )
+        ]
+    )
+    plan_single = await translator.translate(
+        client=fake_single,
+        model_id="mock-8b",
+        user_prompt="mujer joven cuerpo delgado con pelo rubio en una pisina",
+        profile_id=AUTO_PROFILE_ID,
+        image_engine="sdxl_checkpoint",
+        quality_preset="fast",
+    )
+    assert plan_single.profile_id == "realism"
+    assert (plan_single.params.width, plan_single.params.height) == (832, 1216)
+    assert "solo" in plan_single.positive_prompt.lower()
+    assert "two people" in plan_single.negative_prompt.lower()
+    assert "2girls" in plan_single.negative_prompt.lower()
+
+    # 4. HallucinationGuard rejects GEN #2 style forest/ignored-edit hallucination and triggers repair
+    ref_img = tmp_path / "src.png"
+    Image.new("RGB", (512, 512), (90, 90, 90)).save(ref_img)
+    fake_halluc = FakeLLMClient(
+        responses=[
+            # Pass 1: reproduces exact GEN #2 failure (hallucinated forest + ignored edit)
+            (
+                '{"positive_prompt": "African-American woman stands barefoot on sunlit grass near forest edge, '
+                'golden hour backlighting.", "negative_prompt": "blurry", '
+                '"edit_instruction": "Enhance haze.", "assistant_reply": "Editando.", "reasoning": "Bad."}'
+            ),
+            # Pass 2 (repair): preserves computer room scene from SQLite Scene Memory + applies edit
+            (
+                '{"positive_prompt": "Solo young Asian woman standing nude inside the same computer room '
+                'preserving her exact face, pose, and desk monitors unchanged, natural indoor lighting.", '
+                '"negative_prompt": "clothing, blurry", "edit_instruction": "Remove clothing preserving room.", '
+                '"assistant_reply": "Aplicando edición.", "reasoning": "Preserva escena original."}'
+            ),
+        ],
+        supports_vision=False,
+    )
+    plan_repaired = await translator.translate(
+        client=fake_halluc,
+        model_id="mock-8b",
+        user_prompt="quitar la ropa dejarla desnuda",
+        profile_id=AUTO_PROFILE_ID,
+        image_engine="sdxl_checkpoint",
+        input_image_path=ref_img,
+        source_scene_prompt="Candid photograph of a young Asian woman standing inside a computer room.",
+        quality_preset="balanced",
+    )
+    assert len(fake_halluc.calls) == 2
+    assert "VERIFIED ORIGINAL IMAGE SCENE" in fake_halluc.calls[0][0].content
+    assert "computer room" in plan_repaired.positive_prompt.lower()
+    assert "forest" not in plan_repaired.positive_prompt.lower()
 
 
 async def _async_return(val: Any) -> Any:

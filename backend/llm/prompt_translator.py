@@ -19,6 +19,14 @@ from backend.core.profiles import (
     get_sdxl_recipe,
     resolve_preset_resolution,
 )
+from backend.llm.agent_guard import (
+    AUTO_PROFILE_ID,
+    SINGLE_SUBJECT_NEGATIVE_GUARDS,
+    PromptIntentSpec,
+    analyze_prompt_intent,
+    audit_prompt_hallucinations,
+    resolve_auto_profile,
+)
 from backend.llm.base import (
     BaseLLMClient,
     ChatMessageInput,
@@ -41,7 +49,9 @@ HAND_EDIT_CUES = (
     "fingers",
 )
 FOOT_ANATOMY_CUES = (
-    "pie",
+    "el pie",
+    "un pie",
+    "su pie",
     "pies",
     "dedo del pie",
     "dedos del pie",
@@ -410,42 +420,87 @@ class PromptTranslator:
         posture: PostureKind,
         target_width: int,
         target_height: int,
+        intent: PromptIntentSpec | None = None,
+        source_scene_prompt: str | None = None,
+        has_mask: bool = False,
     ) -> str:
         engine_label = (
             "SDXL photorealistic checkpoint (real CFG + active negative_prompt)"
             if image_engine == "sdxl_checkpoint"
             else "FLUX.1 Kontext Dev"
         )
-        mode_instructions = (
-            f"MODE: IMAGE EDIT / TRANSFORMATION ({engine_label}).\n"
-            "- Write `positive_prompt` as a direct, clear ENGLISH editing/scene instruction.\n"
-            "- Explicitly specify BOTH what must change AND what must stay strictly unchanged "
-            "(subject identity, pose, lighting, background, proportions).\n"
-            "- Populate `edit_instruction` with a concise 1-sentence ENGLISH summary of the exact edit.\n"
-            + (
-                "- An input image is attached. Inspect it carefully and reference real visible details "
-                "(hair, face, clothing, colors, background, visible defects).\n"
-                if has_vision
-                else "- CRITICAL (NO-VISION EDIT MODE): You CANNOT see the attached input image. "
-                "NEVER invent, guess, or hallucinate new outfits, hair colors, floors, rooms, or backgrounds "
-                "that the user did not mention! Reuse the original subject and setting from recent conversation "
-                "history when present, and write a strictly conservative edit description preserving the exact "
-                "subject, pose, lighting, and setting while fixing ONLY the user's requested area (for feet/toes "
-                "use 'five toes, natural foot anatomy'; for hands use 'five fingers, natural hand anatomy').\n"
+        if mode == "edit" and has_mask:
+            mode_instructions = (
+                f"MODE: MASKED LOCAL INPAINTING ({engine_label}).\n"
+                "- The user painted a mask isolating ONLY the patch to modify; all unmasked pixels "
+                "(face, pose, background) remain 100% pixel-locked.\n"
+                "- CRITICAL MASKED CROP RULE: The diffusion sampler ONLY sees this cropped patch. "
+                "NEVER describe a whole person, head, face, hair, or full-body pose in `positive_prompt` "
+                "(unless the user explicitly asked to edit the face/head), otherwise SDXL will draw a "
+                "miniature extra head inside the masked patch!\n"
+                "- Write `positive_prompt` as a tight 15-40 word ENGLISH description of ONLY the exact "
+                "garment, texture, or anatomy that belongs inside the painted patch (e.g., 'fitted red "
+                "leather jacket torso with realistic folds and zipper, matching warm sunset lighting' or "
+                "'natural bare human feet with five toes, realistic skin texture, warm daylight').\n"
+                "- Populate `edit_instruction` with a 1-sentence ENGLISH summary of the masked edit.\n"
             )
-            if mode == "edit"
-            else f"MODE: TEXT-TO-IMAGE FROM SCRATCH ({engine_label} T2I).\n"
-            "- Write `positive_prompt` as a concrete, vivid, direct ENGLISH visual description of the scene.\n"
-            + (
-                "- SDXL CLIP OPTIMIZATION: Front-load the most critical visual tokens (subject, posture, "
-                "framing, clothing/materials, lighting, lens) concisely inside the first 65 words, and craft "
-                "a rich profile-aligned `negative_prompt` (SDXL actively uses it via CFG).\n"
-                if image_engine == "sdxl_checkpoint"
-                else ""
+        elif mode == "edit":
+            mode_instructions = (
+                f"MODE: IMAGE EDIT / TRANSFORMATION ({engine_label}).\n"
+                "- Write `positive_prompt` as a direct, clear ENGLISH editing/scene instruction.\n"
+                "- Explicitly specify BOTH what must change AND what must stay strictly unchanged "
+                "(subject identity, pose, lighting, background, proportions).\n"
+                "- Populate `edit_instruction` with a concise 1-sentence ENGLISH summary of the exact edit.\n"
+                + (
+                    "- An input image is attached. Inspect it carefully and reference real visible details "
+                    "(hair, face, clothing, colors, background, visible defects).\n"
+                    if has_vision
+                    else "- CRITICAL (NO-VISION EDIT MODE): You CANNOT see the attached input image. "
+                    "NEVER invent, guess, or hallucinate new outfits, hair colors, floors, rooms, or backgrounds "
+                    "that the user did not mention! Reuse the original subject and setting from the verified "
+                    "source scene or conversation history when present, and write a strictly conservative edit "
+                    "description preserving the exact subject, pose, lighting, and setting while fixing ONLY "
+                    "the user's requested area (for feet/toes use 'five toes, natural foot anatomy'; for hands "
+                    "use 'five fingers, natural hand anatomy').\n"
+                )
             )
-            + "- NEVER start with 'I will generate...', 'Generaré una imagen...', or any Spanish words.\n"
-            "- Leave `edit_instruction` as an empty string `\"\"`.\n"
-        )
+        else:
+            mode_instructions = (
+                f"MODE: TEXT-TO-IMAGE FROM SCRATCH ({engine_label} T2I).\n"
+                "- Write `positive_prompt` as a concrete, vivid, direct ENGLISH visual description of the scene.\n"
+                + (
+                    "- SDXL CLIP OPTIMIZATION: Front-load the most critical visual tokens (subject, posture, "
+                    "framing, clothing/materials, lighting, lens) concisely inside the first 65 words, and craft "
+                    "a rich profile-aligned `negative_prompt` (SDXL actively uses it via CFG).\n"
+                    if image_engine == "sdxl_checkpoint"
+                    else ""
+                )
+                + "- NEVER start with 'I will generate...', 'Generaré una imagen...', or any Spanish words.\n"
+                "- Leave `edit_instruction` as an empty string `\"\"`.\n"
+            )
+
+        scene_memory_block = ""
+        if mode == "edit" and source_scene_prompt:
+            if has_mask:
+                scene_memory_block = (
+                    "\nSURROUNDING LIGHTING & STYLE CONTEXT (match lighting/style ONLY — do NOT copy "
+                    "the whole person/face into the masked patch prompt):\n"
+                    f"{source_scene_prompt[:300]}\n"
+                )
+            else:
+                scene_memory_block = (
+                    "\nVERIFIED ORIGINAL IMAGE SCENE (from studio database — preserve all unedited details "
+                    "such as subject identity, ethnicity, pose, setting, and lighting):\n"
+                    f"{source_scene_prompt[:500]}\n"
+                )
+
+        count_rule = ""
+        if intent and intent.subject_count == "single" and not has_mask:
+            count_rule = (
+                "\nMANDATORY SINGLE-SUBJECT RULE:\n"
+                "- The user requested strictly ONE solo subject. Describe ONLY ONE person/character "
+                "('solo, single person') — NEVER generate two people, twins, or extra background figures.\n"
+            )
 
         if is_full_body and posture == "lying":
             full_body_rule = (
@@ -496,6 +551,8 @@ class PromptTranslator:
             f"AVOID / NEGATIVE BASELINE: {profile.negative_directives}\n"
             f"TARGET CANVAS: {target_width}x{target_height} (already locked by the engine — do NOT change).\n\n"
             f"{mode_instructions}"
+            f"{scene_memory_block}"
+            f"{count_rule}"
             f"{full_body_rule}"
             f"{format_contract}\n"
             "CRITICAL OUTPUT RULES:\n"
@@ -520,21 +577,53 @@ class PromptTranslator:
         image_engine: ImageEngineId = "flux_kontext",
         checkpoint_name: str | None = None,
         input_image_path: Path | None = None,
+        has_mask: bool = False,
+        source_scene_prompt: str | None = None,
         chat_history: list[dict[str, str]] | None = None,
         param_overrides: dict[str, Any] | None = None,
         quality_preset: QualityPresetId | str | None = None,
         context_length: int | None = None,
     ) -> PromptPlan:
-        """Translate user prompt (+ optional attached image) into a validated PromptPlan."""
-        clean_prompt = user_prompt.strip()
-        if not clean_prompt:
+        """Translate user prompt (+ optional attached image/mask) into a validated PromptPlan."""
+        raw_clean = user_prompt.strip()
+        if not raw_clean:
             raise ValueError("User prompt cannot be empty.")
 
-        profile = get_profile(profile_id)
-        preset = get_quality_preset(quality_preset)
         mode: Literal["t2i", "edit"] = "edit" if input_image_path is not None else "t2i"
+        resolved_profile_id = (
+            resolve_auto_profile(
+                raw_clean,
+                has_input_image=(input_image_path is not None),
+                has_mask=has_mask,
+            )
+            if profile_id == AUTO_PROFILE_ID
+            else profile_id
+        )
+        profile = get_profile(resolved_profile_id)
+        preset = get_quality_preset(quality_preset)
+
+        posture = detect_posture(raw_clean)
+        aspect_kind, is_full_body = detect_framing_intent(raw_clean)
+        intent = analyze_prompt_intent(
+            raw_clean,
+            mode=mode,
+            has_mask=has_mask,
+            posture=posture,
+            is_full_body=is_full_body,
+        )
+        clean_prompt = intent.normalized_prompt
+        # Re-run posture/framing on typo-normalized prompt (e.g. 'chiba' -> 'chica', 'debo' -> 'dedos')
         posture = detect_posture(clean_prompt)
         aspect_kind, is_full_body = detect_framing_intent(clean_prompt)
+        # Single standing person in SDXL fits vertical 832x1216 far better than square 1024x1024,
+        # preventing side-by-side duplicate people in empty horizontal space.
+        if (
+            image_engine == "sdxl_checkpoint"
+            and aspect_kind == "square"
+            and intent.is_single_standing_person
+        ):
+            aspect_kind = "portrait"
+
         default_w, default_h = resolve_preset_resolution(
             preset, aspect_kind, image_engine=image_engine
         )
@@ -558,6 +647,9 @@ class PromptTranslator:
             posture=posture,
             target_width=target_w,
             target_height=target_h,
+            intent=intent,
+            source_scene_prompt=source_scene_prompt,
+            has_mask=has_mask,
         )
 
         messages: list[ChatMessageInput] = [
@@ -621,16 +713,25 @@ class PromptTranslator:
                 llm_reasoning_extra=response.reasoning,
                 param_overrides=overrides,
                 user_prompt=clean_prompt,
+                intent=intent,
+                source_scene_prompt=source_scene_prompt,
+                has_mask=has_mask,
             )
         except (PromptTranslationError, ValidationError) as first_err:
+            scene_ctx = (
+                f"\nVerified original image scene to preserve: {source_scene_prompt[:400]}"
+                if mode == "edit" and source_scene_prompt
+                else ""
+            )
             repair_messages = [
                 ChatMessageInput(
                     role="system",
                     content=(
                         "Generate ONE fresh, concise, strictly valid JSON object with keys: "
                         "positive_prompt, negative_prompt, edit_instruction, assistant_reply, reasoning. "
-                        "CRITICAL: `positive_prompt` MUST be 50-90 words, vivid, concrete, non-repetitive, "
+                        "CRITICAL: `positive_prompt` MUST be 40-85 words, vivid, concrete, non-repetitive, "
                         "100% ENGLISH visual description (no Spanish words, no 'I will generate' / 'Generaré'). "
+                        "Strictly follow the user's subject, count, and requested edit — NEVER invent alien locations. "
                         f"Active profile: {profile.name} ({profile.style_directives}). "
                         "Return ONLY the raw JSON object."
                     ),
@@ -638,9 +739,9 @@ class PromptTranslator:
                 ChatMessageInput(
                     role="user",
                     content=(
-                        f"Original user request: {clean_prompt}\n"
-                        f"Previous attempt error: {first_err}\n"
-                        f"Snippet of previous attempt (do NOT repeat loops): {response.content[:350]}"
+                        f"Original user request: {clean_prompt}{scene_ctx}\n"
+                        f"Previous attempt error to fix: {first_err}\n"
+                        f"Snippet of previous attempt (do NOT repeat errors or loops): {response.content[:350]}"
                     ),
                 ),
             ]
@@ -675,6 +776,9 @@ class PromptTranslator:
                     llm_reasoning_extra=response.reasoning,
                     param_overrides=overrides,
                     user_prompt=clean_prompt,
+                    intent=intent,
+                    source_scene_prompt=source_scene_prompt,
+                    has_mask=has_mask,
                 )
             except (PromptTranslationError, ValidationError) as second_err:
                 raise PromptTranslationError(
@@ -703,6 +807,9 @@ class PromptTranslator:
         llm_reasoning_extra: str,
         param_overrides: dict[str, Any],
         user_prompt: str = "",
+        intent: PromptIntentSpec | None = None,
+        source_scene_prompt: str | None = None,
+        has_mask: bool = False,
     ) -> PromptPlan:
         positive = str(raw_obj.get("positive_prompt") or "").strip()
         if len(positive) < 12:
@@ -711,6 +818,18 @@ class PromptTranslator:
         lang_issue = validate_english_visual_prompt(positive)
         if lang_issue is not None:
             raise PromptTranslationError(lang_issue)
+
+        if intent is not None:
+            audit_issues = audit_prompt_hallucinations(
+                positive_prompt=positive,
+                intent=intent,
+                mode=mode,
+                source_scene_prompt=source_scene_prompt,
+            )
+            if audit_issues:
+                raise PromptTranslationError(
+                    "Hallucination guard rejected prompt: " + " | ".join(audit_issues)
+                )
 
         # Posture-coherent reinforcement for full-body framing (front-loaded for CLIP-L)
         lowered_pos = positive.lower()
@@ -764,6 +883,15 @@ class PromptTranslator:
             lowered_pos = positive.lower()
 
         if (
+            intent is not None
+            and intent.subject_count == "single"
+            and not has_mask
+            and not any(tok in lowered_pos for tok in ("solo", "single person", "single subject", "1girl", "1boy"))
+        ):
+            positive = f"{positive.rstrip('.')}, solo single person."
+            lowered_pos = positive.lower()
+
+        if (
             profile.id == "realism"
             and mode == "t2i"
             and profile.realism_anchor
@@ -777,6 +905,12 @@ class PromptTranslator:
             extra_neg_guards.extend(SDXL_UNIVERSAL_NEGATIVE_GUARDS)
             if is_full_body:
                 extra_neg_guards.extend(SDXL_FULL_BODY_NEGATIVE_GUARDS)
+            if intent is not None and intent.subject_count == "single" and not has_mask:
+                extra_neg_guards.extend(SINGLE_SUBJECT_NEGATIVE_GUARDS)
+            if has_mask and not any(k in lowered_user for k in ("cara", "rostro", "cabeza", "pelo", "cabello", "ojos", "face", "head", "hair")):
+                extra_neg_guards.extend(
+                    ("extra head", "second face", "miniature person", "double head", "duplicate face")
+                )
         if mentions_feet:
             extra_neg_guards.extend(SDXL_FOOT_NEGATIVE_GUARDS)
         if mode == "edit" and mentions_hands and mentions_deformity:
@@ -833,9 +967,17 @@ class PromptTranslator:
             default_sampler = sdxl_recipe.sampler_name
             default_scheduler = sdxl_recipe.scheduler
             default_denoise = profile.defaults.sdxl_img2img_denoise if mode == "edit" else 1.0
+            # Masked local inpainting with DifferentialDiffusion works cleanly at 0.78-0.82
+            # inside the crop (color/garment/toe swaps) while unmasked pixels stay 100% locked.
+            if mode == "edit" and has_mask:
+                default_denoise = (
+                    0.82
+                    if (mentions_feet or mentions_deformity or (intent and intent.wants_nude_or_undress))
+                    else 0.78
+                )
             # Malformed toes/feet or explicit anatomical deformities need stronger denoise (>= 0.62)
-            # in SDXL img2img so extra/fused digits can actually be redrawn instead of preserved.
-            if mode == "edit" and (mentions_feet or mentions_deformity):
+            # in global SDXL img2img so extra/fused digits can actually be redrawn instead of preserved.
+            elif mode == "edit" and (mentions_feet or mentions_deformity):
                 default_denoise = max(default_denoise, 0.62)
             default_pag_scale = sdxl_recipe.pag_scale
             default_hires_polish = sdxl_recipe.hires_polish if mode == "t2i" else False

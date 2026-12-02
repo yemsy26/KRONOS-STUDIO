@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from backend.api.deps import ContainerDep
 from backend.core.profiles import PROFILES
+from backend.llm import AUTO_PROFILE_ID
 
 router = APIRouter(prefix="/api/chats", tags=["chats"])
 
@@ -69,7 +70,7 @@ async def create_chat(
 ) -> dict[str, Any]:
     provider = payload.brain_provider or container.settings.default_brain_provider
     profile_id = payload.profile_id or container.settings.default_profile_id
-    if profile_id not in PROFILES:
+    if profile_id != AUTO_PROFILE_ID and profile_id not in PROFILES:
         raise HTTPException(status_code=422, detail=f"Perfil inválido: '{profile_id}'.")
 
     brain_model = (
@@ -103,7 +104,7 @@ async def update_chat(
     payload: UpdateChatRequest,
     container: ContainerDep,
 ) -> dict[str, Any]:
-    if payload.profile_id is not None and payload.profile_id not in PROFILES:
+    if payload.profile_id is not None and payload.profile_id != AUTO_PROFILE_ID and payload.profile_id not in PROFILES:
         raise HTTPException(status_code=422, detail=f"Perfil inválido: '{payload.profile_id}'.")
     try:
         updated = container.repo.update_chat(

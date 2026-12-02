@@ -70,6 +70,7 @@ class JobStreamManager:
         image_engine: ImageEngineId = "flux_kontext",
         checkpoint_name: str | None = None,
         input_asset_id: str | None = None,
+        mask_asset_id: str | None = None,
         param_overrides: dict[str, Any] | None = None,
         quality_preset: str | None = None,
     ) -> JobState:
@@ -98,6 +99,7 @@ class JobStreamManager:
                     image_engine=image_engine,
                     checkpoint_name=checkpoint_name,
                     input_asset_id=input_asset_id,
+                    mask_asset_id=mask_asset_id,
                     param_overrides=param_overrides,
                     quality_preset=quality_preset,
                     progress_callback=on_progress,

@@ -97,6 +97,7 @@ class BaseMediaEngine(ABC):
         generation_id: str,
         output_dir: Path,
         input_image_path: Path | None = None,
+        mask_image_path: Path | None = None,
         progress_callback: ProgressCallback | None = None,
     ) -> MediaExecutionResult:
         """Run generation/edit pipeline and persist output media to `output_dir`."""

@@ -43,6 +43,12 @@ NODE_STAGE_LABELS: dict[str, str] = {
     "PerturbedAttentionGuidance": "Activando Perturbed Attention Guidance (PAG)",
     "VAELoader": "Cargando VAE de FLUX",
     "LoadImage": "Cargando imagen de referencia",
+    "LoadImageMask": "Cargando máscara de edición local",
+    "GrowMaskWithBlur": "Suavizando bordes de máscara",
+    "ImageCropByMaskAndResize": "Recortando zona enmascarada a 1024px",
+    "DifferentialDiffusion": "Activando Differential Diffusion (zona bloqueada)",
+    "InpaintModelConditioning": "Condicionando inpainting local",
+    "ImageUncropByMask": "Integrando parche sobre imagen original",
     "FluxKontextImageScale": "Escalando referencia a resolución óptima Kontext",
     "ImageScaleToTotalPixels": "Escalando referencia a 1 MP (SDXL)",
     "ImageScaleBy": "Escalando para refinado Hi-Res (1.25×)",
@@ -365,11 +371,13 @@ class ComfyUIClient(BaseMediaEngine):
             return {"available": False, "face_ready": False, "hand_ready": False, "bbox_models": []}
 
     @staticmethod
-    def _step_label_prefix(node_id: str, *, is_sdxl: bool) -> str:
+    def _step_label_prefix(node_id: str, *, is_sdxl: bool, is_masked: bool = False) -> str:
         if node_id == "21":
             return "Refinando rostro"
         if node_id == "23":
             return "Refinando manos"
+        if node_id == "10" and is_sdxl and is_masked:
+            return "Inpainting local"
         if node_id == "11" and is_sdxl:
             return "Refinado Hi-Res"
         return "Muestreando"
@@ -381,9 +389,10 @@ class ComfyUIClient(BaseMediaEngine):
         generation_id: str,
         output_dir: Path,
         input_image_path: Path | None = None,
+        mask_image_path: Path | None = None,
         progress_callback: ProgressCallback | None = None,
     ) -> MediaExecutionResult:
-        """Execute a FLUX.1 Kontext or SDXL workflow with optional FaceDetailer & WebSocket progress."""
+        """Execute FLUX.1 Kontext or SDXL workflow (T2I, Edit, Masked Inpaint, FaceDetailer)."""
         t0 = time.perf_counter()
         output_dir.mkdir(parents=True, exist_ok=True)
         short_id = generation_id[:10]
@@ -406,22 +415,42 @@ class ComfyUIClient(BaseMediaEngine):
                 )
                 plan.params.detailer_mode = "off"
 
-        is_sdxl = plan.image_engine == "sdxl_checkpoint"
+        is_masked = mask_image_path is not None and plan.mode == "edit"
+        is_sdxl = plan.image_engine == "sdxl_checkpoint" or (
+            is_masked and bool(self.settings.list_local_sdxl_checkpoints())
+        )
         if is_sdxl:
             active_engine_name = "comfyui_sdxl"
-            active_checkpoint = plan.checkpoint_name or self.settings.sdxl_default_checkpoint
+            sdxl_list = self.settings.list_local_sdxl_checkpoints()
+            active_checkpoint = (
+                plan.checkpoint_name
+                if plan.image_engine == "sdxl_checkpoint" and plan.checkpoint_name
+                else (sdxl_list[0] if sdxl_list else self.settings.sdxl_default_checkpoint)
+            )
             if plan.mode == "edit":
                 if input_image_path is None:
                     raise MediaEngineError("Edit mode requires `input_image_path`.")
                 uploaded_name = await self.upload_image(input_image_path)
-                workflow = self.workflow_builder.build_sdxl_img2img(
-                    plan=plan,
-                    comfy_input_image=uploaded_name,
-                    checkpoint_name=active_checkpoint,
-                    filename_prefix=f"kronos_sdxl_edit_{short_id}",
-                    enable_detailer=enable_detailer,
-                )
-                sampler_node_ids = {"7"} if "7" in workflow else set()
+                if mask_image_path is not None:
+                    uploaded_mask = await self.upload_image(mask_image_path)
+                    workflow = self.workflow_builder.build_sdxl_inpaint_masked(
+                        plan=plan,
+                        comfy_input_image=uploaded_name,
+                        comfy_mask_image=uploaded_mask,
+                        checkpoint_name=active_checkpoint,
+                        filename_prefix=f"kronos_sdxl_inpaint_{short_id}",
+                        enable_detailer=enable_detailer,
+                    )
+                    sampler_node_ids = {"10"}
+                else:
+                    workflow = self.workflow_builder.build_sdxl_img2img(
+                        plan=plan,
+                        comfy_input_image=uploaded_name,
+                        checkpoint_name=active_checkpoint,
+                        filename_prefix=f"kronos_sdxl_edit_{short_id}",
+                        enable_detailer=enable_detailer,
+                    )
+                    sampler_node_ids = {"7"} if "7" in workflow else set()
             else:
                 workflow = self.workflow_builder.build_sdxl_t2i(
                     plan=plan,
@@ -525,7 +554,9 @@ class ComfyUIClient(BaseMediaEngine):
                             if step_node in detailer_steps_seen:
                                 detailer_steps_seen[step_node] += 1
                             pct = round(min(100.0, (step_val / step_max) * 100.0), 1)
-                            label_prefix = self._step_label_prefix(step_node, is_sdxl=is_sdxl)
+                            label_prefix = self._step_label_prefix(
+                                step_node, is_sdxl=is_sdxl, is_masked=is_masked
+                            )
                             await _emit_progress(
                                 progress_callback,
                                 PipelineProgressEvent(
@@ -560,7 +591,9 @@ class ComfyUIClient(BaseMediaEngine):
                                 if nid in detailer_steps_seen:
                                     detailer_steps_seen[nid] += 1
                                 pct = round(min(100.0, (step_val / step_max) * 100.0), 1)
-                                label_prefix = self._step_label_prefix(nid, is_sdxl=is_sdxl)
+                                label_prefix = self._step_label_prefix(
+                                    nid, is_sdxl=is_sdxl, is_masked=is_masked
+                                )
                                 await _emit_progress(
                                     progress_callback,
                                     PipelineProgressEvent(

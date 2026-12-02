@@ -183,6 +183,24 @@ class KronosRepository:
             row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
         return dict(row) if row else None
 
+    def get_asset_origin_generation(self, asset_id: str) -> dict[str, Any] | None:
+        """Return the generation that produced `asset_id`, if any (Asset Scene Memory)."""
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT id, profile_id, mode, engine_name, positive_prompt, negative_prompt,
+                       edit_instruction, params_json
+                FROM generations
+                WHERE output_asset_id = ? AND status = 'completed'
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (asset_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return self._format_generation(dict(row))
+
     # ------------------------------------------------------------------
     # Messages
     # ------------------------------------------------------------------

@@ -102,13 +102,20 @@ export const api = {
       method: "DELETE",
     }),
 
-  uploadImage: async (chatId: string, file: File): Promise<AssetRecord> => {
+  uploadImage: async (
+    chatId: string,
+    file: File,
+    role: "upload" | "mask" = "upload",
+  ): Promise<AssetRecord> => {
     const form = new FormData();
     form.append("file", file);
-    const data = await requestJson<{ asset: AssetRecord }>(`/api/chats/${chatId}/assets`, {
-      method: "POST",
-      body: form,
-    });
+    const data = await requestJson<{ asset: AssetRecord }>(
+      `/api/chats/${chatId}/assets?role=${encodeURIComponent(role)}`,
+      {
+        method: "POST",
+        body: form,
+      },
+    );
     return data.asset;
   },
 
@@ -123,6 +130,7 @@ export const api = {
       checkpoint_name?: string | null;
       quality_preset?: QualityPresetId;
       input_asset_id?: string | null;
+      mask_asset_id?: string | null;
       params?: GenerationParamsOverride;
     },
   ) =>

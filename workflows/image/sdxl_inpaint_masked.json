@@ -1,0 +1,241 @@
+{
+  "1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": "sdxl_checkpoint.safetensors"
+    },
+    "_meta": {
+      "title": "Load SDXL Checkpoint"
+    }
+  },
+  "2": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": ""
+    },
+    "_meta": {
+      "title": "Load Original Reference Image"
+    }
+  },
+  "3": {
+    "class_type": "LoadImageMask",
+    "inputs": {
+      "image": "",
+      "channel": "red"
+    },
+    "_meta": {
+      "title": "Load User Painted Mask (White = Edit Region)"
+    }
+  },
+  "4": {
+    "class_type": "GrowMaskWithBlur",
+    "inputs": {
+      "mask": [
+        "3",
+        0
+      ],
+      "expand": 10,
+      "incremental_expandrate": 0.0,
+      "tapered_corners": true,
+      "flip_input": false,
+      "blur_radius": 0.0,
+      "lerp_alpha": 1.0,
+      "decay_factor": 1.0,
+      "fill_holes": true
+    },
+    "_meta": {
+      "title": "Expand Binary Mask for Crop"
+    }
+  },
+  "5": {
+    "class_type": "ImageCropByMaskAndResize",
+    "inputs": {
+      "image": [
+        "2",
+        0
+      ],
+      "mask": [
+        "4",
+        0
+      ],
+      "base_resolution": 1024,
+      "padding": 128,
+      "min_crop_resolution": 512,
+      "max_crop_resolution": 1024
+    },
+    "_meta": {
+      "title": "Crop Around Mask at 1024px Native SDXL"
+    }
+  },
+  "14": {
+    "class_type": "GrowMaskWithBlur",
+    "inputs": {
+      "mask": [
+        "5",
+        1
+      ],
+      "expand": 0,
+      "incremental_expandrate": 0.0,
+      "tapered_corners": true,
+      "flip_input": false,
+      "blur_radius": 16.0,
+      "lerp_alpha": 1.0,
+      "decay_factor": 1.0,
+      "fill_holes": false
+    },
+    "_meta": {
+      "title": "Feather Cropped Mask for Seamless Stitch"
+    }
+  },
+  "6": {
+    "class_type": "DifferentialDiffusion",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "strength": 1.0
+    },
+    "_meta": {
+      "title": "Differential Diffusion (Lock Unmasked Pixels)"
+    }
+  },
+  "7": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "",
+      "clip": [
+        "1",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "Positive Prompt (Masked Region)"
+    }
+  },
+  "8": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "",
+      "clip": [
+        "1",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "Negative Prompt (SDXL Real CFG)"
+    }
+  },
+  "9": {
+    "class_type": "InpaintModelConditioning",
+    "inputs": {
+      "positive": [
+        "7",
+        0
+      ],
+      "negative": [
+        "8",
+        0
+      ],
+      "vae": [
+        "1",
+        2
+      ],
+      "pixels": [
+        "5",
+        0
+      ],
+      "mask": [
+        "14",
+        0
+      ],
+      "noise_mask": true
+    },
+    "_meta": {
+      "title": "Inpaint Conditioning & Noise Mask"
+    }
+  },
+  "10": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "6",
+        0
+      ],
+      "positive": [
+        "9",
+        0
+      ],
+      "negative": [
+        "9",
+        1
+      ],
+      "latent_image": [
+        "9",
+        2
+      ],
+      "seed": 1,
+      "steps": 26,
+      "cfg": 5.5,
+      "sampler_name": "dpmpp_2m_sde_gpu",
+      "scheduler": "karras",
+      "denoise": 0.78
+    },
+    "_meta": {
+      "title": "KSampler (Local Masked Inpaint)"
+    }
+  },
+  "11": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "10",
+        0
+      ],
+      "vae": [
+        "1",
+        2
+      ]
+    },
+    "_meta": {
+      "title": "VAE Decode Inpainted Crop"
+    }
+  },
+  "12": {
+    "class_type": "ImageUncropByMask",
+    "inputs": {
+      "destination": [
+        "2",
+        0
+      ],
+      "source": [
+        "11",
+        0
+      ],
+      "mask": [
+        "14",
+        0
+      ],
+      "bbox": [
+        "5",
+        2
+      ]
+    },
+    "_meta": {
+      "title": "Stitch Inpainted Crop Back onto Original"
+    }
+  },
+  "13": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "12",
+        0
+      ],
+      "filename_prefix": "kronos_sdxl_inpaint"
+    },
+    "_meta": {
+      "title": "Save Masked Inpaint Result"
+    }
+  }
+}

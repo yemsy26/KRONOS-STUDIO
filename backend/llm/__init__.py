@@ -1,5 +1,15 @@
 """LLM package exports."""
 
+from backend.llm.agent_guard import (
+    AUTO_PROFILE_ID,
+    SINGLE_SUBJECT_NEGATIVE_GUARDS,
+    PromptIntentSpec,
+    analyze_prompt_intent,
+    audit_prompt_hallucinations,
+    build_detailer_region_prompts,
+    normalize_user_prompt,
+    resolve_auto_profile,
+)
 from backend.llm.base import (
     BaseLLMClient,
     ChatMessageInput,
@@ -26,6 +36,8 @@ from backend.llm.prompt_translator import (
 )
 
 __all__ = [
+    "AUTO_PROFILE_ID",
+    "SINGLE_SUBJECT_NEGATIVE_GUARDS",
     "BaseLLMClient",
     "ChatMessageInput",
     "DetailerMode",
@@ -37,13 +49,19 @@ __all__ = [
     "LLMResponse",
     "LMStudioClient",
     "OllamaClient",
+    "PromptIntentSpec",
     "PromptPlan",
     "PromptTranslationError",
     "PromptTranslator",
+    "analyze_prompt_intent",
+    "audit_prompt_hallucinations",
+    "build_detailer_region_prompts",
     "detect_framing_intent",
     "detect_posture",
     "encode_image_for_vlm",
     "extract_json_object",
+    "normalize_user_prompt",
+    "resolve_auto_profile",
     "strip_thinking_tags",
     "validate_english_visual_prompt",
 ]

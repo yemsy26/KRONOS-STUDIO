@@ -192,11 +192,37 @@ async def test_chat_crud_upload_sse_t2i_edit_and_file_cleanup(tmp_path: Path) ->
         assert edit_events[-1][0] == "completed"
         assert edit_events[-1][1]["generation"]["mode"] == "edit"
 
-        # Verify hydrated thread has 2 generations & URL-decorated assets
+        # 4. Upload a mask asset (`role=mask`) and run Auto-profile masked inpainting
+        mask_up = await client.post(
+            f"/api/chats/{chat_id}/assets?role=mask",
+            files={"file": ("mask.png", _make_png_bytes((255, 255, 255)), "image/png")},
+        )
+        assert mask_up.status_code == 201
+        assert mask_up.json()["asset"]["role"] == "mask"
+        mask_id = mask_up.json()["asset"]["id"]
+
+        mask_gen = await client.post(
+            f"/api/chats/{chat_id}/generate",
+            json={
+                "prompt": "cambia la chaqueta a roja",
+                "profile_id": "auto",
+                "image_engine": "sdxl_checkpoint",
+                "input_asset_id": upload_id,
+                "mask_asset_id": mask_id,
+            },
+        )
+        assert mask_gen.status_code == 202
+        mask_sse = await client.get(mask_gen.json()["events_url"])
+        mask_events = _parse_sse(mask_sse.text)
+        assert mask_events[-1][0] == "completed"
+        assert mask_events[-1][1]["generation"]["params"]["masked_inpaint"] is True
+        assert mask_events[-1][1]["generation"]["params"]["requested_profile"] == "auto"
+
+        # Verify hydrated thread has 3 generations & URL-decorated assets
         thread_resp = await client.get(f"/api/chats/{chat_id}")
         assert thread_resp.status_code == 200
         thread = thread_resp.json()
-        assert len(thread["generations"]) == 2
+        assert len(thread["generations"]) == 3
         assert thread["generations"][1]["input_asset"]["url"].startswith("/api/assets/")
         assert thread["generations"][1]["output_asset"]["url"].startswith("/api/assets/")
 

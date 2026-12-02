@@ -33,7 +33,7 @@ export function Sidebar({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const profileLabel = (id: string) =>
-    profiles.find((p) => p.id === id)?.short_label ?? id;
+    id === "auto" ? "Auto" : (profiles.find((p) => p.id === id)?.short_label ?? id);
 
   const commitRename = async (chatId: string) => {
     const trimmed = editDraft.trim();

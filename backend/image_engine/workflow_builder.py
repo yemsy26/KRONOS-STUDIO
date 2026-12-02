@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.config import Settings, get_settings
+from backend.llm.agent_guard import build_detailer_region_prompts
 from backend.llm.base import DetailerMode, PromptPlan
 
 
@@ -25,6 +26,7 @@ class FluxKontextWorkflowBuilder:
         self._sdxl_t2i_path = self.settings.workflows_dir / "image" / "sdxl_t2i.json"
         self._sdxl_hires_path = self.settings.workflows_dir / "image" / "sdxl_t2i_hires.json"
         self._sdxl_edit_path = self.settings.workflows_dir / "image" / "sdxl_img2img.json"
+        self._sdxl_inpaint_path = self.settings.workflows_dir / "image" / "sdxl_inpaint_masked.json"
 
     def _load_template(self, path: Path) -> dict[str, Any]:
         if not path.exists():
@@ -418,6 +420,88 @@ class FluxKontextWorkflowBuilder:
         self.validate_graph(wf, required_classes=required)
         return wf
 
+    def build_sdxl_inpaint_masked(
+        self,
+        *,
+        plan: PromptPlan,
+        comfy_input_image: str,
+        comfy_mask_image: str,
+        checkpoint_name: str | None = None,
+        filename_prefix: str = "kronos_sdxl_inpaint",
+        enable_detailer: bool = True,
+    ) -> dict[str, Any]:
+        """Build a surgical masked SDXL inpainting graph (DifferentialDiffusion + Crop/Uncrop).
+
+        Only pixels inside `comfy_mask_image` (white) are re-sampled at 1024px crop resolution;
+        100% of unmasked pixels (face, body, background) remain pixel-identical to the original.
+        """
+        if not comfy_input_image.strip():
+            raise WorkflowValidationError("`comfy_input_image` is required for masked inpaint workflow.")
+        if not comfy_mask_image.strip():
+            raise WorkflowValidationError("`comfy_mask_image` is required for masked inpaint workflow.")
+        ckpt = (checkpoint_name or plan.checkpoint_name or self.settings.sdxl_default_checkpoint).strip()
+        if not ckpt:
+            raise WorkflowValidationError("`checkpoint_name` is required for masked inpaint workflow.")
+
+        wf = self._load_template(self._sdxl_inpaint_path)
+        wf["1"]["inputs"]["ckpt_name"] = ckpt
+        wf["2"]["inputs"]["image"] = comfy_input_image
+        wf["3"]["inputs"]["image"] = comfy_mask_image
+        wf["7"]["inputs"]["text"] = plan.positive_prompt
+        wf["8"]["inputs"]["text"] = plan.negative_prompt
+
+        if float(plan.params.pag_scale) > 0:
+            wf["15"] = {
+                "class_type": "PerturbedAttentionGuidance",
+                "inputs": {
+                    "model": ["1", 0],
+                    "scale": float(plan.params.pag_scale),
+                },
+                "_meta": {"title": "Perturbed Attention Guidance (PAG)"},
+            }
+            wf["6"]["inputs"]["model"] = ["15", 0]
+
+        wf["10"]["inputs"]["seed"] = int(plan.params.seed)
+        wf["10"]["inputs"]["steps"] = int(plan.params.steps)
+        wf["10"]["inputs"]["cfg"] = float(plan.params.guidance)
+        wf["10"]["inputs"]["sampler_name"] = plan.params.sampler_name
+        wf["10"]["inputs"]["scheduler"] = plan.params.scheduler
+        wf["10"]["inputs"]["denoise"] = float(plan.params.denoise)
+        wf["13"]["inputs"]["filename_prefix"] = filename_prefix
+
+        required = {
+            "CheckpointLoaderSimple",
+            "LoadImage",
+            "LoadImageMask",
+            "GrowMaskWithBlur",
+            "ImageCropByMaskAndResize",
+            "DifferentialDiffusion",
+            "CLIPTextEncode",
+            "InpaintModelConditioning",
+            "KSampler",
+            "VAEDecode",
+            "ImageUncropByMask",
+            "SaveImage",
+        }
+        if enable_detailer and plan.params.detailer_mode != "off":
+            self._splice_detailer(
+                wf=wf,
+                plan=plan,
+                engine="sdxl",
+                image_ref=["12", 0],
+                model_ref=["1", 0],
+                clip_ref=["1", 1],
+                vae_ref=["1", 2],
+                positive_ref=["7", 0],
+                negative_ref=["8", 0],
+                save_node_id="13",
+                detailer_mode=plan.params.detailer_mode,
+            )
+            required.update({"UltralyticsDetectorProvider", "FaceDetailer"})
+
+        self.validate_graph(wf, required_classes=required)
+        return wf
+
     def _splice_detailer(
         self,
         *,
@@ -511,6 +595,29 @@ class FluxKontextWorkflowBuilder:
             )
         )
 
+        # Dedicated regional CLIP prompts on SDXL prevent global scenery from diluting face/hand crops
+        face_pos_ref = positive_ref
+        face_neg_ref = negative_ref
+        hand_pos_ref = positive_ref
+        hand_neg_ref = negative_ref
+        if not is_flux:
+            region_prompts = build_detailer_region_prompts(
+                positive_prompt=plan.positive_prompt,
+                profile_id=plan.profile_id,
+            )
+            wf["24"] = {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"text": region_prompts["face_positive"], "clip": clip_ref},
+                "_meta": {"title": "Positive Prompt (FaceDetailer Face)"},
+            }
+            wf["25"] = {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"text": region_prompts["face_negative"], "clip": clip_ref},
+                "_meta": {"title": "Negative Prompt (FaceDetailer Face)"},
+            }
+            face_pos_ref = ["24", 0]
+            face_neg_ref = ["25", 0]
+
         wf["20"] = {
             "class_type": "UltralyticsDetectorProvider",
             "inputs": {"model_name": self.settings.detailer_face_model},
@@ -528,9 +635,24 @@ class FluxKontextWorkflowBuilder:
             bbox_crop_factor=2.5,
             title="FaceDetailer (Rostro)",
         )
+        wf["21"]["inputs"]["positive"] = face_pos_ref
+        wf["21"]["inputs"]["negative"] = face_neg_ref
         final_image_ref: list[Any] = ["21", 0]
 
         if detailer_mode == "face_hands":
+            if not is_flux:
+                wf["26"] = {
+                    "class_type": "CLIPTextEncode",
+                    "inputs": {"text": region_prompts["hand_positive"], "clip": clip_ref},
+                    "_meta": {"title": "Positive Prompt (FaceDetailer Hands)"},
+                }
+                wf["27"] = {
+                    "class_type": "CLIPTextEncode",
+                    "inputs": {"text": region_prompts["hand_negative"], "clip": clip_ref},
+                    "_meta": {"title": "Negative Prompt (FaceDetailer Hands)"},
+                }
+                hand_pos_ref = ["26", 0]
+                hand_neg_ref = ["27", 0]
             wf["22"] = {
                 "class_type": "UltralyticsDetectorProvider",
                 "inputs": {"model_name": self.settings.detailer_hand_model},
@@ -548,6 +670,8 @@ class FluxKontextWorkflowBuilder:
                 bbox_crop_factor=2.2,
                 title="FaceDetailer (Manos)",
             )
+            wf["23"]["inputs"]["positive"] = hand_pos_ref
+            wf["23"]["inputs"]["negative"] = hand_neg_ref
             final_image_ref = ["23", 0]
 
         wf[save_node_id]["inputs"]["images"] = final_image_ref

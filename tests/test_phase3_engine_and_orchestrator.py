@@ -166,6 +166,7 @@ class StubImageEngine(BaseMediaEngine):
         self.interrupted = False
         self.last_plan: PromptPlan | None = None
         self.last_input_path: Path | None = None
+        self.last_mask_path: Path | None = None
 
     async def health(self) -> EngineHealthStatus:
         return EngineHealthStatus(
@@ -185,10 +186,12 @@ class StubImageEngine(BaseMediaEngine):
         generation_id: str,
         output_dir: Path,
         input_image_path: Path | None = None,
+        mask_image_path: Path | None = None,
         progress_callback: ProgressCallback | None = None,
     ) -> MediaExecutionResult:
         self.last_plan = plan
         self.last_input_path = input_image_path
+        self.last_mask_path = mask_image_path
         if self.cancel_on_execute:
             raise MediaGenerationCancelledError("Interrupted during KSampler")
 
@@ -653,5 +656,123 @@ def test_workflow_builder_splices_face_hand_detailer_and_surgical_enhance_fix() 
     assert wf_flux["21"]["inputs"]["positive"] == ["19", 0]
     assert wf_flux["21"]["inputs"]["cfg"] == 1.0
     assert wf_flux["13"]["inputs"]["images"] == ["21", 0]
+
+
+async def test_masked_inpaint_workflow_dedicated_detailer_prompts_and_scene_memory(
+    tmp_path: Path,
+) -> None:
+    builder = FluxKontextWorkflowBuilder(Settings())
+
+    # 1. Masked SDXL Inpainting graph uses DifferentialDiffusion + Crop/Uncrop with feathered cropped mask
+    inpaint_plan = PromptPlan(
+        mode="edit",
+        profile_id="objects_apparel",
+        image_engine="sdxl_checkpoint",
+        checkpoint_name="demo_sdxl.safetensors",
+        positive_prompt="Natural human feet with five toes, natural foot anatomy, soft bedroom lighting.",
+        negative_prompt="extra toes, polydactyly, deformed foot",
+        params=GenerationParams(
+            width=1024,
+            height=1024,
+            steps=26,
+            guidance=5.5,
+            seed=777,
+            sampler_name="dpmpp_2m_sde_gpu",
+            scheduler="karras",
+            denoise=0.82,
+            pag_scale=2.0,
+            detailer_mode="face_hands",
+        ),
+        brain_provider="ollama",
+        brain_model="dolphin-mistral:7b",
+    )
+    wf_mask = builder.build_sdxl_inpaint_masked(
+        plan=inpaint_plan,
+        comfy_input_image="base.png",
+        comfy_mask_image="mask.png",
+    )
+    assert wf_mask["3"]["class_type"] == "LoadImageMask"
+    assert wf_mask["3"]["inputs"]["image"] == "mask.png"
+    assert wf_mask["5"]["class_type"] == "ImageCropByMaskAndResize"
+    assert wf_mask["6"]["class_type"] == "DifferentialDiffusion"
+    assert wf_mask["6"]["inputs"]["model"] == ["15", 0]  # PAG spliced cleanly before DifferentialDiffusion
+    assert wf_mask["9"]["class_type"] == "InpaintModelConditioning"
+    assert wf_mask["9"]["inputs"]["mask"] == ["14", 0]
+    assert wf_mask["12"]["class_type"] == "ImageUncropByMask"
+    assert wf_mask["12"]["inputs"]["mask"] == ["14", 0]  # Feathered cropped mask, NOT full-size mask
+    assert wf_mask["12"]["inputs"]["bbox"] == ["5", 2]
+    # Dedicated regional CLIP prompts on SDXL FaceDetailer
+    assert wf_mask["24"]["class_type"] == "CLIPTextEncode"
+    assert wf_mask["21"]["inputs"]["positive"] == ["24", 0]
+    assert wf_mask["26"]["class_type"] == "CLIPTextEncode"
+    assert "five natural fingers" in wf_mask["26"]["inputs"]["text"].lower()
+    assert wf_mask["23"]["inputs"]["positive"] == ["26", 0]
+    assert wf_mask["13"]["inputs"]["images"] == ["23", 0]
+
+    # 2. Orchestrator retrieves SQLite Asset Scene Memory + routes 'auto' + forwards mask_asset_id
+    settings = Settings(_env_file=None, kronos_data_dir=tmp_path / "data_mask")
+    settings.ensure_data_dirs()
+    db = Database(settings.db_path)
+    db.initialize()
+    repo = KronosRepository(db)
+
+    llm = StubLLM()
+    engine = StubImageEngine()
+    orch = KronosOrchestrator(
+        repository=repo,
+        settings=settings,
+        vram_manager=StubVRAMManager(settings),
+        lmstudio_client=llm,
+        image_engine=engine,
+    )
+    chat = repo.create_chat(
+        title="Scene Memory & Mask",
+        brain_provider="lmstudio",
+        brain_model="stub-vlm",
+        profile_id="auto",
+    )
+    # Turn 1 generates an output image stored in SQLite
+    t1 = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="una mujer asiatica en un cuarto de informatica",
+        profile_id="auto",
+    )
+    assert t1.generation["profile_id"] == "realism"
+    assert t1.output_asset is not None
+
+    # Upload a white-on-black mask and edit that generated output with profile='auto'
+    mask_buf = io.BytesIO()
+    Image.new("RGB", (512, 512), (255, 255, 255)).save(mask_buf, format="PNG")
+    mask_asset = orch.register_upload(
+        chat_id=chat["id"],
+        content_bytes=mask_buf.getvalue(),
+        original_filename="mask.png",
+        role="mask",
+    )
+    t2 = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="cambia la chaqueta a azul",
+        profile_id="auto",
+        input_asset_id=t1.output_asset["id"],
+        mask_asset_id=mask_asset["id"],
+    )
+    assert t2.generation["profile_id"] == "objects_apparel"
+    assert t2.generation["params"]["masked_inpaint"] is True
+    assert t2.generation["params"]["requested_profile"] == "auto"
+    assert engine.last_mask_path == settings.data_path / mask_asset["file_path"]
+    # Verify SQLite Asset Scene Memory was injected cleanly for masked inpainting (lighting/style only)
+    sys_msg = llm.received_messages[-1][0].content
+    assert "SURROUNDING LIGHTING & STYLE CONTEXT" in sys_msg
+    assert "CRITICAL MASKED CROP RULE" in sys_msg
+
+    # Verify unmasked edit injects full VERIFIED ORIGINAL IMAGE SCENE
+    await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="mejora la iluminación",
+        profile_id="auto",
+        input_asset_id=t1.output_asset["id"],
+    )
+    assert "VERIFIED ORIGINAL IMAGE SCENE" in llm.received_messages[-1][0].content
+
 
 

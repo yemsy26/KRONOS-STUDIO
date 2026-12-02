@@ -2,6 +2,7 @@ import { AlertCircle, Upload, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { Composer } from "./components/Composer";
+import { MaskEditorModal } from "./components/MaskEditorModal";
 import { MessageThread } from "./components/MessageThread";
 import { Sidebar } from "./components/Sidebar";
 import { StudioHeader } from "./components/StudioHeader";
@@ -82,13 +83,15 @@ export function App() {
   // Composer state synced to active chat + persisted studio preferences
   const [provider, setProvider] = useState<BrainProvider>("lmstudio");
   const [modelId, setModelId] = useState("");
-  const [profileId, setProfileId] = useState("realism");
+  const [profileId, setProfileId] = useState("auto");
   const [imageEngine, setImageEngine] = useState<ImageEngineId>(readStoredEngine);
   const [checkpointName, setCheckpointName] = useState<string>(readStoredCheckpoint);
   const [qualityPreset, setQualityPreset] = useState<QualityPresetId>(readStoredPreset);
   const [detailerMode, setDetailerMode] = useState<DetailerMode>(readStoredDetailer);
   const [prompt, setPrompt] = useState("");
   const [attachedAsset, setAttachedAsset] = useState<AssetRecord | null>(null);
+  const [maskAsset, setMaskAsset] = useState<AssetRecord | null>(null);
+  const [showMaskEditor, setShowMaskEditor] = useState(false);
   const [paramsOverride, setParamsOverride] = useState<GenerationParamsOverride>({});
 
   // Live execution & UI feedback state
@@ -234,7 +237,7 @@ export function App() {
             title: "Estudio principal",
             brain_provider: models.defaults.brain_provider,
             brain_model: defaultModel,
-            profile_id: models.defaults.profile_id,
+            profile_id: "auto",
           });
           await loadChats("");
           await loadThread(created.id);
@@ -378,10 +381,30 @@ export function App() {
     setIsUploading(true);
     setNotice(null);
     try {
-      const asset = await api.uploadImage(activeChatId, file);
+      const asset = await api.uploadImage(activeChatId, file, "upload");
       setAttachedAsset(asset);
+      setMaskAsset(null);
     } catch (err) {
       showNotice("error", err instanceof Error ? err.message : "Error al subir la imagen.");
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const handleMaskApply = async (maskFile: File) => {
+    if (!activeChatId) return;
+    setShowMaskEditor(false);
+    setIsUploading(true);
+    setNotice(null);
+    try {
+      const uploadedMask = await api.uploadImage(activeChatId, maskFile, "mask");
+      setMaskAsset(uploadedMask);
+      showNotice(
+        "info",
+        "Máscara aplicada: solo se regenerará la zona pintada (rostro y fondo intactos).",
+      );
+    } catch (err) {
+      showNotice("error", err instanceof Error ? err.message : "Error al guardar la máscara.");
     } finally {
       setIsUploading(false);
     }
@@ -392,6 +415,7 @@ export function App() {
     setNotice(null);
     const currentPrompt = prompt.trim();
     const currentAsset = attachedAsset;
+    const currentMask = maskAsset;
 
     try {
       const mergedParams: GenerationParamsOverride = {
@@ -407,10 +431,12 @@ export function App() {
         checkpoint_name: imageEngine === "sdxl_checkpoint" ? checkpointName || null : null,
         quality_preset: qualityPreset,
         input_asset_id: currentAsset?.id ?? null,
+        mask_asset_id: currentAsset && currentMask ? currentMask.id : null,
         params: Object.keys(mergedParams).length > 0 ? mergedParams : undefined,
       });
       setPrompt("");
       setAttachedAsset(null);
+      setMaskAsset(null);
       attachJobStream(job);
       // Refresh thread quickly so user message appears right away
       window.setTimeout(() => {
@@ -474,6 +500,7 @@ export function App() {
         onSearchChange={setSearchQuery}
         onSelectChat={(id) => {
           setAttachedAsset(null);
+          setMaskAsset(null);
           void loadThread(id);
         }}
         onCreateChat={() => void handleCreateChat()}
@@ -528,7 +555,8 @@ export function App() {
           onCancelGeneration={() => void handleCancel()}
           onUseOutputAsReference={(asset) => {
             setAttachedAsset(asset);
-            showNotice("info", "Imagen cargada como referencia para la siguiente edición.");
+            setMaskAsset(null);
+            showNotice("info", "Imagen cargada como referencia. Puedes pintar máscara para editar solo una zona.");
           }}
           onReuseSeed={(seed) => {
             setParamsOverride((prev) => ({ ...prev, seed }));
@@ -555,6 +583,7 @@ export function App() {
           ollamaModels={modelsData?.ollama ?? []}
           profiles={profiles}
           attachedAsset={attachedAsset}
+          maskAsset={maskAsset}
           paramsOverride={paramsOverride}
           isUploading={isUploading}
           isGenerating={activeJob !== null}
@@ -568,9 +597,22 @@ export function App() {
           onDetailerModeChange={setDetailerMode}
           onParamsChange={setParamsOverride}
           onFileSelected={(f) => void handleFileUpload(f)}
-          onRemoveAttachment={() => setAttachedAsset(null)}
+          onRemoveAttachment={() => {
+            setAttachedAsset(null);
+            setMaskAsset(null);
+          }}
+          onOpenMaskEditor={() => setShowMaskEditor(true)}
+          onClearMask={() => setMaskAsset(null)}
           onSubmit={() => void handleSubmitGeneration()}
         />
+
+        {showMaskEditor && attachedAsset && (
+          <MaskEditorModal
+            imageUrl={attachedAsset.url}
+            onCancel={() => setShowMaskEditor(false)}
+            onApplyMask={(maskFile) => void handleMaskApply(maskFile)}
+          />
+        )}
 
         {/* Drag-and-Drop Overlay */}
         {isDraggingFile && (

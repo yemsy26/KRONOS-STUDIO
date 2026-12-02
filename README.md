@@ -163,10 +163,11 @@ SDXL_DEFAULT_CHECKPOINT=tu_checkpoint_sdxl.safetensors
 - **LLM solo texto (ej. `dolphin-mistral:7b` en Ollama):** ideal para generación **Text-to-Image (T2I)** rápida (~7–12 s de planificación). Si adjuntas una imagen en modo edición con un modelo sin visión, la UI muestra un aviso y activa el modo conservador `NO-VISION EDIT MODE` para evitar alucinaciones.
 - **VLM con visión (insignia `VLM`, ej. modelos multimodales en LM Studio u Ollama):** inspecciona visualmente la imagen adjunta antes de redactar la instrucción de edición, ideal para `Real → Anime`, `Anime → Real`, `Objetos / Ropa` y `Corregir / Mejorar`.
 
-### Perfiles especializados
+### Perfiles especializados (`Auto` por defecto)
 | Perfil | Uso principal |
 | :--- | :--- |
-| **Realismo** (`realism`) | Fotografía real DSLR, óptica natural, encuadre coherente con postura (`de pie`, `acostada`, `sentada`) y cuerpo completo. |
+| **Auto** (`auto`, por defecto) | Enrutador inteligente: elige el perfil correcto según tu mandato (evita conflictos T2I vs edición), normaliza typos y activa memoria de escena + anti-duplicado (`solo`). |
+| **Realismo** (`realism`) | Fotografía real DSLR, óptica natural, encuadre vertical automático en sujetos individuales de pie y coherencia de postura. |
 | **Anime** (`anime`) | Ilustración estilo anime japonés con lineart limpio y cel shading refinado. |
 | **Real → Anime** (`real_to_anime`) | Conversión de foto real a anime preservando identidad, pose, ropa y composición. |
 | **Anime → Real** (`anime_to_real`) | Traducción de ilustración anime a fotografía real con texturas humanas reales. |
@@ -181,7 +182,8 @@ SDXL_DEFAULT_CHECKPOINT=tu_checkpoint_sdxl.safetensors
   - **`Ágil` (`fast`):** FLUX `14p` (`euler/beta`) · SDXL `20p` 1 MP (`dpmpp_2m/karras`, sin sobrecoste PAG).
   - **`Estándar` (`balanced`):** FLUX `20p` (`euler/beta`) · SDXL `26p` (`dpmpp_2m_sde_gpu/karras` + `PAG 2.0`).
   - **`Máxima` (`quality`):** FLUX `26p` (`euler/beta`) · SDXL `30p` + `PAG 2.5` + **Hi-Res Polish `1.25×`** (`10p` extra `denoise=0.35`).
-- **Selector `Detalle` (`Off | Rostro | Rostro+Manos`):** aparece automáticamente cuando `Impact-Pack` y los modelos YOLO están instalados. Viene en **`Off` por defecto en todos los presets** (`0 ms` de impacto en `Ágil`, `Estándar`, `Máxima` y `FLUX`), y se activa al seleccionarlo en el conmutador o automáticamente en modo edición con el perfil **`Corregir / Mejorar`**.
+- **Edición quirúrgica con máscara (`Pintar máscara`):** al adjuntar una imagen puedes pintar con pincel únicamente la zona a cambiar (pies, manos, ropa u objeto). KRONOS usa `DifferentialDiffusion` + `ImageCropByMaskAndResize` + `ImageUncropByMask` para regenerar solo esa zona a 1024 px manteniendo rostro, cuerpo y fondo **100% intactos píxel a píxel**.
+- **Selector `Detalle` (`Off | Rostro | Rostro+Manos`):** aparece automáticamente cuando `Impact-Pack` y los modelos YOLO están instalados. Viene en **`Off` por defecto en todos los presets** (`0 ms` de impacto en `Ágil`, `Estándar`, `Máxima` y `FLUX`), y se activa al seleccionarlo en el conmutador o automáticamente en modo edición con el perfil **`Corregir / Mejorar`** (con prompts CLIP dedicados por región para rostro y manos).
 - **Panel de diagnóstico y control de memoria:** cada respuesta muestra prompt positivo/negativo exacto enviado a ComfyUI, insignias de receta (`PAG`, `Hi-Res 1.25×`, `FaceDetailer`, `Seed` reutilizable), barras de tiempo por etapa y el botón superior **`Liberar VRAM`** para descargar todos los modelos en reposo.
 
 ---
