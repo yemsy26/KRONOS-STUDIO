@@ -61,6 +61,11 @@ class Settings(BaseSettings):
     detailer_face_model: str = "bbox/face_yolov8m.pt"
     detailer_hand_model: str = "bbox/hand_yolov8s.pt"
 
+    # V2 hybrid video engine: Wan 2.2 TI2V 5B (Q5_K_M GGUF, no CLIP Vision required)
+    wan_video_unet: str = "Wan2.2-TI2V-5B-Q5_K_M.gguf"
+    wan_text_encoder: str = "umt5-xxl-encoder-Q5_K_M.gguf"
+    wan_vae: str = "wan2.2_vae.safetensors"
+
     # Memory guardrails (tuned for 8 GB VRAM GPU + 16-32 GB RAM)
     vram_min_free_mb_for_comfy: int = 5500
     ram_min_free_mb_for_comfy: int = 6000
@@ -173,6 +178,51 @@ class Settings(BaseSettings):
             "face_model": self.detailer_face_model,
             "hand_model": self.detailer_hand_model,
             "bbox_models": sorted(found_bbox),
+        }
+
+    def detect_local_video_assets(self) -> dict[str, object]:
+        """Inspect local ComfyUI model directories for Wan 2.2 TI2V 5B video readiness."""
+        unet_candidates = [
+            self.comfyui_models_root / "diffusion_models" / self.wan_video_unet,
+            self.comfyui_models_root / "unet" / self.wan_video_unet,
+            self.comfyui_root / "models" / "diffusion_models" / self.wan_video_unet,
+            self.comfyui_root / "models" / "unet" / self.wan_video_unet,
+        ]
+        encoder_candidates = [
+            self.comfyui_models_root / "text_encoders" / self.wan_text_encoder,
+            self.comfyui_models_root / "clip" / self.wan_text_encoder,
+            self.comfyui_root / "models" / "text_encoders" / self.wan_text_encoder,
+        ]
+        vae_candidates = [
+            self.comfyui_models_root / "vae" / self.wan_vae,
+            self.comfyui_root / "models" / "vae" / self.wan_vae,
+        ]
+
+        unet_ok = any(p.exists() for p in unet_candidates)
+        encoder_ok = any(p.exists() for p in encoder_candidates)
+        vae_ok = any(p.exists() for p in vae_candidates)
+        vhs_installed = (
+            self.comfyui_root / "custom_nodes" / "ComfyUI-VideoHelperSuite"
+        ).exists()
+        gguf_installed = (self.comfyui_root / "custom_nodes" / "ComfyUI-GGUF").exists()
+
+        missing: list[str] = []
+        if not unet_ok:
+            missing.append(self.wan_video_unet)
+        if not encoder_ok:
+            missing.append(self.wan_text_encoder)
+        if not vae_ok:
+            missing.append(self.wan_vae)
+
+        return {
+            "available": unet_ok and encoder_ok and vae_ok,
+            "engine_id": "wan22_ti2v_5b",
+            "unet_name": self.wan_video_unet,
+            "text_encoder": self.wan_text_encoder,
+            "vae_name": self.wan_vae,
+            "vhs_installed": vhs_installed,
+            "gguf_installed": gguf_installed,
+            "missing_files": missing,
         }
 
 

@@ -8,16 +8,21 @@ import secrets
 from pathlib import Path
 from typing import Any, Literal
 
+from PIL import Image
 from pydantic import ValidationError
 
 from backend.core.profiles import (
     AspectKind,
     GenerationProfile,
     QualityPresetId,
+    VideoAspectKind,
     get_profile,
     get_quality_preset,
     get_sdxl_recipe,
+    get_video_recipe,
     resolve_preset_resolution,
+    snap_video_dimension,
+    snap_video_frames,
 )
 from backend.llm.agent_guard import (
     AUTO_PROFILE_ID,
@@ -37,9 +42,24 @@ from backend.llm.base import (
     DetailerMode,
     GenerationParams,
     ImageEngineId,
+    ModalityId,
     PromptPlan,
     PromptTranslationError,
+    VideoEngineId,
     strip_thinking_tags,
+)
+
+VIDEO_NEGATIVE_BASELINE = (
+    "static image, frozen frame, still photo, blurry, low quality, overexposed, jpeg artifacts, "
+    "morphing limbs, deformed hands, extra fingers, extra toes, flickering, jitter, distorted face, "
+    "unnatural motion, choppy movement, watermark, text, subtitles"
+)
+
+EXPLICIT_SQUARE_PATTERNS = (
+    "cuadrado",
+    "cuadrada",
+    "1:1",
+    "square",
 )
 
 HAND_EDIT_CUES = (
@@ -332,6 +352,40 @@ def detect_framing_intent(user_prompt: str) -> tuple[AspectKind, bool]:
     return "square", False
 
 
+def detect_video_aspect(
+    user_prompt: str,
+    *,
+    input_image_path: Path | None = None,
+    override_aspect: str | None = None,
+) -> VideoAspectKind:
+    """Choose video aspect ratio (`landscape`/`portrait`/`square`) from overrides, cues, or I2V frame."""
+    if override_aspect in ("landscape", "portrait", "square"):
+        return override_aspect  # type: ignore[return-value]
+
+    lowered = user_prompt.lower()
+    if any(p in lowered for p in EXPLICIT_VERTICAL_PATTERNS):
+        return "portrait"
+    if any(p in lowered for p in EXPLICIT_LANDSCAPE_PATTERNS):
+        return "landscape"
+    if any(p in lowered for p in EXPLICIT_SQUARE_PATTERNS):
+        return "square"
+
+    # In I2V mode, preserve the start image's natural orientation so portraits aren't cropped to 16:9
+    if input_image_path is not None and input_image_path.exists():
+        try:
+            with Image.open(input_image_path) as img:
+                w, h = img.size
+            if h > w * 1.12:
+                return "portrait"
+            if w > h * 1.12:
+                return "landscape"
+            return "square"
+        except OSError:
+            pass
+
+    return "landscape"
+
+
 def validate_english_visual_prompt(prompt: str) -> str | None:
     """Return an error reason if `prompt` is non-English or conversational meta-prose."""
     lowered = prompt.strip().lower()
@@ -571,6 +625,71 @@ class PromptTranslator:
             '"reasoning":"<1 short Spanish sentence>"}'
         )
 
+    def build_video_system_prompt(
+        self,
+        *,
+        video_mode: Literal["t2v", "i2v"],
+        has_vision: bool,
+        target_width: int,
+        target_height: int,
+        frames: int,
+        fps: int,
+        source_scene_prompt: str | None = None,
+    ) -> str:
+        duration_s = round(frames / max(fps, 1), 1)
+        if video_mode == "i2v":
+            mode_block = (
+                "MODE: IMAGE-TO-VIDEO ANIMATION (Wan 2.2 TI2V 5B — Frame 0 is locked to the input image).\n"
+                "- Write `positive_prompt` as a vivid, continuous ENGLISH motion & camera prompt (40-85 words) "
+                "focused PRIMARILY on the user's requested movement, expression change, environmental motion, and camera motion.\n"
+                "- NEVER merely repeat a static photo description without translating every movement, gesture, "
+                "and camera move requested by the user.\n"
+                "- Keep subject identity, clothing, and setting consistent with Frame 0 while animating the requested action.\n"
+                + (
+                    "- The starting image is attached. Inspect it carefully and animate real visible elements naturally.\n"
+                    if has_vision
+                    else "- CRITICAL (NO-VISION I2V MODE): You CANNOT see the attached starting image. "
+                    "Use the starting subject context ONLY to keep subject/setting accurate — DO NOT copy it verbatim; "
+                    "you MUST prominently describe the user's exact requested motion, expression, and camera movement.\n"
+                )
+            )
+        else:
+            mode_block = (
+                "MODE: TEXT-TO-VIDEO FROM SCRATCH (Wan 2.2 TI2V 5B).\n"
+                "- Write `positive_prompt` as a vivid, cinematic ENGLISH video shot description (50-95 words).\n"
+                "- Explicitly describe ONLY the subject, continuous physical action, camera motion, and natural "
+                "environmental dynamics requested by the user — never add unrelated people, props, or stock phrasing.\n"
+                "- NEVER describe a static frozen photograph or still image.\n"
+            )
+
+        scene_memory_block = ""
+        if video_mode == "i2v" and source_scene_prompt:
+            scene_memory_block = (
+                "\nSTARTING SUBJECT CONTEXT (reference ONLY — DO NOT copy verbatim; combine this subject with "
+                "the user's NEW motion and camera instruction):\n"
+                f"{source_scene_prompt[:300]}\n"
+            )
+
+        return (
+            "You are the Lead Video Cinematographer & Motion Prompt Engineer inside KRONOS STUDIO.\n"
+            "Translate the user's request into ONE strict JSON object for ComfyUI running Wan 2.2 TI2V 5B.\n"
+            "Be concise and fast: output ONLY the JSON object immediately.\n\n"
+            f"TARGET VIDEO CLIP: {target_width}x{target_height} · {frames} frames @ {fps} fps (~{duration_s}s).\n\n"
+            f"{mode_block}"
+            f"{scene_memory_block}\n"
+            "CRITICAL OUTPUT RULES:\n"
+            "1. `positive_prompt` MUST be 100% ENGLISH motion/cinematography description — never Spanish, never 'I will generate'.\n"
+            "2. `negative_prompt` MUST be comma-separated ENGLISH video artifacts to avoid (static frame, morphing, flicker, deformed hands).\n"
+            "3. `edit_instruction` MUST be empty string `\"\"` for T2V or a 1-sentence ENGLISH motion summary for I2V.\n"
+            "4. `assistant_reply` MUST be concise Spanish (1 sentence) describing the video clip being generated.\n"
+            "5. `reasoning` MUST be 1 short Spanish sentence explaining camera and motion choices.\n"
+            "6. Output ONLY a single valid JSON object with NO markdown fences and NO extra text.\n\n"
+            "REQUIRED JSON FORMAT:\n"
+            '{"positive_prompt":"<direct English video motion & camera description>","negative_prompt":"<English video avoid list>",'
+            '"edit_instruction":"<English I2V motion summary or empty string>","assistant_reply":"<1 Spanish sentence>",'
+            '"reasoning":"<1 short Spanish sentence>"}'
+        )
+
     async def translate(
         self,
         *,
@@ -578,7 +697,9 @@ class PromptTranslator:
         model_id: str,
         user_prompt: str,
         profile_id: str,
+        modality: ModalityId = "image",
         image_engine: ImageEngineId = "flux_kontext",
+        video_engine: VideoEngineId = "wan22_ti2v_5b",
         checkpoint_name: str | None = None,
         input_image_path: Path | None = None,
         has_mask: bool = False,
@@ -588,10 +709,25 @@ class PromptTranslator:
         quality_preset: QualityPresetId | str | None = None,
         context_length: int | None = None,
     ) -> PromptPlan:
-        """Translate user prompt (+ optional attached image/mask) into a validated PromptPlan."""
+        """Translate user prompt (+ optional attached image/mask) into a validated image or video PromptPlan."""
         raw_clean = user_prompt.strip()
         if not raw_clean:
             raise ValueError("User prompt cannot be empty.")
+
+        if modality == "video":
+            return await self._translate_video(
+                client=client,
+                model_id=model_id,
+                raw_clean=raw_clean,
+                video_engine=video_engine,
+                checkpoint_name=checkpoint_name,
+                input_image_path=input_image_path,
+                source_scene_prompt=source_scene_prompt,
+                chat_history=chat_history,
+                param_overrides=param_overrides,
+                quality_preset=quality_preset,
+                context_length=context_length,
+            )
 
         mode: Literal["t2i", "edit"] = "edit" if input_image_path is not None else "t2i"
 
@@ -803,6 +939,220 @@ class PromptTranslator:
             except (PromptTranslationError, ValidationError) as second_err:
                 raise PromptTranslationError(
                     f"Failed to validate PromptPlan after repair attempt: {second_err}"
+                ) from second_err
+
+    async def _translate_video(
+        self,
+        *,
+        client: BaseLLMClient,
+        model_id: str,
+        raw_clean: str,
+        video_engine: VideoEngineId,
+        checkpoint_name: str | None,
+        input_image_path: Path | None,
+        source_scene_prompt: str | None,
+        chat_history: list[dict[str, str]] | None,
+        param_overrides: dict[str, Any] | None,
+        quality_preset: QualityPresetId | str | None,
+        context_length: int | None,
+    ) -> PromptPlan:
+        """Translate a Spanish/English video prompt (T2V or I2V) into a validated Wan 2.2 PromptPlan."""
+        stage1_clean, _ = normalize_user_prompt(raw_clean)
+        proofread_ms = 0
+        clean_spanish = stage1_clean
+        if not looks_like_english_only(stage1_clean) and len(stage1_clean.split()) >= 2:
+            candidate_es, proofread_ms = await client.proofread_spanish(
+                model_id=model_id,
+                text=stage1_clean,
+                context_length=context_length,
+            )
+            validated_es = sanitize_spanish_proofread(stage1_clean, candidate_es)
+            if validated_es:
+                clean_spanish = validated_es
+
+        video_mode: Literal["t2v", "i2v"] = "i2v" if input_image_path is not None else "t2v"
+        recipe = get_video_recipe(str(quality_preset) if quality_preset else "fast")
+        overrides = param_overrides or {}
+        aspect = detect_video_aspect(
+            clean_spanish,
+            input_image_path=input_image_path,
+            override_aspect=str(overrides.get("aspect_ratio") or "") or None,
+        )
+        default_w, default_h = recipe.resolutions[aspect]
+        target_w = snap_video_dimension(int(overrides.get("width") or default_w))
+        target_h = snap_video_dimension(int(overrides.get("height") or default_h))
+        target_frames = snap_video_frames(int(overrides.get("frames") or recipe.frames))
+        target_fps = max(8, min(60, int(overrides.get("fps") or recipe.fps)))
+
+        models = await client.list_models()
+        model_meta = next((m for m in models if m.id == model_id), None)
+        has_vision = bool(
+            input_image_path is not None and model_meta is not None and model_meta.supports_vision
+        )
+
+        system_prompt = self.build_video_system_prompt(
+            video_mode=video_mode,
+            has_vision=has_vision,
+            target_width=target_w,
+            target_height=target_h,
+            frames=target_frames,
+            fps=target_fps,
+            source_scene_prompt=source_scene_prompt,
+        )
+        messages: list[ChatMessageInput] = [ChatMessageInput(role="system", content=system_prompt)]
+        for turn in (chat_history or [])[-4:]:
+            role = turn.get("role")
+            content = (turn.get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                messages.append(ChatMessageInput(role=role, content=content[:600]))
+        messages.append(
+            ChatMessageInput(
+                role="user",
+                content=clean_spanish,
+                image_path=input_image_path if has_vision else None,
+            )
+        )
+
+        use_json_mode = client.provider == "ollama"
+        token_budget = 2048 if client.provider == "lmstudio" else 900
+        response = await client.chat(
+            model_id=model_id,
+            messages=messages,
+            temperature=0.35,
+            max_tokens=token_budget,
+            context_length=context_length,
+            json_mode=use_json_mode,
+        )
+        total_duration_ms = proofread_ms + response.duration_ms
+
+        def _build_validated(raw_obj: dict[str, Any], ctx_len: int | None) -> PromptPlan:
+            positive = str(raw_obj.get("positive_prompt") or "").strip()
+            if len(positive) < 12:
+                raise PromptTranslationError("Missing or too-short `positive_prompt` in video LLM JSON.")
+            lang_issue = validate_english_visual_prompt(positive)
+            if lang_issue is not None:
+                raise PromptTranslationError(lang_issue)
+
+            negative = str(raw_obj.get("negative_prompt") or "").strip() or VIDEO_NEGATIVE_BASELINE
+            neg_low = negative.lower()
+            extra_video_negs = [
+                tok
+                for tok in ("static image", "frozen frame", "morphing limbs", "flickering", "watermark")
+                if tok not in neg_low
+            ]
+            if extra_video_negs:
+                negative = f"{negative.rstrip(', ')}, {', '.join(extra_video_negs)}"
+
+            edit_instr = (
+                (str(raw_obj.get("edit_instruction") or "").strip() or positive[:240])
+                if video_mode == "i2v"
+                else ""
+            )
+            assistant_reply = str(raw_obj.get("assistant_reply") or "").strip() or (
+                "Animando imagen con Wan 2.2 TI2V 5B."
+                if video_mode == "i2v"
+                else "Generando video con Wan 2.2 TI2V 5B."
+            )
+            reasoning = str(raw_obj.get("reasoning") or "").strip() or response.reasoning[:500]
+
+            raw_seed = overrides.get("seed")
+            if raw_seed in (None, "", 0, -1):
+                seed = _generate_seed()
+            else:
+                try:
+                    parsed_seed = int(raw_seed)
+                    seed = parsed_seed if parsed_seed > 0 else _generate_seed()
+                except (TypeError, ValueError):
+                    seed = _generate_seed()
+
+            params = GenerationParams(
+                width=target_w,
+                height=target_h,
+                steps=int(overrides.get("steps") or recipe.steps),
+                guidance=float(overrides.get("guidance") or recipe.cfg),
+                seed=seed,
+                sampler_name=str(overrides.get("sampler_name") or recipe.sampler_name),
+                scheduler=str(overrides.get("scheduler") or recipe.scheduler),
+                denoise=1.0,
+                pag_scale=0.0,
+                hires_polish=False,
+                detailer_mode="off",
+                frames=target_frames,
+                fps=target_fps,
+                shift=float(overrides.get("shift") or recipe.shift),
+            )
+            interpreted_es = "" if looks_like_english_only(clean_spanish) else clean_spanish
+            return PromptPlan(
+                modality="video",
+                mode="video",
+                video_mode=video_mode,
+                profile_id="video_wan22",
+                image_engine="flux_kontext",
+                video_engine=video_engine,
+                checkpoint_name=checkpoint_name or "Wan2.2-TI2V-5B-Q5_K_M.gguf",
+                interpreted_spanish=interpreted_es,
+                positive_prompt=positive,
+                negative_prompt=negative,
+                edit_instruction=edit_instr,
+                assistant_reply=assistant_reply,
+                reasoning=reasoning
+                or f"Wan 2.2 {video_mode.upper()} ({params.width}x{params.height}, {target_frames}f @ {target_fps}fps).",
+                params=params,
+                detailer_auto=False,
+                anatomy_guards=[],
+                auto_detailer_reason="",
+                used_vision=has_vision,
+                brain_provider=client.provider,
+                brain_model=model_id,
+                llm_duration_ms=total_duration_ms,
+                context_length=ctx_len,
+            )
+
+        try:
+            return _build_validated(extract_json_object(response.content), response.context_length)
+        except (PromptTranslationError, ValidationError) as first_err:
+            scene_ctx = (
+                f"\nVerified starting frame scene: {source_scene_prompt[:400]}"
+                if video_mode == "i2v" and source_scene_prompt
+                else ""
+            )
+            repair_messages = [
+                ChatMessageInput(
+                    role="system",
+                    content=(
+                        "Generate ONE strictly valid JSON object with keys: "
+                        "positive_prompt, negative_prompt, edit_instruction, assistant_reply, reasoning. "
+                        "CRITICAL: `positive_prompt` MUST be 45-95 words of vivid 100% ENGLISH video motion "
+                        "and camera description (no Spanish words, no static-photo phrasing). "
+                        "Return ONLY the raw JSON object."
+                    ),
+                ),
+                ChatMessageInput(
+                    role="user",
+                    content=(
+                        f"User video request: {clean_spanish}{scene_ctx}\n"
+                        f"Previous attempt error to fix: {first_err}\n"
+                        f"Snippet: {response.content[:300]}"
+                    ),
+                ),
+            ]
+            repair_resp = await client.chat(
+                model_id=model_id,
+                messages=repair_messages,
+                temperature=0.3,
+                max_tokens=token_budget,
+                context_length=context_length,
+                json_mode=use_json_mode,
+            )
+            total_duration_ms += repair_resp.duration_ms
+            try:
+                return _build_validated(
+                    extract_json_object(repair_resp.content),
+                    repair_resp.context_length or response.context_length,
+                )
+            except (PromptTranslationError, ValidationError) as second_err:
+                raise PromptTranslationError(
+                    f"Failed to validate video PromptPlan after repair attempt: {second_err}"
                 ) from second_err
 
     def _validate_plan(

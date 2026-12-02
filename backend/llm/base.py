@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 from PIL import Image
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 
@@ -71,14 +71,16 @@ class LLMResponse(BaseModel):
     context_length: int | None = None
 
 
+ModalityId = Literal["image", "video"]
 ImageEngineId = Literal["flux_kontext", "sdxl_checkpoint"]
+VideoEngineId = Literal["wan22_ti2v_5b"]
 DetailerMode = Literal["off", "face", "face_hands"]
 DetailerPreference = Literal["auto", "off", "face", "face_hands"]
 
 
 class GenerationParams(BaseModel):
-    width: int = Field(default=1024, ge=512, le=1536)
-    height: int = Field(default=1024, ge=512, le=1536)
+    width: int = Field(default=1024, ge=256, le=1536)
+    height: int = Field(default=1024, ge=256, le=1536)
     steps: int = Field(default=20, ge=8, le=40)
     guidance: float = Field(default=2.5, ge=1.0, le=12.0)
     seed: int = Field(default=0, ge=0, le=9_007_199_254_740_991)
@@ -88,15 +90,34 @@ class GenerationParams(BaseModel):
     pag_scale: float = Field(default=0.0, ge=0.0, le=10.0)
     hires_polish: bool = False
     detailer_mode: DetailerMode = "off"
+    frames: int | None = Field(default=None, ge=17, le=121)
+    fps: int | None = Field(default=None, ge=8, le=60)
+    shift: float | None = Field(default=None, ge=1.0, le=20.0)
 
-    @field_validator("width", "height", mode="before")
+    @model_validator(mode="before")
     @classmethod
-    def _snap_to_multiple_of_16(cls, value: object) -> int:
-        if value is None:
-            return 1024
-        num = int(float(value))
-        num = max(512, min(1536, num))
-        return max(512, (num // 16) * 16)
+    def _normalize_dimensions_for_modality(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        is_video = data.get("frames") is not None
+        min_dim = 256 if is_video else 512
+        stride = 32 if is_video else 16
+        updated = dict(data)
+        for key in ("width", "height"):
+            raw = updated.get(key)
+            if raw is None:
+                continue
+            num = max(min_dim, min(1536, int(float(raw))))
+            updated[key] = max(min_dim, (num // stride) * stride)
+        return updated
+
+    @field_validator("frames", mode="before")
+    @classmethod
+    def _snap_video_frames(cls, value: object) -> int | None:
+        if value is None or value == "":
+            return None
+        num = max(17, min(121, int(float(value))))
+        return ((num - 1) // 4) * 4 + 1
 
     @field_validator("steps", mode="before")
     @classmethod
@@ -114,11 +135,14 @@ class GenerationParams(BaseModel):
 
 
 class PromptPlan(BaseModel):
-    """Validated generation/edit plan translated by the local LLM for ComfyUI."""
+    """Validated generation/edit/video plan translated by the local LLM for ComfyUI."""
 
-    mode: Literal["t2i", "edit"]
+    modality: ModalityId = "image"
+    mode: Literal["t2i", "edit", "video"]
+    video_mode: Literal["t2v", "i2v"] | None = None
     profile_id: str
     image_engine: ImageEngineId = "flux_kontext"
+    video_engine: VideoEngineId | None = None
     checkpoint_name: str = "flux1-kontext-dev-Q4_K_M.gguf"
     interpreted_spanish: str = ""
     positive_prompt: str = Field(min_length=5)

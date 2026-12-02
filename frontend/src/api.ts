@@ -9,11 +9,15 @@ import type {
   GenerationProfile,
   ImageEngineId,
   ImageEngineOption,
+  ModalityId,
   ModelsResponse,
   QualityPreset,
   QualityPresetId,
   SystemStatus,
   TelemetryPayload,
+  VideoEngineId,
+  VideoEngineOption,
+  VideoPreset,
 } from "./types";
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -41,18 +45,24 @@ export const api = {
     profiles: GenerationProfile[];
     qualityPresets: QualityPreset[];
     imageEngines: ImageEngineOption[];
+    videoEngines: VideoEngineOption[];
+    videoPresets: VideoPreset[];
     detailer: DetailerCapabilities | null;
   }> => {
     const data = await requestJson<{
       profiles: GenerationProfile[];
       quality_presets?: QualityPreset[];
       image_engines?: ImageEngineOption[];
+      video_engines?: VideoEngineOption[];
+      video_presets?: VideoPreset[];
       detailer?: DetailerCapabilities;
     }>("/api/system/profiles");
     return {
       profiles: data.profiles,
       qualityPresets: data.quality_presets ?? [],
       imageEngines: data.image_engines ?? [],
+      videoEngines: data.video_engines ?? [],
+      videoPresets: data.video_presets ?? [],
       detailer: data.detailer ?? null,
     };
   },
@@ -126,7 +136,9 @@ export const api = {
       brain_provider?: BrainProvider;
       brain_model?: string;
       profile_id?: string;
+      modality?: ModalityId;
       image_engine?: ImageEngineId;
+      video_engine?: VideoEngineId;
       checkpoint_name?: string | null;
       quality_preset?: QualityPresetId;
       input_asset_id?: string | null;

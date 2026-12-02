@@ -24,7 +24,7 @@ from backend.image_engine.base import (
 )
 from backend.image_engine.comfyui_client import ComfyUIClient
 from backend.llm.agent_guard import AUTO_PROFILE_ID, resolve_auto_profile
-from backend.llm.base import BaseLLMClient, ImageEngineId
+from backend.llm.base import BaseLLMClient, ImageEngineId, ModalityId, VideoEngineId
 from backend.llm.lmstudio_client import LMStudioClient
 from backend.llm.ollama_client import OllamaClient
 from backend.llm.prompt_translator import PromptTranslator
@@ -210,7 +210,9 @@ class KronosOrchestrator:
         brain_provider: Literal["lmstudio", "ollama"] | None = None,
         brain_model: str | None = None,
         profile_id: str | None = None,
+        modality: ModalityId = "image",
         image_engine: ImageEngineId = "flux_kontext",
+        video_engine: VideoEngineId = "wan22_ti2v_5b",
         checkpoint_name: str | None = None,
         input_asset_id: str | None = None,
         mask_asset_id: str | None = None,
@@ -247,7 +249,7 @@ class KronosOrchestrator:
                 source_scene_prompt = str(origin_gen["positive_prompt"])
 
         mask_image_path: Path | None = None
-        if mask_asset_id:
+        if mask_asset_id and modality == "image":
             if input_image_path is None:
                 raise ValueError("`mask_asset_id` requires an attached `input_asset_id`.")
             mask_asset = self.repo.get_asset(mask_asset_id)
@@ -257,28 +259,35 @@ class KronosOrchestrator:
             if not mask_image_path.exists():
                 raise FileNotFoundError(f"Mask file missing on disk: {mask_image_path}")
 
+        is_video = modality == "video"
         active_profile = (
-            resolve_auto_profile(
-                user_prompt,
-                has_input_image=(input_image_path is not None),
-                has_mask=(mask_image_path is not None),
+            "video_wan22"
+            if is_video
+            else (
+                resolve_auto_profile(
+                    user_prompt,
+                    has_input_image=(input_image_path is not None),
+                    has_mask=(mask_image_path is not None),
+                )
+                if requested_profile == AUTO_PROFILE_ID
+                else requested_profile
             )
-            if requested_profile == AUTO_PROFILE_ID
-            else requested_profile
         )
 
-        # Keep chat's last used brain/model/profile synced (preserve 'auto' selection on chat)
+        # Keep chat's last used brain/model/profile synced (preserve image profile when running video)
         self.repo.update_chat(
             chat_id,
             brain_provider=provider,
             brain_model=model_id,
-            profile_id=requested_profile,
+            profile_id=chat["profile_id"] if is_video else requested_profile,
         )
 
-        mode: Literal["t2i", "edit"] = "edit" if input_image_path is not None else "t2i"
+        mode: Literal["t2i", "edit", "video"] = (
+            "video" if is_video else ("edit" if input_image_path is not None else "t2i")
+        )
 
-        # Pass prior chat history only for edits or explicit follow-up refinements so fresh T2I scenes stay clean
-        include_history = (mode == "edit") or is_followup_refinement(user_prompt)
+        # Pass prior chat history only for edits/I2V or explicit follow-up refinements
+        include_history = (mode == "edit") or (is_video and input_image_path is not None) or is_followup_refinement(user_prompt)
         prior_messages = (
             [
                 {"role": m["role"], "content": m["content"]}
@@ -294,22 +303,24 @@ class KronosOrchestrator:
             content=user_prompt.strip(),
             input_asset_id=input_asset_id,
         )
-        resolved_engine_name = (
-            "comfyui_sdxl" if image_engine == "sdxl_checkpoint" else self.image_engine.engine_name
-        )
-        if image_engine == "sdxl_checkpoint":
+        if is_video:
+            resolved_engine_name = "comfyui_wan22"
+            resolved_checkpoint = self.settings.wan_video_unet
+        elif image_engine == "sdxl_checkpoint":
+            resolved_engine_name = "comfyui_sdxl"
             available_ckpts = self.settings.list_local_sdxl_checkpoints()
             resolved_checkpoint = (
                 checkpoint_name
                 or (available_ckpts[0] if available_ckpts else self.settings.sdxl_default_checkpoint)
             )
         else:
+            resolved_engine_name = self.image_engine.engine_name
             resolved_checkpoint = self.settings.flux_kontext_unet
 
         generation = self.repo.create_generation(
             chat_id=chat_id,
             user_message_id=user_msg["id"],
-            modality="image",
+            modality=modality,
             mode=mode,
             brain_provider=provider,
             brain_model=model_id,
@@ -412,7 +423,9 @@ class KronosOrchestrator:
                     model_id=model_id,
                     user_prompt=user_prompt,
                     profile_id=requested_profile,
+                    modality=modality,
                     image_engine=image_engine,
+                    video_engine=video_engine,
                     checkpoint_name=resolved_checkpoint,
                     input_image_path=input_image_path,
                     has_mask=(mask_image_path is not None),
@@ -423,6 +436,9 @@ class KronosOrchestrator:
                     context_length=self.settings.lmstudio_context_length,
                 )
                 initial_params = plan.params.model_dump()
+                initial_params["modality"] = modality
+                if plan.video_mode:
+                    initial_params["video_mode"] = plan.video_mode
                 if plan.interpreted_spanish:
                     initial_params["interpreted_spanish"] = plan.interpreted_spanish
                 initial_params["detailer_auto"] = plan.detailer_auto
@@ -443,11 +459,17 @@ class KronosOrchestrator:
                     st2,
                     "llm_plan",
                     (
-                        "Prompt optimizado para SDXL."
-                        if image_engine == "sdxl_checkpoint"
-                        else "Prompt optimizado para FLUX.1 Kontext Dev."
+                        f"Prompt temporal optimizado para Wan 2.2 ({(plan.video_mode or 't2v').upper()})."
+                        if is_video
+                        else (
+                            "Prompt optimizado para SDXL."
+                            if image_engine == "sdxl_checkpoint"
+                            else "Prompt optimizado para FLUX.1 Kontext Dev."
+                        )
                     ),
                     details={
+                        "modality": modality,
+                        "video_mode": plan.video_mode,
                         "used_vision": plan.used_vision,
                         "context_length": plan.context_length,
                         "seed": plan.params.seed,
@@ -495,9 +517,13 @@ class KronosOrchestrator:
                 st5 = await begin_stage(
                     "comfy_execute",
                     (
-                        f"Ejecutando SDXL ({resolved_checkpoint}) en ComfyUI..."
-                        if image_engine == "sdxl_checkpoint"
-                        else "Ejecutando FLUX.1 Kontext Dev en ComfyUI..."
+                        f"Ejecutando Wan 2.2 TI2V 5B ({(plan.video_mode or 't2v').upper()}) en ComfyUI..."
+                        if is_video
+                        else (
+                            f"Ejecutando SDXL ({resolved_checkpoint}) en ComfyUI..."
+                            if image_engine == "sdxl_checkpoint"
+                            else "Ejecutando FLUX.1 Kontext Dev en ComfyUI..."
+                        )
                     ),
                 )
 
@@ -524,31 +550,51 @@ class KronosOrchestrator:
                     mime_type=exec_result.mime_type,
                     width=exec_result.width,
                     height=exec_result.height,
+                    duration_ms=exec_result.duration_ms_media,
                     size_bytes=exec_result.size_bytes,
                     sha256=exec_result.sha256,
                 )
                 await end_stage(
                     st5,
                     "comfy_execute",
-                    f"Imagen generada ({exec_result.width}x{exec_result.height}).",
+                    (
+                        f"Video generado ({exec_result.width}x{exec_result.height} · "
+                        f"{exec_result.frame_count or plan.params.frames}f @ {exec_result.fps or plan.params.fps}fps)."
+                        if is_video
+                        else f"Imagen generada ({exec_result.width}x{exec_result.height})."
+                    ),
                     details={
                         "prompt_id": exec_result.prompt_id,
                         "width": exec_result.width,
                         "height": exec_result.height,
                         "size_bytes": exec_result.size_bytes,
+                        "duration_ms_media": exec_result.duration_ms_media,
+                        "fps": exec_result.fps,
+                        "frame_count": exec_result.frame_count,
                     },
                 )
 
-                # ── Stage 6: Post-generation Smart VRAM Cleanup ───────────
-                st6 = await begin_stage("post_cleanup", "Liberando VRAM de ComfyUI tras finalizar...")
+                # ── Stage 6: Post-generation Smart VRAM/RAM Cleanup ───────
+                st6 = await begin_stage(
+                    "post_cleanup",
+                    (
+                        "Liberando VRAM y caché RAM de Wan 2.2 tras finalizar video..."
+                        if is_video
+                        else "Liberando VRAM de ComfyUI tras finalizar..."
+                    ),
+                )
                 if self.settings.comfyui_free_after_generation:
-                    # Keep warm ComfyUI RAM cache when pairing with light Ollama; full RAM purge for 18 GB LM Studio
-                    purge_ram = provider == "lmstudio"
+                    # Always purge RAM cache after video (~9 GB Wan2.2 + UMT5 + VAE) or LM Studio
+                    purge_ram = (provider == "lmstudio") or is_video
                     clean_res = await self.vram.release_comfyui(free_memory=purge_ram)
                     await end_stage(
                         st6,
                         "post_cleanup",
-                        "VRAM de GPU liberada correctamente.",
+                        (
+                            "VRAM y RAM de ComfyUI liberadas correctamente."
+                            if purge_ram
+                            else "VRAM de GPU liberada correctamente."
+                        ),
                         details=clean_res.details,
                     )
                 else:
@@ -566,19 +612,29 @@ class KronosOrchestrator:
                     content=plan.assistant_reply,
                 )
                 final_params = plan.params.model_dump()
+                final_params["modality"] = modality
                 final_params["actual_width"] = exec_result.width
                 final_params["actual_height"] = exec_result.height
                 final_params["quality_preset"] = quality_preset or "fast"
-                final_params["image_engine"] = (
-                    "sdxl_checkpoint" if exec_result.engine_name == "comfyui_sdxl" else image_engine
-                )
-                final_params["masked_inpaint"] = mask_image_path is not None
-                final_params["requested_profile"] = requested_profile
-                final_params["detailer_auto"] = plan.detailer_auto
-                if plan.anatomy_guards:
-                    final_params["anatomy_guards"] = plan.anatomy_guards
-                if plan.auto_detailer_reason:
-                    final_params["auto_detailer_reason"] = plan.auto_detailer_reason
+                if is_video:
+                    final_params["video_engine"] = video_engine
+                    final_params["video_mode"] = plan.video_mode or ("i2v" if input_image_path else "t2v")
+                    final_params["frames"] = exec_result.frame_count or plan.params.frames
+                    final_params["fps"] = exec_result.fps or plan.params.fps or 24
+                    final_params["duration_s"] = round(
+                        (exec_result.duration_ms_media or 0) / 1000.0, 2
+                    )
+                else:
+                    final_params["image_engine"] = (
+                        "sdxl_checkpoint" if exec_result.engine_name == "comfyui_sdxl" else image_engine
+                    )
+                    final_params["masked_inpaint"] = mask_image_path is not None
+                    final_params["requested_profile"] = requested_profile
+                    final_params["detailer_auto"] = plan.detailer_auto
+                    if plan.anatomy_guards:
+                        final_params["anatomy_guards"] = plan.anatomy_guards
+                    if plan.auto_detailer_reason:
+                        final_params["auto_detailer_reason"] = plan.auto_detailer_reason
                 if plan.interpreted_spanish:
                     final_params["interpreted_spanish"] = plan.interpreted_spanish
                 final_params["comfy_prompt_id"] = exec_result.prompt_id

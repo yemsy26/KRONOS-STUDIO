@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 
 from backend.api.deps import ContainerDep
-from backend.core.profiles import list_profiles, list_quality_presets
+from backend.core.profiles import list_profiles, list_quality_presets, list_video_presets
 from backend.llm import LLMError
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -129,10 +129,28 @@ async def get_profiles(container: ContainerDep) -> dict[str, Any]:
             "supports_negative_cfg": True,
         },
     ]
+    video_info = container.settings.detect_local_video_assets()
+    video_engines = [
+        {
+            "id": "wan22_ti2v_5b",
+            "label": "Wan 2.2 TI2V 5B",
+            "description": "Modelo híbrido Texto-a-Video e Imagen-a-Video (GGUF Q5_K_M · 24 fps · 8 GB VRAM)",
+            "unet_name": str(video_info["unet_name"]),
+            "text_encoder": str(video_info["text_encoder"]),
+            "vae_name": str(video_info["vae_name"]),
+            "available": bool(video_info["available"]),
+            "vhs_installed": bool(video_info["vhs_installed"]),
+            "missing_files": list(video_info["missing_files"]),  # type: ignore[arg-type]
+            "supports_t2v": True,
+            "supports_i2v": True,
+        }
+    ]
     return {
         "profiles": [p.model_dump() for p in list_profiles()],
         "quality_presets": [q.model_dump() for q in list_quality_presets()],
         "image_engines": image_engines,
+        "video_engines": video_engines,
+        "video_presets": [v.model_dump() for v in list_video_presets()],
         "detailer": container.settings.detect_local_detailer_models(),
     }
 

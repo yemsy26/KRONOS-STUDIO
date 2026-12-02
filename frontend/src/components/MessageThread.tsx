@@ -5,6 +5,7 @@ import {
   Clock,
   Copy,
   Download,
+  Film,
   ImagePlus,
   Maximize2,
   Sparkles,
@@ -66,12 +67,14 @@ const QUICK_STARTERS: Array<{
 interface MessageThreadProps {
   messages: MessageRecord[];
   profiles: GenerationProfile[];
+  videoAvailable: boolean;
   isGenerating: boolean;
   liveStartedAtMs: number | null;
   liveEvents: PipelineProgressEvent[];
   isCancelling: boolean;
   onCancelGeneration: () => void;
   onUseOutputAsReference: (asset: AssetRecord) => void;
+  onAnimateOutputImage: (asset: AssetRecord) => void;
   onReuseSeed: (seed: number) => void;
   onPickStarter: (prompt: string, profileId: string) => void;
 }
@@ -79,12 +82,14 @@ interface MessageThreadProps {
 export function MessageThread({
   messages,
   profiles,
+  videoAvailable,
   isGenerating,
   liveStartedAtMs,
   liveEvents,
   isCancelling,
   onCancelGeneration,
   onUseOutputAsReference,
+  onAnimateOutputImage,
   onReuseSeed,
   onPickStarter,
 }: MessageThreadProps) {
@@ -173,11 +178,17 @@ export function MessageThread({
               <AssistantGenerationCard
                 key={msg.id}
                 message={msg}
+                videoAvailable={videoAvailable}
                 profileLabel={
-                  msg.generation ? profileName(msg.generation.profile_id) : "Estudio"
+                  msg.generation
+                    ? msg.generation.modality === "video" || msg.generation.mode === "video"
+                      ? "Video Wan 2.2"
+                      : profileName(msg.generation.profile_id)
+                    : "Estudio"
                 }
                 onInspectUrl={setLightboxUrl}
                 onUseOutputAsReference={onUseOutputAsReference}
+                onAnimateOutputImage={onAnimateOutputImage}
                 onReuseSeed={onReuseSeed}
               />
             ),
@@ -224,15 +235,19 @@ export function MessageThread({
 
 function AssistantGenerationCard({
   message,
+  videoAvailable,
   profileLabel,
   onInspectUrl,
   onUseOutputAsReference,
+  onAnimateOutputImage,
   onReuseSeed,
 }: {
   message: MessageRecord;
+  videoAvailable: boolean;
   profileLabel: string;
   onInspectUrl: (url: string) => void;
   onUseOutputAsReference: (asset: AssetRecord) => void;
+  onAnimateOutputImage: (asset: AssetRecord) => void;
   onReuseSeed: (seed: number) => void;
 }) {
   const [showRecipe, setShowRecipe] = useState(true);
@@ -268,9 +283,25 @@ function AssistantGenerationCard({
       ? gen.params.interpreted_spanish.trim()
       : "";
   const denoise = typeof gen?.params?.denoise === "number" ? gen.params.denoise : null;
+  const isVideo =
+    gen?.modality === "video" ||
+    gen?.mode === "video" ||
+    gen?.engine_name === "comfyui_wan22" ||
+    gen?.output_asset?.asset_type === "video";
+  const videoModeLabel = gen?.params?.video_mode === "i2v" ? "I2V" : "T2V";
+  const videoFrames = typeof gen?.params?.frames === "number" ? gen.params.frames : null;
+  const videoFps = typeof gen?.params?.fps === "number" ? gen.params.fps : null;
+  const videoShift = typeof gen?.params?.shift === "number" ? gen.params.shift : null;
+  const videoDurationSec =
+    typeof gen?.params?.duration_s === "number"
+      ? gen.params.duration_s
+      : gen?.output_asset?.duration_ms
+        ? Number((gen.output_asset.duration_ms / 1000).toFixed(1))
+        : null;
   const isSdxl =
-    gen?.engine_name === "comfyui_sdxl" || gen?.params?.image_engine === "sdxl_checkpoint";
-  const engineShortName = isSdxl ? "SDXL" : "FLUX.1 Kontext";
+    !isVideo &&
+    (gen?.engine_name === "comfyui_sdxl" || gen?.params?.image_engine === "sdxl_checkpoint");
+  const engineShortName = isVideo ? "Wan 2.2 TI2V 5B" : isSdxl ? "SDXL" : "FLUX.1 Kontext";
   const totalStageMs =
     gen?.stages?.reduce((acc, s) => acc + Math.max(0, s.duration_ms ?? 0), 0) ||
     gen?.total_duration_ms ||
@@ -281,26 +312,36 @@ function AssistantGenerationCard({
       {/* Assistant Summary */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <div className="flex h-6 w-6 items-center justify-center rounded-md bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30">
-            <Wand2 className="h-3.5 w-3.5" />
+          <div
+            className={`flex h-6 w-6 items-center justify-center rounded-md ring-1 ${
+              isVideo
+                ? "bg-fuchsia-500/15 text-fuchsia-300 ring-fuchsia-500/35"
+                : "bg-emerald-500/15 text-emerald-300 ring-emerald-500/30"
+            }`}
+          >
+            {isVideo ? <Film className="h-3.5 w-3.5" /> : <Wand2 className="h-3.5 w-3.5" />}
           </div>
           <span className="text-xs font-semibold text-slate-200">KRONOS STUDIO</span>
           {gen && (
             <>
               <span
                 className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                  isSdxl
-                    ? "bg-sky-500/15 text-sky-300 ring-1 ring-sky-500/30"
-                    : "bg-slate-800 text-amber-300"
+                  isVideo
+                    ? "bg-fuchsia-500/15 text-fuchsia-200 ring-1 ring-fuchsia-500/35"
+                    : isSdxl
+                      ? "bg-sky-500/15 text-sky-300 ring-1 ring-sky-500/30"
+                      : "bg-slate-800 text-amber-300"
                 }`}
               >
-                {isSdxl
-                  ? gen.mode === "edit"
-                    ? "SDXL Img2Img"
-                    : "T2I SDXL"
-                  : gen.mode === "edit"
-                    ? "Edición Kontext"
-                    : "T2I Kontext"}
+                {isVideo
+                  ? `Wan 2.2 ${videoModeLabel}`
+                  : isSdxl
+                    ? gen.mode === "edit"
+                      ? "SDXL Img2Img"
+                      : "T2I SDXL"
+                    : gen.mode === "edit"
+                      ? "Edición Kontext"
+                      : "T2I Kontext"}
               </span>
               <span className="rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-400">
                 {profileLabel}
@@ -319,10 +360,21 @@ function AssistantGenerationCard({
 
       <p className="mt-2.5 text-[13px] leading-relaxed text-slate-300">{message.content}</p>
 
-      {/* Output Visual */}
+      {/* Output Visual (Video Player or Image / Before-After) */}
       {gen?.output_asset && (
         <div className="mt-3.5 space-y-2.5">
-          {gen.mode === "edit" && gen.input_asset ? (
+          {isVideo ? (
+            <div className="overflow-hidden rounded-xl border border-fuchsia-500/25 bg-[#090b10]">
+              <video
+                src={gen.output_asset.url}
+                controls
+                loop
+                playsInline
+                preload="metadata"
+                className="block max-h-[540px] w-full bg-black object-contain"
+              />
+            </div>
+          ) : gen.mode === "edit" && gen.input_asset ? (
             <BeforeAfterCompare
               beforeUrl={gen.input_asset.url}
               afterUrl={gen.output_asset.url}
@@ -355,7 +407,18 @@ function AssistantGenerationCard({
                   {gen.output_asset.width}×{gen.output_asset.height} px
                 </span>
               )}
-              <span>· {(gen.output_asset.size_bytes / 1024).toFixed(0)} KB</span>
+              {isVideo && videoFrames && videoFps && (
+                <span className="text-fuchsia-300">
+                  · {videoFrames}f @ {videoFps} fps
+                  {videoDurationSec ? ` (${videoDurationSec}s)` : ""}
+                </span>
+              )}
+              <span>
+                ·{" "}
+                {gen.output_asset.size_bytes >= 1024 * 1024
+                  ? `${(gen.output_asset.size_bytes / (1024 * 1024)).toFixed(2)} MB`
+                  : `${(gen.output_asset.size_bytes / 1024).toFixed(0)} KB`}
+              </span>
               {steps !== undefined && <span>· {String(steps)} pasos</span>}
               {guidance !== undefined && <span>· G {String(guidance)}</span>}
               {seed !== null && (
@@ -370,22 +433,41 @@ function AssistantGenerationCard({
               )}
             </div>
 
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => onUseOutputAsReference(gen.output_asset!)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/20"
-              >
-                <ImagePlus className="h-3.5 w-3.5" />
-                Editar esta imagen
-              </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!isVideo && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onUseOutputAsReference(gen.output_asset!)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/20"
+                  >
+                    <ImagePlus className="h-3.5 w-3.5" />
+                    Editar esta imagen
+                  </button>
+                  {videoAvailable && (
+                    <button
+                      type="button"
+                      onClick={() => onAnimateOutputImage(gen.output_asset!)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-fuchsia-500/35 bg-fuchsia-500/10 px-2.5 py-1 text-[11px] font-medium text-fuchsia-200 transition hover:bg-fuchsia-500/20"
+                      title="Enviar esta imagen a Wan 2.2 TI2V 5B (I2V) para animarla en video MP4"
+                    >
+                      <Film className="h-3.5 w-3.5" />
+                      Animar esta imagen
+                    </button>
+                  )}
+                </>
+              )}
               <a
                 href={gen.output_asset.url}
-                download={`kronos_${gen.id.slice(0, 8)}.png`}
+                download={
+                  isVideo
+                    ? `kronos_video_${gen.id.slice(0, 8)}.mp4`
+                    : `kronos_${gen.id.slice(0, 8)}.png`
+                }
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-800/70 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:bg-slate-700"
               >
                 <Download className="h-3.5 w-3.5" />
-                PNG
+                {isVideo ? "MP4" : "PNG"}
               </a>
               <button
                 type="button"
@@ -461,9 +543,11 @@ function AssistantGenerationCard({
               <div>
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] font-semibold tracking-wider text-rose-400 uppercase">
-                    {isSdxl
-                      ? "Prompt Negativo activo (CFG SDXL)"
-                      : "Prompt Negativo / Restricciones registradas"}
+                    {isVideo
+                      ? "Prompt Negativo temporal (CFG Wan 2.2)"
+                      : isSdxl
+                        ? "Prompt Negativo activo (CFG SDXL)"
+                        : "Prompt Negativo / Restricciones registradas"}
                   </span>
                   <button
                     type="button"
@@ -533,6 +617,17 @@ function AssistantGenerationCard({
             {samplerName !== undefined && (
               <span className="rounded bg-slate-800/90 px-2 py-0.5 font-mono">
                 Sampler: {String(samplerName)}/{String(scheduler ?? "beta")}
+              </span>
+            )}
+            {isVideo && videoFrames && videoFps && (
+              <span className="rounded bg-fuchsia-500/15 px-2 py-0.5 font-mono text-fuchsia-200">
+                Video: {videoModeLabel} · {videoFrames}f @ {videoFps} fps
+                {videoDurationSec ? ` (${videoDurationSec}s)` : ""}
+              </span>
+            )}
+            {isVideo && videoShift !== null && (
+              <span className="rounded bg-slate-800/90 px-2 py-0.5 font-mono">
+                Shift: {videoShift}
               </span>
             )}
             {pagScale > 0 && (

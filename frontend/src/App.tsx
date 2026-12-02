@@ -18,19 +18,31 @@ import type {
   GenerationProfile,
   ImageEngineId,
   ImageEngineOption,
+  ModalityId,
   ModelsResponse,
   PipelineProgressEvent,
   QualityPresetId,
   SystemStatus,
   TelemetryPayload,
+  VideoEngineOption,
+  VideoPreset,
 } from "./types";
 
+const STORAGE_KEY_MODALITY = "kronos_modality";
 const STORAGE_KEY_ENGINE = "kronos_image_engine";
 const STORAGE_KEY_CHECKPOINT = "kronos_sdxl_checkpoint";
 const STORAGE_KEY_PRESET = "kronos_quality_preset";
 const STORAGE_KEY_DETAILER = "kronos_detailer_mode";
 const STORAGE_KEY_AUTO_MODE = "kronos_auto_mode";
 const STORAGE_KEY_MANUAL_PROFILE = "kronos_manual_profile";
+
+function readStoredModality(): ModalityId {
+  try {
+    return window.localStorage.getItem(STORAGE_KEY_MODALITY) === "video" ? "video" : "image";
+  } catch {
+    return "image";
+  }
+}
 
 function readStoredAutoMode(): boolean {
   try {
@@ -99,11 +111,14 @@ export function App() {
   const [modelsData, setModelsData] = useState<ModelsResponse | null>(null);
   const [profiles, setProfiles] = useState<GenerationProfile[]>([]);
   const [imageEngines, setImageEngines] = useState<ImageEngineOption[]>([]);
+  const [videoEngines, setVideoEngines] = useState<VideoEngineOption[]>([]);
+  const [videoPresets, setVideoPresets] = useState<VideoPreset[]>([]);
   const [detailerCaps, setDetailerCaps] = useState<DetailerCapabilities | null>(null);
 
   // Composer state synced to active chat + persisted studio preferences
   const [provider, setProvider] = useState<BrainProvider>("lmstudio");
   const [modelId, setModelId] = useState("");
+  const [modality, setModality] = useState<ModalityId>(readStoredModality);
   const [autoMode, setAutoMode] = useState<boolean>(readStoredAutoMode);
   const [manualProfileId, setManualProfileId] = useState<string>(readStoredManualProfile);
   const [imageEngine, setImageEngine] = useState<ImageEngineId>(readStoredEngine);
@@ -160,7 +175,13 @@ export function App() {
     setModelsData(models);
     setProfiles(profData.profiles);
     setImageEngines(profData.imageEngines);
+    setVideoEngines(profData.videoEngines);
+    setVideoPresets(profData.videoPresets);
     setDetailerCaps(profData.detailer);
+    const wanInfo = profData.videoEngines.find((e) => e.id === "wan22_ti2v_5b");
+    if (wanInfo && !wanInfo.available) {
+      setModality("image");
+    }
     const sdxlInfo = profData.imageEngines.find((e) => e.id === "sdxl_checkpoint");
     if (sdxlInfo && !sdxlInfo.available) {
       setImageEngine("flux_kontext");
@@ -287,9 +308,10 @@ export function App() {
     };
   }, [attachJobStream, loadChats, loadThread, refreshSystem, showNotice]);
 
-  // Persist studio mode, engine, checkpoint, quality preset, manual profile & detailer across reloads
+  // Persist studio mode, modality, engine, checkpoint, quality preset, manual profile & detailer across reloads
   useEffect(() => {
     try {
+      window.localStorage.setItem(STORAGE_KEY_MODALITY, modality);
       window.localStorage.setItem(STORAGE_KEY_AUTO_MODE, String(autoMode));
       window.localStorage.setItem(STORAGE_KEY_MANUAL_PROFILE, manualProfileId);
       window.localStorage.setItem(STORAGE_KEY_ENGINE, imageEngine);
@@ -301,7 +323,7 @@ export function App() {
     } catch {
       // ignore storage quota / private mode failures
     }
-  }, [autoMode, manualProfileId, imageEngine, qualityPreset, checkpointName, detailerMode]);
+  }, [modality, autoMode, manualProfileId, imageEngine, qualityPreset, checkpointName, detailerMode]);
 
   // Live hardware telemetry polling (every 3s)
   useEffect(() => {
@@ -459,22 +481,38 @@ export function App() {
     const currentMask = maskAsset;
 
     try {
-      const mergedParams: GenerationParamsOverride = autoMode
-        ? { detailer_mode: "auto" }
-        : {
-            ...paramsOverride,
-            ...(detailerCaps?.available ? { detailer_mode: detailerMode } : {}),
-          };
+      const mergedParams: GenerationParamsOverride =
+        modality === "video"
+          ? autoMode
+            ? {}
+            : {
+                ...(paramsOverride.aspect_ratio
+                  ? { aspect_ratio: paramsOverride.aspect_ratio }
+                  : {}),
+                ...(paramsOverride.frames ? { frames: paramsOverride.frames } : {}),
+                ...(paramsOverride.steps ? { steps: paramsOverride.steps } : {}),
+                ...(paramsOverride.guidance ? { guidance: paramsOverride.guidance } : {}),
+                ...(paramsOverride.seed ? { seed: paramsOverride.seed } : {}),
+              }
+          : autoMode
+            ? { detailer_mode: "auto" }
+            : {
+                ...paramsOverride,
+                ...(detailerCaps?.available ? { detailer_mode: detailerMode } : {}),
+              };
       const job = await api.startGeneration(activeChatId, {
         prompt: currentPrompt,
         brain_provider: provider,
         brain_model: modelId,
         profile_id: autoMode ? "auto" : manualProfileId,
+        modality,
         image_engine: imageEngine,
-        checkpoint_name: imageEngine === "sdxl_checkpoint" ? checkpointName || null : null,
+        video_engine: "wan22_ti2v_5b",
+        checkpoint_name:
+          modality === "image" && imageEngine === "sdxl_checkpoint" ? checkpointName || null : null,
         quality_preset: qualityPreset,
         input_asset_id: currentAsset?.id ?? null,
-        mask_asset_id: currentAsset && currentMask ? currentMask.id : null,
+        mask_asset_id: modality === "image" && currentAsset && currentMask ? currentMask.id : null,
         params: Object.keys(mergedParams).length > 0 ? mergedParams : undefined,
       });
       setPrompt("");
@@ -591,15 +629,26 @@ export function App() {
         <MessageThread
           messages={thread?.messages ?? []}
           profiles={profiles}
+          videoAvailable={Boolean(videoEngines.some((e) => e.available))}
           isGenerating={activeJob !== null && activeJob.chat_id === activeChatId}
           liveStartedAtMs={liveStartedAtMs}
           liveEvents={liveEvents}
           isCancelling={isCancelling}
           onCancelGeneration={() => void handleCancel()}
           onUseOutputAsReference={(asset) => {
+            setModality("image");
             setAttachedAsset(asset);
             setMaskAsset(null);
             showNotice("info", "Imagen cargada como referencia. Puedes pintar máscara para editar solo una zona.");
+          }}
+          onAnimateOutputImage={(asset) => {
+            setModality("video");
+            setAttachedAsset(asset);
+            setMaskAsset(null);
+            showNotice(
+              "info",
+              "Imagen cargada para animar con Wan 2.2 (I2V). Describe el movimiento y la cámara.",
+            );
           }}
           onReuseSeed={(seed) => {
             setAutoMode(false);
@@ -607,6 +656,7 @@ export function App() {
             showNotice("info", `Modo Manual activado con semilla ${seed} en Parámetros.`);
           }}
           onPickStarter={(starterPrompt, starterProfile) => {
+            setModality("image");
             setPrompt(starterPrompt);
             if (!autoMode) {
               void handleProfileChange(starterProfile);
@@ -618,11 +668,14 @@ export function App() {
           prompt={prompt}
           provider={provider}
           modelId={modelId}
+          modality={modality}
           autoMode={autoMode}
           profileId={profileId}
           imageEngine={imageEngine}
           checkpointName={checkpointName}
           imageEngines={imageEngines}
+          videoEngines={videoEngines}
+          videoPresets={videoPresets}
           qualityPreset={qualityPreset}
           detailerMode={detailerMode}
           detailerCapabilities={detailerCaps}
@@ -637,6 +690,12 @@ export function App() {
           onPromptChange={setPrompt}
           onProviderChange={(p) => void handleProviderChange(p)}
           onModelChange={(m) => void handleModelChange(m)}
+          onModalityChange={(nextMod) => {
+            setModality(nextMod);
+            if (nextMod === "video") {
+              setMaskAsset(null);
+            }
+          }}
           onAutoModeChange={(nextAuto) => void handleAutoModeChange(nextAuto)}
           onProfileChange={(p) => void handleProfileChange(p)}
           onImageEngineChange={setImageEngine}

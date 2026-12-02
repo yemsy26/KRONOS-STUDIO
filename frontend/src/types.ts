@@ -1,6 +1,42 @@
 export type BrainProvider = "lmstudio" | "ollama";
+export type ModalityId = "image" | "video";
 export type ImageEngineId = "flux_kontext" | "sdxl_checkpoint";
+export type VideoEngineId = "wan22_ti2v_5b";
+export type VideoAspectKind = "landscape" | "portrait" | "square";
 export type QualityPresetId = "fast" | "balanced" | "quality";
+
+export interface VideoEngineOption {
+  id: VideoEngineId;
+  label: string;
+  description: string;
+  unet_name: string;
+  text_encoder: string;
+  vae_name: string;
+  available: boolean;
+  vhs_installed: boolean;
+  missing_files: string[];
+  supports_t2v: boolean;
+  supports_i2v: boolean;
+}
+
+export interface VideoPreset {
+  id: QualityPresetId;
+  label: string;
+  description: string;
+  steps: number;
+  cfg: number;
+  shift: number;
+  sampler_name: string;
+  scheduler: string;
+  fps: number;
+  frames: number;
+  duration_s: number;
+  resolutions: {
+    landscape: [number, number];
+    portrait: [number, number];
+    square: [number, number];
+  };
+}
 
 export interface ImageEngineOption {
   id: ImageEngineId;
@@ -165,6 +201,7 @@ export interface AssetRecord {
   mime_type: string;
   width: number | null;
   height: number | null;
+  duration_ms?: number | null;
   size_bytes: number;
   sha256: string;
   created_at: string;
@@ -268,4 +305,8 @@ export interface GenerationParamsOverride {
   denoise?: number;
   seed?: number;
   detailer_mode?: DetailerPreference;
+  frames?: number;
+  fps?: number;
+  shift?: number;
+  aspect_ratio?: VideoAspectKind;
 }

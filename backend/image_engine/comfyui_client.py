@@ -21,6 +21,7 @@ import websockets
 from PIL import Image
 
 from backend.config import Settings, get_settings
+from backend.core.profiles import snap_video_dimension, snap_video_frames
 from backend.image_engine.base import (
     BaseMediaEngine,
     EngineHealthStatus,
@@ -36,12 +37,14 @@ from backend.llm.base import PromptPlan
 logger = logging.getLogger(__name__)
 
 NODE_STAGE_LABELS: dict[str, str] = {
-    "UnetLoaderGGUF": "Cargando FLUX.1 Kontext Dev (Q4_K_M GGUF)",
+    "UnetLoaderGGUF": "Cargando modelo de difusión GGUF",
     "ModelSamplingFlux": "Ajustando desplazamiento FLUX a resolución",
+    "ModelSamplingSD3": "Configurando desplazamiento temporal Wan 2.2 (shift=8)",
     "DualCLIPLoaderGGUF": "Cargando codificadores CLIP-L + T5-XXL",
+    "CLIPLoaderGGUF": "Cargando codificador de texto UMT5-XXL (Wan)",
     "CheckpointLoaderSimple": "Cargando checkpoint SDXL",
     "PerturbedAttentionGuidance": "Activando Perturbed Attention Guidance (PAG)",
-    "VAELoader": "Cargando VAE de FLUX",
+    "VAELoader": "Cargando VAE",
     "LoadImage": "Cargando imagen de referencia",
     "LoadImageMask": "Cargando máscara de edición local",
     "GrowMaskWithBlur": "Suavizando bordes de máscara",
@@ -58,11 +61,16 @@ NODE_STAGE_LABELS: dict[str, str] = {
     "FluxGuidance": "Aplicando guía FLUX",
     "EmptySD3LatentImage": "Preparando latente inicial",
     "EmptyLatentImage": "Preparando latente inicial SDXL",
-    "KSampler": "Generando imagen (KSampler)",
+    "Wan22ImageToVideoLatent": "Preparando latente temporal Wan 2.2 (48 ch)",
+    "KSampler": "Generando latente (KSampler)",
     "UltralyticsDetectorProvider": "Cargando detector YOLO (rostro/manos)",
     "FaceDetailer": "Refinando detalle local (FaceDetailer)",
     "VAEDecode": "Decodificando imagen (VAE)",
+    "VAEDecodeTiled": "Decodificando frames de video (VAEDecodeTiled)",
     "SaveImage": "Guardando imagen generada",
+    "VHS_VideoCombine": "Codificando video MP4 (H.264)",
+    "CreateVideo": "Ensamblando secuencia de video",
+    "SaveVideo": "Guardando video MP4",
 }
 
 
@@ -370,8 +378,55 @@ class ComfyUIClient(BaseMediaEngine):
         except (httpx.HTTPError, ValueError, KeyError, IndexError):
             return {"available": False, "face_ready": False, "hand_ready": False, "bbox_models": []}
 
+    async def get_video_capabilities(self) -> dict[str, Any]:
+        """Query live ComfyUI `/object_info` for Wan 2.2 TI2V 5B + VHS_VideoCombine availability."""
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                wan_resp = await client.get(f"{self.base_url}/object_info/Wan22ImageToVideoLatent")
+                vhs_resp = await client.get(f"{self.base_url}/object_info/VHS_VideoCombine")
+                unet_resp = await client.get(f"{self.base_url}/object_info/UnetLoaderGGUF")
+            has_wan_node = wan_resp.status_code == 200 and "Wan22ImageToVideoLatent" in wan_resp.json()
+            has_vhs = vhs_resp.status_code == 200 and "VHS_VideoCombine" in vhs_resp.json()
+            unet_models: list[str] = []
+            if unet_resp.status_code == 200:
+                raw_unets = (
+                    unet_resp.json()
+                    .get("UnetLoaderGGUF", {})
+                    .get("input", {})
+                    .get("required", {})
+                    .get("unet_name", [[]])
+                )
+                if raw_unets and isinstance(raw_unets[0], list):
+                    unet_models = list(raw_unets[0])
+            has_wan_model = self.settings.wan_video_unet in unet_models
+            return {
+                "available": has_wan_node and has_wan_model,
+                "has_wan_node": has_wan_node,
+                "has_wan_model": has_wan_model,
+                "use_vhs": has_vhs,
+            }
+        except (httpx.HTTPError, ValueError, KeyError, IndexError):
+            return {
+                "available": False,
+                "has_wan_node": False,
+                "has_wan_model": False,
+                "use_vhs": True,
+            }
+
     @staticmethod
-    def _step_label_prefix(node_id: str, *, is_sdxl: bool, is_masked: bool = False) -> str:
+    def _step_label_prefix(
+        node_id: str,
+        *,
+        is_sdxl: bool,
+        is_masked: bool = False,
+        is_video: bool = False,
+    ) -> str:
+        if is_video:
+            if node_id == "10":
+                return "Codificando MP4 frame"
+            if node_id == "9":
+                return "Decodificando VAE"
+            return "Generando video Wan 2.2"
         if node_id == "21":
             return "Refinando rostro"
         if node_id == "23":
@@ -392,13 +447,14 @@ class ComfyUIClient(BaseMediaEngine):
         mask_image_path: Path | None = None,
         progress_callback: ProgressCallback | None = None,
     ) -> MediaExecutionResult:
-        """Execute FLUX.1 Kontext or SDXL workflow (T2I, Edit, Masked Inpaint, FaceDetailer)."""
+        """Execute FLUX.1 Kontext, SDXL, or Wan 2.2 TI2V 5B video workflow in ComfyUI."""
         t0 = time.perf_counter()
         output_dir.mkdir(parents=True, exist_ok=True)
         short_id = generation_id[:10]
 
+        is_video = plan.modality == "video"
         enable_detailer = False
-        if plan.params.detailer_mode != "off":
+        if not is_video and plan.params.detailer_mode != "off":
             caps = await self.get_detailer_capabilities()
             if caps["face_ready"]:
                 enable_detailer = True
@@ -415,11 +471,28 @@ class ComfyUIClient(BaseMediaEngine):
                 )
                 plan.params.detailer_mode = "off"
 
-        is_masked = mask_image_path is not None and plan.mode == "edit"
-        is_sdxl = plan.image_engine == "sdxl_checkpoint" or (
-            is_masked and bool(self.settings.list_local_sdxl_checkpoints())
+        is_masked = (not is_video) and mask_image_path is not None and plan.mode == "edit"
+        is_sdxl = (not is_video) and (
+            plan.image_engine == "sdxl_checkpoint"
+            or (is_masked and bool(self.settings.list_local_sdxl_checkpoints()))
         )
-        if is_sdxl:
+        if is_video:
+            active_engine_name = "comfyui_wan22"
+            active_checkpoint = self.settings.wan_video_unet
+            video_caps = await self.get_video_capabilities()
+            use_vhs = bool(video_caps.get("use_vhs", True))
+            uploaded_start: str | None = None
+            if input_image_path is not None:
+                uploaded_start = await self.upload_image(input_image_path)
+            mode_tag = "i2v" if uploaded_start else "t2v"
+            workflow = self.workflow_builder.build_wan22_video(
+                plan=plan,
+                comfy_input_image=uploaded_start,
+                filename_prefix=f"kronos_wan22_{mode_tag}_{short_id}",
+                use_vhs=use_vhs,
+            )
+            sampler_node_ids = {"8"}
+        elif is_sdxl:
             active_engine_name = "comfyui_sdxl"
             sdxl_list = self.settings.list_local_sdxl_checkpoints()
             active_checkpoint = (
@@ -502,7 +575,8 @@ class ComfyUIClient(BaseMediaEngine):
                 prompt_id = await self._submit_prompt(workflow, client_id)
 
                 while True:
-                    raw_msg = await asyncio.wait_for(ws.recv(), timeout=600.0)
+                    ws_timeout = 900.0 if is_video else 600.0
+                    raw_msg = await asyncio.wait_for(ws.recv(), timeout=ws_timeout)
                     if isinstance(raw_msg, bytes):
                         continue
                     try:
@@ -555,7 +629,7 @@ class ComfyUIClient(BaseMediaEngine):
                                 detailer_steps_seen[step_node] += 1
                             pct = round(min(100.0, (step_val / step_max) * 100.0), 1)
                             label_prefix = self._step_label_prefix(
-                                step_node, is_sdxl=is_sdxl, is_masked=is_masked
+                                step_node, is_sdxl=is_sdxl, is_masked=is_masked, is_video=is_video
                             )
                             await _emit_progress(
                                 progress_callback,
@@ -592,7 +666,7 @@ class ComfyUIClient(BaseMediaEngine):
                                     detailer_steps_seen[nid] += 1
                                 pct = round(min(100.0, (step_val / step_max) * 100.0), 1)
                                 label_prefix = self._step_label_prefix(
-                                    nid, is_sdxl=is_sdxl, is_masked=is_masked
+                                    nid, is_sdxl=is_sdxl, is_masked=is_masked, is_video=is_video
                                 )
                                 await _emit_progress(
                                     progress_callback,
@@ -634,21 +708,47 @@ class ComfyUIClient(BaseMediaEngine):
                 ),
             )
 
-        image_bytes, mime_type = await self._download_generated_image(prompt_id)
-        ext = ".png" if "png" in mime_type else ".jpg"
+        media_bytes, mime_type, remote_filename = await self._download_generated_media(
+            prompt_id, modality="video" if is_video else "image"
+        )
+        remote_ext = Path(remote_filename).suffix.lower() if remote_filename else ""
+        if is_video:
+            if remote_ext in (".mp4", ".webm", ".webp", ".mov", ".mkv"):
+                ext = remote_ext
+            elif "webm" in mime_type:
+                ext = ".webm"
+            elif "webp" in mime_type:
+                ext = ".webp"
+            else:
+                ext = ".mp4"
+                if not mime_type.startswith("video/"):
+                    mime_type = "video/mp4"
+        else:
+            ext = ".png" if "png" in mime_type else ".jpg"
+
         dest_path = output_dir / f"{generation_id}{ext}"
-        dest_path.write_bytes(image_bytes)
+        dest_path.write_bytes(media_bytes)
 
-        with Image.open(dest_path) as img:
-            width, height = img.size
+        duration_ms_media: int | None = None
+        out_fps: int | None = None
+        out_frames: int | None = None
+        if is_video:
+            width = snap_video_dimension(int(plan.params.width))
+            height = snap_video_dimension(int(plan.params.height))
+            out_frames = snap_video_frames(int(plan.params.frames or 49))
+            out_fps = max(8, min(60, int(plan.params.fps or 24)))
+            duration_ms_media = round((out_frames / out_fps) * 1000)
+        else:
+            with Image.open(dest_path) as img:
+                width, height = img.size
 
-        sha256 = hashlib.sha256(image_bytes).hexdigest()
+        sha256 = hashlib.sha256(media_bytes).hexdigest()
         relative_path = f"outputs/{dest_path.name}"
         duration_ms = int((time.perf_counter() - t0) * 1000)
 
         return MediaExecutionResult(
-            modality="image",
-            mode=plan.mode,
+            modality="video" if is_video else "image",
+            mode="video" if is_video else plan.mode,
             engine_name=active_engine_name,
             checkpoint_name=active_checkpoint,
             output_path=dest_path,
@@ -656,10 +756,13 @@ class ComfyUIClient(BaseMediaEngine):
             mime_type=mime_type,
             width=width,
             height=height,
-            size_bytes=len(image_bytes),
+            size_bytes=len(media_bytes),
             sha256=sha256,
             prompt_id=prompt_id,
             duration_ms=duration_ms,
+            duration_ms_media=duration_ms_media,
+            fps=out_fps,
+            frame_count=out_frames,
             workflow=workflow,
         )
 
@@ -682,10 +785,17 @@ class ComfyUIClient(BaseMediaEngine):
             raise MediaEngineError(f"ComfyUI /prompt did not return prompt_id: {payload}")
         return prompt_id
 
-    async def _download_generated_image(self, prompt_id: str) -> tuple[bytes, str]:
+    async def _download_generated_media(
+        self, prompt_id: str, *, modality: str = "image"
+    ) -> tuple[bytes, str, str]:
+        """Extract generated image or video artifact from `/history/{prompt_id}` and download it.
+
+        `VHS_VideoCombine` publishes MP4/WebP outputs under the `"gifs"` key; native `SaveVideo`
+        uses `"images"` or `"videos"`. Inspects all three keys safely.
+        """
         history_entry: dict[str, Any] | None = None
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            for _ in range(15):
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            for _ in range(20):
                 hist_resp = await client.get(f"{self.base_url}/history/{prompt_id}")
                 hist_resp.raise_for_status()
                 hist = hist_resp.json()
@@ -698,24 +808,62 @@ class ComfyUIClient(BaseMediaEngine):
                 raise MediaEngineError(f"ComfyUI history entry missing for prompt_id={prompt_id}.")
 
             outputs = history_entry.get("outputs") or {}
-            target_image: dict[str, Any] | None = None
+            candidates: list[dict[str, Any]] = []
+            search_keys = (
+                ("gifs", "videos", "images")
+                if modality == "video"
+                else ("images", "gifs", "videos")
+            )
             for node_out in outputs.values():
-                images = node_out.get("images") or []
-                if images:
-                    target_image = images[0]
-                    break
+                if not isinstance(node_out, dict):
+                    continue
+                for key in search_keys:
+                    items = node_out.get(key) or []
+                    if isinstance(items, list):
+                        for item in items:
+                            if isinstance(item, dict) and item.get("filename"):
+                                candidates.append(item)
 
-            if not target_image:
+            target_media: dict[str, Any] | None = None
+            if modality == "video":
+                # Prefer encoded MP4/WebM/WebP over incidental PNG previews
+                for ext_pref in (".mp4", ".webm", ".webp", ".mov"):
+                    target_media = next(
+                        (
+                            c
+                            for c in candidates
+                            if str(c.get("filename", "")).lower().endswith(ext_pref)
+                        ),
+                        None,
+                    )
+                    if target_media is not None:
+                        break
+            if target_media is None and candidates:
+                target_media = candidates[0]
+
+            if not target_media:
                 raise MediaEngineError(
-                    f"ComfyUI execution finished without image outputs for prompt_id={prompt_id}."
+                    f"ComfyUI execution finished without {modality} outputs for prompt_id={prompt_id}."
                 )
 
+            filename = str(target_media["filename"])
             params = {
-                "filename": target_image["filename"],
-                "subfolder": target_image.get("subfolder", ""),
-                "type": target_image.get("type", "output"),
+                "filename": filename,
+                "subfolder": target_media.get("subfolder", ""),
+                "type": target_media.get("type", "output"),
             }
             view_resp = await client.get(f"{self.base_url}/view", params=params)
             view_resp.raise_for_status()
-            mime_type = view_resp.headers.get("content-type", "image/png").split(";")[0].strip()
-            return view_resp.content, mime_type
+            default_mime = "video/mp4" if modality == "video" else "image/png"
+            mime_type = (
+                view_resp.headers.get("content-type", default_mime).split(";")[0].strip()
+                or default_mime
+            )
+            if mime_type == "application/octet-stream":
+                guessed, _ = mimetypes.guess_type(filename)
+                mime_type = guessed or default_mime
+            return view_resp.content, mime_type, filename
+
+    async def _download_generated_image(self, prompt_id: str) -> tuple[bytes, str]:
+        content, mime_type, _ = await self._download_generated_media(prompt_id, modality="image")
+        return content, mime_type

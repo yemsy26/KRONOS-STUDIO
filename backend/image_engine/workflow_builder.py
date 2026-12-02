@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.config import Settings, get_settings
+from backend.core.profiles import snap_video_dimension, snap_video_frames
 from backend.llm.agent_guard import build_detailer_region_prompts
 from backend.llm.base import DetailerMode, PromptPlan
 
@@ -27,6 +28,8 @@ class FluxKontextWorkflowBuilder:
         self._sdxl_hires_path = self.settings.workflows_dir / "image" / "sdxl_t2i_hires.json"
         self._sdxl_edit_path = self.settings.workflows_dir / "image" / "sdxl_img2img.json"
         self._sdxl_inpaint_path = self.settings.workflows_dir / "image" / "sdxl_inpaint_masked.json"
+        self._wan22_t2v_path = self.settings.workflows_dir / "video" / "wan22_ti2v_5b_t2v.json"
+        self._wan22_i2v_path = self.settings.workflows_dir / "video" / "wan22_ti2v_5b_i2v.json"
 
     def _load_template(self, path: Path) -> dict[str, Any]:
         if not path.exists():
@@ -498,6 +501,101 @@ class FluxKontextWorkflowBuilder:
                 detailer_mode=plan.params.detailer_mode,
             )
             required.update({"UltralyticsDetectorProvider", "FaceDetailer"})
+
+        self.validate_graph(wf, required_classes=required)
+        return wf
+
+    def build_wan22_video(
+        self,
+        *,
+        plan: PromptPlan,
+        comfy_input_image: str | None = None,
+        filename_prefix: str = "kronos_wan22",
+        use_vhs: bool = True,
+    ) -> dict[str, Any]:
+        """Build a deterministic Wan 2.2 TI2V 5B (T2V or I2V) graph for 8 GB VRAM.
+
+        Enforces `Wan22ImageToVideoLatent` requirements: width/height multiples of 32,
+        `length` in `4n + 1` form, `ModelSamplingSD3(shift=8.0)`, `VAEDecodeTiled`, and
+        `VHS_VideoCombine` H.264 MP4 output (with native `CreateVideo`+`SaveVideo` fallback).
+        """
+        is_i2v = bool(comfy_input_image and comfy_input_image.strip())
+        template_path = self._wan22_i2v_path if is_i2v else self._wan22_t2v_path
+        wf = self._load_template(template_path)
+
+        width = snap_video_dimension(int(plan.params.width))
+        height = snap_video_dimension(int(plan.params.height))
+        frames = snap_video_frames(int(plan.params.frames or 49))
+        fps = max(8, min(60, int(plan.params.fps or 24)))
+        shift = round(float(plan.params.shift or 8.0), 2)
+
+        wf["1"]["inputs"]["unet_name"] = self.settings.wan_video_unet
+        wf["2"]["inputs"]["shift"] = shift
+        wf["3"]["inputs"]["clip_name"] = self.settings.wan_text_encoder
+        wf["3"]["inputs"]["type"] = "wan"
+        wf["4"]["inputs"]["vae_name"] = self.settings.wan_vae
+
+        wf["5"]["inputs"]["text"] = plan.positive_prompt
+        wf["6"]["inputs"]["text"] = plan.negative_prompt
+
+        wf["7"]["inputs"]["width"] = width
+        wf["7"]["inputs"]["height"] = height
+        wf["7"]["inputs"]["length"] = frames
+        wf["7"]["inputs"]["batch_size"] = 1
+
+        if is_i2v:
+            assert comfy_input_image is not None
+            wf["11"]["inputs"]["image"] = comfy_input_image
+            wf["7"]["inputs"]["start_image"] = ["11", 0]
+        else:
+            wf.pop("11", None)
+            wf["7"]["inputs"].pop("start_image", None)
+
+        wf["8"]["inputs"]["seed"] = int(plan.params.seed)
+        wf["8"]["inputs"]["steps"] = int(plan.params.steps)
+        wf["8"]["inputs"]["cfg"] = float(plan.params.guidance)
+        wf["8"]["inputs"]["sampler_name"] = plan.params.sampler_name or "uni_pc"
+        wf["8"]["inputs"]["scheduler"] = plan.params.scheduler or "simple"
+        wf["8"]["inputs"]["denoise"] = 1.0
+
+        required = {
+            "UnetLoaderGGUF",
+            "ModelSamplingSD3",
+            "CLIPLoaderGGUF",
+            "VAELoader",
+            "CLIPTextEncode",
+            "Wan22ImageToVideoLatent",
+            "KSampler",
+            "VAEDecodeTiled",
+        }
+        if is_i2v:
+            required.add("LoadImage")
+
+        if use_vhs:
+            wf["10"]["inputs"]["frame_rate"] = float(fps)
+            wf["10"]["inputs"]["filename_prefix"] = filename_prefix
+            required.add("VHS_VideoCombine")
+        else:
+            # Native ComfyUI fallback if ComfyUI-VideoHelperSuite is not installed
+            wf["10"] = {
+                "class_type": "CreateVideo",
+                "inputs": {
+                    "images": ["9", 0],
+                    "fps": float(fps),
+                },
+                "_meta": {"title": "Create Video (Native ComfyUI)"},
+            }
+            wf["12"] = {
+                "class_type": "SaveVideo",
+                "inputs": {
+                    "video": ["10", 0],
+                    "filename_prefix": filename_prefix,
+                    "format": "mp4",
+                    "codec": "h264",
+                },
+                "_meta": {"title": "Save MP4 Video (Native ComfyUI)"},
+            }
+            required.update({"CreateVideo", "SaveVideo"})
 
         self.validate_graph(wf, required_classes=required)
         return wf

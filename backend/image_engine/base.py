@@ -72,6 +72,9 @@ class MediaExecutionResult(BaseModel):
     sha256: str
     prompt_id: str
     duration_ms: int
+    duration_ms_media: int | None = None
+    fps: int | None = None
+    frame_count: int | None = None
     workflow: dict[str, Any] = Field(default_factory=dict)
 
 

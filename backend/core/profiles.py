@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 QualityPresetId = Literal["fast", "balanced", "quality"]
 AspectKind = Literal["square", "portrait", "full_body", "landscape"]
+VideoAspectKind = Literal["landscape", "portrait", "square"]
 
 
 class QualityPreset(BaseModel):
@@ -118,6 +119,88 @@ SDXL_PRESET_RECIPES: dict[QualityPresetId, SDXLRecipe] = {
 
 def get_sdxl_recipe(preset_id: QualityPresetId) -> SDXLRecipe:
     return SDXL_PRESET_RECIPES.get(preset_id, SDXL_PRESET_RECIPES["fast"])
+
+
+class VideoRecipe(BaseModel):
+    """RTX 4060 8 GB VRAM preset recipe for Wan 2.2 TI2V 5B (32px stride, 4n+1 frames, 24 fps)."""
+
+    id: QualityPresetId
+    label: str
+    description: str
+    steps: int
+    cfg: float = 5.0
+    shift: float = 8.0
+    sampler_name: str = "uni_pc"
+    scheduler: str = "simple"
+    fps: int = 24
+    frames: int
+    duration_s: float
+    resolutions: dict[VideoAspectKind, tuple[int, int]]
+
+
+VIDEO_PRESET_RECIPES: dict[QualityPresetId, VideoRecipe] = {
+    "fast": VideoRecipe(
+        id="fast",
+        label="Ágil",
+        description="Wan 2.2 · 768×448 · 49f (2.0 s @ 24 fps) · 16 pasos",
+        steps=16,
+        frames=49,
+        duration_s=2.0,
+        resolutions={
+            "landscape": (768, 448),
+            "portrait": (448, 768),
+            "square": (576, 576),
+        },
+    ),
+    "balanced": VideoRecipe(
+        id="balanced",
+        label="Estándar",
+        description="Wan 2.2 · 960×544 · 73f (3.0 s @ 24 fps) · 20 pasos",
+        steps=20,
+        frames=73,
+        duration_s=3.0,
+        resolutions={
+            "landscape": (960, 544),
+            "portrait": (544, 960),
+            "square": (704, 704),
+        },
+    ),
+    "quality": VideoRecipe(
+        id="quality",
+        label="Máxima",
+        description="Wan 2.2 · 1280×704 nativo · 97f (4.0 s @ 24 fps) · 24 pasos",
+        steps=24,
+        frames=97,
+        duration_s=4.0,
+        resolutions={
+            "landscape": (1280, 704),
+            "portrait": (704, 1280),
+            "square": (832, 832),
+        },
+    ),
+}
+
+
+def get_video_recipe(preset_id: str | None) -> VideoRecipe:
+    if not preset_id or preset_id not in VIDEO_PRESET_RECIPES:
+        return VIDEO_PRESET_RECIPES["fast"]
+    return VIDEO_PRESET_RECIPES[preset_id]  # type: ignore[index]
+
+
+def list_video_presets() -> list[VideoRecipe]:
+    return list(VIDEO_PRESET_RECIPES.values())
+
+
+def snap_video_dimension(value: int, *, min_dim: int = 256, max_dim: int = 1280) -> int:
+    """Snap a video pixel dimension to a multiple of 32 (required by Wan22ImageToVideoLatent)."""
+    clamped = max(min_dim, min(max_dim, int(value)))
+    return max(min_dim, (clamped // 32) * 32)
+
+
+def snap_video_frames(value: int, *, min_frames: int = 17, max_frames: int = 121) -> int:
+    """Snap video length to Wan 2.2's strict `4n + 1` formula (17..121 frames)."""
+    clamped = max(min_frames, min(max_frames, int(value)))
+    return ((clamped - 1) // 4) * 4 + 1
 
 
 def resolve_preset_resolution(

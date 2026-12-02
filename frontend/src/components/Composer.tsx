@@ -4,7 +4,9 @@ import {
   Brush,
   Cpu,
   Eye,
+  Film,
   Gauge,
+  Image as ImageIcon,
   Paperclip,
   ScanFace,
   Send,
@@ -24,8 +26,26 @@ import type {
   ImageEngineId,
   ImageEngineOption,
   LLMModelInfo,
+  ModalityId,
   QualityPresetId,
+  VideoAspectKind,
+  VideoEngineOption,
+  VideoPreset,
 } from "../types";
+
+const VIDEO_ASPECT_OPTIONS: Array<{ id?: VideoAspectKind; label: string }> = [
+  { id: undefined, label: "Auto" },
+  { id: "landscape", label: "16:9" },
+  { id: "portrait", label: "9:16" },
+  { id: "square", label: "1:1" },
+];
+
+const VIDEO_DURATION_OPTIONS: Array<{ frames: number; label: string }> = [
+  { frames: 49, label: "2s (49f)" },
+  { frames: 73, label: "3s (73f)" },
+  { frames: 97, label: "4s (97f)" },
+  { frames: 121, label: "5s (121f)" },
+];
 
 const DETAILER_OPTIONS: Array<{ id: DetailerMode; label: string; hint: string }> = [
   {
@@ -59,11 +79,14 @@ interface ComposerProps {
   prompt: string;
   provider: BrainProvider;
   modelId: string;
+  modality: ModalityId;
   autoMode: boolean;
   profileId: string;
   imageEngine: ImageEngineId;
   checkpointName: string;
   imageEngines: ImageEngineOption[];
+  videoEngines: VideoEngineOption[];
+  videoPresets: VideoPreset[];
   qualityPreset: QualityPresetId;
   detailerMode: DetailerMode;
   detailerCapabilities: DetailerCapabilities | null;
@@ -78,6 +101,7 @@ interface ComposerProps {
   onPromptChange: (val: string) => void;
   onProviderChange: (p: BrainProvider) => void;
   onModelChange: (m: string) => void;
+  onModalityChange: (m: ModalityId) => void;
   onAutoModeChange: (auto: boolean) => void;
   onProfileChange: (p: string) => void;
   onImageEngineChange: (engine: ImageEngineId) => void;
@@ -96,11 +120,14 @@ export function Composer({
   prompt,
   provider,
   modelId,
+  modality,
   autoMode,
   profileId,
   imageEngine,
   checkpointName,
   imageEngines,
+  videoEngines,
+  videoPresets,
   qualityPreset,
   detailerMode,
   detailerCapabilities,
@@ -115,6 +142,7 @@ export function Composer({
   onPromptChange,
   onProviderChange,
   onModelChange,
+  onModalityChange,
   onAutoModeChange,
   onProfileChange,
   onImageEngineChange,
@@ -136,7 +164,16 @@ export function Composer({
   const sdxlOption = imageEngines.find((e) => e.id === "sdxl_checkpoint");
   const sdxlCheckpoints = sdxlOption?.checkpoints ?? [];
   const sdxlAvailable = Boolean(sdxlOption?.available);
-  const canSubmit = prompt.trim().length > 0 && !isGenerating && !isUploading && modelId.length > 0;
+  const wanOption = videoEngines.find((e) => e.id === "wan22_ti2v_5b");
+  const videoAvailable = Boolean(wanOption?.available);
+  const isVideo = modality === "video";
+  const activeVideoPreset = videoPresets.find((p) => p.id === qualityPreset);
+  const canSubmit =
+    prompt.trim().length > 0 &&
+    !isGenerating &&
+    !isUploading &&
+    modelId.length > 0 &&
+    (!isVideo || videoAvailable);
 
   return (
     <div className="border-t border-slate-800/80 bg-[#0d1017] px-4 py-3 sm:px-6">
@@ -211,82 +248,136 @@ export function Composer({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {/* Image Engine Compact Switch: FLUX.1 Kontext (default) | SDXL */}
+            {/* Modality Segmented Switch: Imagen | Video */}
             <div
               className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
-              title="Motor de generación de imagen en ComfyUI"
+              title="Alternar entre estudio de Imagen (V1) y estudio de Video Wan 2.2 (V2)"
             >
-              <Cpu className="mx-1.5 h-3 w-3 text-slate-500" />
               <button
                 type="button"
                 disabled={isGenerating}
-                onClick={() => onImageEngineChange("flux_kontext")}
-                className={`rounded-md px-2 py-0.5 font-medium transition ${
-                  imageEngine === "flux_kontext"
+                onClick={() => onModalityChange("image")}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+                  !isVideo
                     ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/35"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
-                title="FLUX.1 Kontext Dev Q4_K_M (por defecto · T2I y edición guiada)"
               >
-                FLUX.1 Kontext
+                <ImageIcon className="h-3 w-3" />
+                Imagen
               </button>
               <button
                 type="button"
-                disabled={isGenerating || !sdxlAvailable}
-                onClick={() => onImageEngineChange("sdxl_checkpoint")}
-                className={`rounded-md px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                  imageEngine === "sdxl_checkpoint"
-                    ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/35"
+                disabled={isGenerating || !videoAvailable}
+                onClick={() => onModalityChange("video")}
+                title={
+                  videoAvailable
+                    ? "Wan 2.2 TI2V 5B (Texto-a-Video e Imagen-a-Video en 8 GB VRAM)"
+                    : `Modelos Wan 2.2 faltantes: ${(wanOption?.missing_files ?? []).join(", ")}`
+                }
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                  isVideo
+                    ? "bg-fuchsia-500/20 text-fuchsia-200 ring-1 ring-fuchsia-500/40"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
-                title={
-                  sdxlAvailable
-                    ? `SDXL con CFG y prompt negativo real (${checkpointName || sdxlCheckpoints[0]})`
-                    : "No se detectaron checkpoints SDXL locales"
-                }
               >
-                SDXL
+                <Film className="h-3 w-3" />
+                Video
               </button>
             </div>
 
-            {imageEngine === "sdxl_checkpoint" && sdxlCheckpoints.length > 1 && (
-              <select
-                aria-label="Seleccionar checkpoint SDXL"
-                disabled={isGenerating}
-                value={checkpointName}
-                onChange={(e) => onCheckpointChange(e.target.value)}
-                className="max-w-[200px] truncate rounded-lg border border-sky-500/40 bg-[#090b10] px-2 py-1 text-[11px] text-sky-200 outline-none"
+            {isVideo ? (
+              <div
+                className="inline-flex items-center gap-1.5 rounded-lg border border-fuchsia-500/30 bg-fuchsia-500/10 px-2.5 py-1 text-[11px] font-medium text-fuchsia-200"
+                title={wanOption?.description ?? "Wan 2.2 TI2V 5B (GGUF Q5_K_M · 24 fps)"}
               >
-                {sdxlCheckpoints.map((ckpt) => (
-                  <option key={ckpt} value={ckpt}>
-                    {ckpt}
-                  </option>
-                ))}
-              </select>
+                <Cpu className="h-3 w-3 text-fuchsia-300" />
+                <span>Wan 2.2 TI2V 5B</span>
+              </div>
+            ) : (
+              <>
+                {/* Image Engine Compact Switch: FLUX.1 Kontext (default) | SDXL */}
+                <div
+                  className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
+                  title="Motor de generación de imagen en ComfyUI"
+                >
+                  <Cpu className="mx-1.5 h-3 w-3 text-slate-500" />
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => onImageEngineChange("flux_kontext")}
+                    className={`rounded-md px-2 py-0.5 font-medium transition ${
+                      imageEngine === "flux_kontext"
+                        ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/35"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                    title="FLUX.1 Kontext Dev Q4_K_M (por defecto · T2I y edición guiada)"
+                  >
+                    FLUX.1 Kontext
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isGenerating || !sdxlAvailable}
+                    onClick={() => onImageEngineChange("sdxl_checkpoint")}
+                    className={`rounded-md px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                      imageEngine === "sdxl_checkpoint"
+                        ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/35"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                    title={
+                      sdxlAvailable
+                        ? `SDXL con CFG y prompt negativo real (${checkpointName || sdxlCheckpoints[0]})`
+                        : "No se detectaron checkpoints SDXL locales"
+                    }
+                  >
+                    SDXL
+                  </button>
+                </div>
+
+                {imageEngine === "sdxl_checkpoint" && sdxlCheckpoints.length > 1 && (
+                  <select
+                    aria-label="Seleccionar checkpoint SDXL"
+                    disabled={isGenerating}
+                    value={checkpointName}
+                    onChange={(e) => onCheckpointChange(e.target.value)}
+                    className="max-w-[200px] truncate rounded-lg border border-sky-500/40 bg-[#090b10] px-2 py-1 text-[11px] text-sky-200 outline-none"
+                  >
+                    {sdxlCheckpoints.map((ckpt) => (
+                      <option key={ckpt} value={ckpt}>
+                        {ckpt}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </>
             )}
 
             {/* Speed / Quality Preset Selector */}
             <div
               className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
-              title="Velocidad y calidad de muestreo"
+              title={isVideo ? "Calidad y duración de video Wan 2.2" : "Velocidad y calidad de muestreo"}
             >
               <Gauge className="mx-1.5 h-3 w-3 text-slate-500" />
-              {QUALITY_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  disabled={isGenerating}
-                  title={opt.hint}
-                  onClick={() => onQualityPresetChange(opt.id)}
-                  className={`rounded-md px-2 py-0.5 font-medium transition ${
-                    qualityPreset === opt.id
-                      ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/35"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
+              {QUALITY_OPTIONS.map((opt) => {
+                const videoPresetMeta = videoPresets.find((vp) => vp.id === opt.id);
+                const hint = isVideo ? (videoPresetMeta?.description ?? opt.hint) : opt.hint;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={isGenerating}
+                    title={hint}
+                    onClick={() => onQualityPresetChange(opt.id)}
+                    className={`rounded-md px-2 py-0.5 font-medium transition ${
+                      qualityPreset === opt.id
+                        ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/35"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
             </div>
 
             {!autoMode && (
@@ -312,7 +403,11 @@ export function Composer({
             {/* Auto / Manual Segmented Switch */}
             <div
               className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
-              title="Auto oculta los ajustes manuales y decide perfil, encuadre y refinado de rostro/manos/pies según tu solicitud"
+              title={
+                isVideo
+                  ? "Auto decide relación de aspecto, duración y movimiento automáticamente"
+                  : "Auto oculta los ajustes manuales y decide perfil, encuadre y refinado de rostro/manos/pies según tu solicitud"
+              }
             >
               <button
                 type="button"
@@ -349,8 +444,66 @@ export function Composer({
               <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/20 bg-emerald-500/[0.06] px-2.5 py-0.5 text-[11px] text-slate-300">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                 <span>
-                  Automático activo · perfil, encuadre y refinado inteligente (rostro · manos · pies)
+                  {isVideo
+                    ? `Automático activo · ${activeVideoPreset?.description ?? "Wan 2.2 · 24 fps · encuadre y movimiento automáticos"}`
+                    : "Automático activo · perfil, encuadre y refinado inteligente (rostro · manos · pies)"}
                 </span>
+              </div>
+            ) : isVideo ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1">
+                  <span className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                    Formato:
+                  </span>
+                  {VIDEO_ASPECT_OPTIONS.map((opt) => {
+                    const active = paramsOverride.aspect_ratio === opt.id;
+                    return (
+                      <button
+                        key={opt.label}
+                        type="button"
+                        disabled={isGenerating}
+                        onClick={() =>
+                          onParamsChange({ ...paramsOverride, aspect_ratio: opt.id })
+                        }
+                        className={`rounded-full border px-2 py-0.5 text-[11px] font-medium transition ${
+                          active
+                            ? "border-fuchsia-400/60 bg-fuchsia-500/15 text-fuchsia-200"
+                            : "border-slate-800 bg-[#090b10] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center gap-1">
+                  <span className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                    Duración:
+                  </span>
+                  {VIDEO_DURATION_OPTIONS.map((opt) => {
+                    const active =
+                      paramsOverride.frames === opt.frames ||
+                      (paramsOverride.frames === undefined &&
+                        activeVideoPreset?.frames === opt.frames);
+                    return (
+                      <button
+                        key={opt.frames}
+                        type="button"
+                        disabled={isGenerating}
+                        onClick={() =>
+                          onParamsChange({ ...paramsOverride, frames: opt.frames })
+                        }
+                        className={`rounded-full border px-2 py-0.5 text-[11px] font-medium transition ${
+                          active
+                            ? "border-fuchsia-400/60 bg-fuchsia-500/15 text-fuchsia-200"
+                            : "border-slate-800 bg-[#090b10] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             ) : (
               <div className="flex flex-wrap items-center gap-1.5">
@@ -380,7 +533,7 @@ export function Composer({
             )}
           </div>
 
-          {!autoMode && detailerCapabilities?.available && (
+          {!isVideo && !autoMode && detailerCapabilities?.available && (
             <div
               className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
               title="Control manual de FaceDetailer (Impact Pack + YOLO). Las guardas de pies/dedos siguen activas automáticamente si los mencionas."
@@ -413,38 +566,40 @@ export function Composer({
         {/* Optional Collapsible Parameter Overrides (Manual mode only) */}
         {!autoMode && showAdvanced && (
           <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-800 bg-[#090b10] p-3 text-xs sm:grid-cols-4">
-            <div className="sm:col-span-2">
-              <label className="block text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
-                Resolución (T2I)
-              </label>
-              <div className="mt-1.5 flex flex-wrap gap-1.5">
-                {ASPECT_PRESETS.map((preset) => {
-                  const selected =
-                    paramsOverride.width === preset.width &&
-                    paramsOverride.height === preset.height;
-                  return (
-                    <button
-                      key={preset.label}
-                      type="button"
-                      onClick={() =>
-                        onParamsChange({
-                          ...paramsOverride,
-                          width: preset.width,
-                          height: preset.height,
-                        })
-                      }
-                      className={`rounded-md border px-2 py-1 text-[11px] transition ${
-                        selected
-                          ? "border-amber-500/60 bg-amber-500/15 text-amber-200"
-                          : "border-slate-800 bg-[#10141d] text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      {preset.label}
-                    </button>
-                  );
-                })}
+            {!isVideo && (
+              <div className="sm:col-span-2">
+                <label className="block text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                  Resolución (T2I)
+                </label>
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {ASPECT_PRESETS.map((preset) => {
+                    const selected =
+                      paramsOverride.width === preset.width &&
+                      paramsOverride.height === preset.height;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() =>
+                          onParamsChange({
+                            ...paramsOverride,
+                            width: preset.width,
+                            height: preset.height,
+                          })
+                        }
+                        className={`rounded-md border px-2 py-1 text-[11px] transition ${
+                          selected
+                            ? "border-amber-500/60 bg-amber-500/15 text-amber-200"
+                            : "border-slate-800 bg-[#10141d] text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
+            )}
 
             <div>
               <label className="block text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
@@ -456,17 +611,19 @@ export function Composer({
                   min={8}
                   max={40}
                   placeholder={
-                    imageEngine === "sdxl_checkpoint"
-                      ? qualityPreset === "fast"
-                        ? "20"
-                        : qualityPreset === "balanced"
-                          ? "26"
-                          : "30"
-                      : qualityPreset === "fast"
-                        ? "14"
-                        : qualityPreset === "balanced"
+                    isVideo
+                      ? String(activeVideoPreset?.steps ?? 16)
+                      : imageEngine === "sdxl_checkpoint"
+                        ? qualityPreset === "fast"
                           ? "20"
-                          : "26"
+                          : qualityPreset === "balanced"
+                            ? "26"
+                            : "30"
+                        : qualityPreset === "fast"
+                          ? "14"
+                          : qualityPreset === "balanced"
+                            ? "20"
+                            : "26"
                   }
                   value={paramsOverride.steps ?? ""}
                   onChange={(e) =>
@@ -483,7 +640,13 @@ export function Composer({
                   min={1}
                   max={12}
                   placeholder={
-                    imageEngine === "sdxl_checkpoint" ? "5.5" : attachedAsset ? "2.5" : "3.3"
+                    isVideo
+                      ? "5.0"
+                      : imageEngine === "sdxl_checkpoint"
+                        ? "5.5"
+                        : attachedAsset
+                          ? "2.5"
+                          : "3.3"
                   }
                   value={paramsOverride.guidance ?? ""}
                   onChange={(e) =>
@@ -532,30 +695,50 @@ export function Composer({
         {/* Attached Reference Image Preview Chip */}
         {attachedAsset && (
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between rounded-xl border border-amber-500/35 bg-amber-500/[0.07] px-3 py-2">
+            <div
+              className={`flex items-center justify-between rounded-xl border px-3 py-2 ${
+                isVideo
+                  ? "border-fuchsia-500/35 bg-fuchsia-500/[0.07]"
+                  : "border-amber-500/35 bg-amber-500/[0.07]"
+              }`}
+            >
               <div className="flex items-center gap-3">
                 <img
                   src={attachedAsset.url}
                   alt="Referencia adjunta"
-                  className="h-11 w-11 rounded-lg object-cover ring-1 ring-amber-500/40"
+                  className={`h-11 w-11 rounded-lg object-cover ring-1 ${
+                    isVideo ? "ring-fuchsia-500/40" : "ring-amber-500/40"
+                  }`}
                 />
                 <div className="text-xs">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-semibold text-amber-200">
-                      {maskAsset ? "Inpainting Local (Máscara activa)" : "Modo Edición / Transformación"}
+                    <span
+                      className={`font-semibold ${
+                        isVideo ? "text-fuchsia-200" : "text-amber-200"
+                      }`}
+                    >
+                      {isVideo
+                        ? "Imagen-a-Video (I2V · Frame inicial bloqueado)"
+                        : maskAsset
+                          ? "Inpainting Local (Máscara activa)"
+                          : "Modo Edición / Transformación"}
                     </span>
                     <span
                       className={`rounded px-1.5 py-0.5 text-[10px] ${
-                        maskAsset
-                          ? "bg-rose-500/20 text-rose-200"
-                          : "bg-amber-500/20 text-amber-300"
+                        isVideo
+                          ? "bg-fuchsia-500/20 text-fuchsia-200"
+                          : maskAsset
+                            ? "bg-rose-500/20 text-rose-200"
+                            : "bg-amber-500/20 text-amber-300"
                       }`}
                     >
-                      {maskAsset
-                        ? "DifferentialDiffusion · Fondo 100% bloqueado"
-                        : imageEngine === "sdxl_checkpoint"
-                          ? "SDXL Img2Img"
-                          : "ReferenceLatent"}
+                      {isVideo
+                        ? "Wan 2.2 TI2V 5B · 24 fps"
+                        : maskAsset
+                          ? "DifferentialDiffusion · Fondo 100% bloqueado"
+                          : imageEngine === "sdxl_checkpoint"
+                            ? "SDXL Img2Img"
+                            : "ReferenceLatent"}
                     </span>
                   </div>
                   <p className="mt-0.5 text-[11px] text-slate-400">
@@ -567,30 +750,34 @@ export function Composer({
                 </div>
               </div>
               <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={isGenerating || isUploading}
-                  onClick={onOpenMaskEditor}
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-                    maskAsset
-                      ? "border-rose-400/50 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
-                      : "border-amber-400/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
-                  }`}
-                  title="Pinta con pincel solo la zona a editar (pies, manos, ropa) manteniendo rostro y fondo intactos"
-                >
-                  <Brush className="h-3 w-3" />
-                  {maskAsset ? "Editar máscara" : "Pintar máscara"}
-                </button>
-                {maskAsset && (
-                  <button
-                    type="button"
-                    disabled={isGenerating}
-                    onClick={onClearMask}
-                    className="rounded-lg border border-slate-700 bg-slate-800/70 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
-                    title="Quitar máscara local"
-                  >
-                    Quitar
-                  </button>
+                {!isVideo && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isGenerating || isUploading}
+                      onClick={onOpenMaskEditor}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                        maskAsset
+                          ? "border-rose-400/50 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
+                          : "border-amber-400/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                      }`}
+                      title="Pinta con pincel solo la zona a editar (pies, manos, ropa) manteniendo rostro y fondo intactos"
+                    >
+                      <Brush className="h-3 w-3" />
+                      {maskAsset ? "Editar máscara" : "Pintar máscara"}
+                    </button>
+                    {maskAsset && (
+                      <button
+                        type="button"
+                        disabled={isGenerating}
+                        onClick={onClearMask}
+                        className="rounded-lg border border-slate-700 bg-slate-800/70 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                        title="Quitar máscara local"
+                      >
+                        Quitar
+                      </button>
+                    )}
+                  </>
                 )}
                 <button
                   type="button"
@@ -607,9 +794,10 @@ export function Composer({
               <div className="flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                 <span>
-                  <strong>{selectedModelMeta.id}</strong> no tiene visión: aplicará edición
-                  conservadora guiada solo por tu texto. Para analizar visualmente defectos/ropa de
-                  la foto, cambia a un modelo <strong>VLM</strong> en LM Studio.
+                  <strong>{selectedModelMeta.id}</strong> no tiene visión:{" "}
+                  {isVideo
+                    ? "usará memoria de escena del estudio y tu descripción de movimiento para animar la imagen."
+                    : "aplicará edición conservadora guiada solo por tu texto. Para analizar visualmente defectos/ropa de la foto, cambia a un modelo VLM en LM Studio."}
                 </span>
               </div>
             )}
@@ -665,9 +853,13 @@ export function Composer({
               }
             }}
             placeholder={
-              attachedAsset
-                ? "Describe exactamente qué corregir, cambiar o transformar en la imagen adjunta... (Enter para ejecutar)"
-                : "Describe la imagen a crear o arrastra/pega una foto para editar... (Enter para generar)"
+              isVideo
+                ? attachedAsset
+                  ? "Describe el movimiento, expresión y recorrido de cámara para animar esta imagen... (Enter para animar)"
+                  : "Describe la escena, acción continua y movimiento de cámara para tu video Wan 2.2... (Enter para generar)"
+                : attachedAsset
+                  ? "Describe exactamente qué corregir, cambiar o transformar en la imagen adjunta... (Enter para ejecutar)"
+                  : "Describe la imagen a crear o arrastra/pega una foto para editar... (Enter para generar)"
             }
             className="max-h-36 min-h-[42px] flex-1 resize-none bg-transparent px-1.5 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none"
           />
@@ -676,10 +868,12 @@ export function Composer({
             type="button"
             disabled={!canSubmit}
             onClick={onSubmit}
-            className="flex h-10 items-center gap-1.5 rounded-xl bg-amber-500 px-4 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
+            className={`flex h-10 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold text-slate-950 transition disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 ${
+              isVideo ? "bg-fuchsia-400 hover:bg-fuchsia-300" : "bg-amber-500 hover:bg-amber-400"
+            }`}
           >
-            <Send className="h-3.5 w-3.5" />
-            {attachedAsset ? "Editar" : "Generar"}
+            {isVideo ? <Film className="h-3.5 w-3.5" /> : <Send className="h-3.5 w-3.5" />}
+            {isVideo ? (attachedAsset ? "Animar" : "Generar video") : attachedAsset ? "Editar" : "Generar"}
           </button>
         </div>
       </div>

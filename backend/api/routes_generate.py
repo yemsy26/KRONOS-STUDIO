@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from backend.api.deps import ContainerDep
 from backend.core.profiles import PROFILES
-from backend.llm import AUTO_PROFILE_ID, ImageEngineId
+from backend.llm import AUTO_PROFILE_ID, ImageEngineId, ModalityId, VideoEngineId
 
 router = APIRouter(tags=["generation"])
 
@@ -21,13 +21,17 @@ MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB safety guard
 
 
 class GenerateParamsInput(BaseModel):
-    width: int | None = Field(default=None, ge=512, le=1536)
-    height: int | None = Field(default=None, ge=512, le=1536)
+    width: int | None = Field(default=None, ge=256, le=1536)
+    height: int | None = Field(default=None, ge=256, le=1536)
     steps: int | None = Field(default=None, ge=8, le=40)
     guidance: float | None = Field(default=None, ge=1.0, le=12.0)
     denoise: float | None = Field(default=None, ge=0.1, le=1.0)
     seed: int | None = Field(default=None, ge=0, le=9_007_199_254_740_991)
     detailer_mode: Literal["auto", "off", "face", "face_hands"] | None = None
+    frames: int | None = Field(default=None, ge=17, le=121)
+    fps: int | None = Field(default=None, ge=8, le=60)
+    shift: float | None = Field(default=None, ge=1.0, le=20.0)
+    aspect_ratio: Literal["landscape", "portrait", "square"] | None = None
 
 
 class GenerateRequest(BaseModel):
@@ -35,7 +39,9 @@ class GenerateRequest(BaseModel):
     brain_provider: Literal["lmstudio", "ollama"] | None = None
     brain_model: str | None = None
     profile_id: str | None = None
+    modality: ModalityId = "image"
     image_engine: ImageEngineId = "flux_kontext"
+    video_engine: VideoEngineId = "wan22_ti2v_5b"
     checkpoint_name: str | None = None
     quality_preset: Literal["fast", "balanced", "quality"] | None = "fast"
     input_asset_id: str | None = None
@@ -114,7 +120,7 @@ async def start_generation(
         if not asset or asset["chat_id"] != chat_id:
             raise HTTPException(status_code=422, detail="Imagen adjunta inválida para este chat.")
 
-    if payload.mask_asset_id:
+    if payload.mask_asset_id and payload.modality == "image":
         if not payload.input_asset_id:
             raise HTTPException(status_code=422, detail="La máscara requiere una imagen adjunta.")
         mask_asset = container.repo.get_asset(payload.mask_asset_id)
@@ -132,10 +138,12 @@ async def start_generation(
             brain_provider=payload.brain_provider,
             brain_model=payload.brain_model,
             profile_id=payload.profile_id,
+            modality=payload.modality,
             image_engine=payload.image_engine,
+            video_engine=payload.video_engine,
             checkpoint_name=payload.checkpoint_name,
             input_asset_id=payload.input_asset_id,
-            mask_asset_id=payload.mask_asset_id,
+            mask_asset_id=payload.mask_asset_id if payload.modality == "image" else None,
             param_overrides=overrides,
             quality_preset=payload.quality_preset,
         )
