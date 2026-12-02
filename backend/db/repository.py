@@ -188,8 +188,8 @@ class KronosRepository:
         with self.db.read_connection() as conn:
             row = conn.execute(
                 """
-                SELECT id, profile_id, mode, engine_name, positive_prompt, negative_prompt,
-                       edit_instruction, params_json
+                SELECT id, profile_id, modality, mode, engine_name, input_asset_id,
+                       positive_prompt, negative_prompt, edit_instruction, params_json
                 FROM generations
                 WHERE output_asset_id = ? AND status = 'completed'
                 ORDER BY created_at DESC
@@ -200,6 +200,65 @@ class KronosRepository:
         if not row:
             return None
         return self._format_generation(dict(row))
+
+    def get_asset_scene_lineage(self, asset_id: str, *, max_depth: int = 4) -> dict[str, Any]:
+        """Walk parent assets back to the foundational visual scene so edits/continuations retain full context."""
+        chain: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        current_id: str | None = asset_id
+
+        for _ in range(max(1, max_depth)):
+            if not current_id or current_id in seen:
+                break
+            seen.add(current_id)
+            gen = self.get_asset_origin_generation(current_id)
+            if not gen:
+                break
+            chain.append(gen)
+            parent_id = gen.get("input_asset_id")
+            current_id = str(parent_id) if parent_id else None
+
+        if not chain:
+            return {
+                "origin_generation": None,
+                "base_scene_prompt": None,
+                "recent_scene_prompt": None,
+                "combined_scene_prompt": None,
+                "depth": 0,
+            }
+
+        origin_gen = chain[0]
+        recent_prompt = str(origin_gen.get("positive_prompt") or "").strip() or None
+
+        # Prefer the earliest unmasked visual scene (t2i / t2v / unmasked edit) as the foundational anchor
+        base_prompt: str | None = None
+        for ancestor in reversed(chain):
+            pos = str(ancestor.get("positive_prompt") or "").strip()
+            if not pos:
+                continue
+            params = ancestor.get("params") or {}
+            if params.get("masked_inpaint"):
+                continue
+            base_prompt = pos
+            break
+        if base_prompt is None:
+            base_prompt = recent_prompt
+
+        if base_prompt and recent_prompt and base_prompt != recent_prompt:
+            combined_prompt: str | None = (
+                f"BASE VISUAL SCENE: {base_prompt[:380]}\n"
+                f"LATEST APPLIED ACTION/EDIT: {recent_prompt[:240]}"
+            )
+        else:
+            combined_prompt = recent_prompt or base_prompt
+
+        return {
+            "origin_generation": origin_gen,
+            "base_scene_prompt": base_prompt,
+            "recent_scene_prompt": recent_prompt,
+            "combined_scene_prompt": combined_prompt,
+            "depth": len(chain),
+        }
 
     # ------------------------------------------------------------------
     # Messages

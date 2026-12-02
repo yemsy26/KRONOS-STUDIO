@@ -31,6 +31,13 @@ TYPO_CORRECTIONS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"\btranforme\b", re.IGNORECASE), "Transformer", "tranforme -> Transformer"),
     (re.compile(r"\btranformer\b", re.IGNORECASE), "Transformer", "tranformer -> Transformer"),
     (re.compile(r"\bbot\s+esponja\b", re.IGNORECASE), "Bob Esponja", "bot esponja -> Bob Esponja"),
+    (re.compile(r"\bholk\b", re.IGNORECASE), "Hulk", "holk -> Hulk"),
+    (re.compile(r"\bmuneco\b", re.IGNORECASE), "muñeco", "muneco -> muñeco"),
+    (re.compile(r"\bmuneca\b", re.IGNORECASE), "muñeca", "muneca -> muñeca"),
+    (re.compile(r"\bde\s+silicon\b", re.IGNORECASE), "de silicona", "de silicon -> de silicona"),
+    (re.compile(r"\bsuper\s+eroe\b", re.IGNORECASE), "superhéroe", "super eroe -> superhéroe"),
+    (re.compile(r"\bsupereroe\b", re.IGNORECASE), "superhéroe", "supereroe -> superhéroe"),
+    (re.compile(r"\ben\s+el\s+aua\b", re.IGNORECASE), "en el agua", "en el aua -> en el agua"),
     (re.compile(r"\bpisina\b", re.IGNORECASE), "piscina", "pisina -> piscina"),
     (re.compile(r"\bdebo\s+de\s+los\s+pies\b", re.IGNORECASE), "dedos de los pies", "debo -> dedos"),
     (re.compile(r"\bdebos\b", re.IGNORECASE), "dedos", "debos -> dedos"),
@@ -82,6 +89,8 @@ SPANISH_VISUAL_VOCAB: frozenset[str] = frozenset(
         "baño", "cocina", "sala", "gimnasio", "atardecer", "amanecer", "noche", "soleado",
         "lluvia", "nieve", "madera", "metal", "cristal", "agua", "arena", "iluminación",
         "iluminacion", "luminoso", "luminosa", "sombra", "sombras", "fondo", "escena", "detalle", "detalles",
+        "fuego", "llamas", "ardiendo", "furia", "chispas", "humo", "niebla", "rayos", "hielo",
+        "silicona", "superhéroe", "superheroe", "increíble", "increible", "figura", "figurilla",
         # Colors & styles
         "blanco", "blanca", "negro", "negra", "rojo", "roja", "azul", "verde", "amarillo",
         "amarilla", "rosado", "rosada", "morado", "dorado", "plateado", "oscuro", "oscura",
@@ -118,6 +127,8 @@ SAFE_KNOWN_WORDS: frozenset[str] = frozenset(
         "bajo", "baja", "fino", "fina", "grueso", "suelto", "suelta", "recogido", "niños",
         "ninos", "niña", "nina", "niño", "nino", "bebé", "bebe", "adulto", "adulta",
         "prime", "optimus", "leica", "spongebob", "esponja", "banana", "mono", "android",
+        "hulk", "thor", "superman", "wolverine", "deadpool", "joker", "thanos", "godzilla",
+        "luffy", "vegeta", "batman", "spiderman", "ironman", "vader", "pikachu", "goku", "naruto",
         # Common English words so English prompts are untouched
         "woman", "girl", "body", "full", "nude", "naked", "beach", "pool", "standing",
         "lying", "seated", "wearing", "dress", "jacket", "shirt", "shoes", "hands", "fingers",
@@ -325,12 +336,24 @@ NAMED_ENTITY_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("transformer", ("transformer", "optimus", "mecha", "robot")),
     ("bob esponja", ("spongebob", "sponge")),
     ("spongebob", ("spongebob", "sponge")),
+    ("hulk", ("hulk",)),
+    ("hombre increíble", ("hulk",)),
+    ("hombre increible", ("hulk",)),
     ("leica", ("leica", "camera")),
     ("batman", ("batman",)),
     ("spider-man", ("spider-man", "spiderman")),
     ("spiderman", ("spider-man", "spiderman")),
     ("iron man", ("iron man", "ironman")),
+    ("thor", ("thor",)),
+    ("superman", ("superman",)),
+    ("wolverine", ("wolverine",)),
+    ("deadpool", ("deadpool",)),
+    ("joker", ("joker",)),
+    ("thanos", ("thanos",)),
+    ("godzilla", ("godzilla",)),
     ("goku", ("goku",)),
+    ("vegeta", ("vegeta",)),
+    ("luffy", ("luffy",)),
     ("naruto", ("naruto",)),
     ("pikachu", ("pikachu",)),
     ("darth vader", ("darth vader", "vader")),
@@ -338,6 +361,312 @@ NAMED_ENTITY_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("mono android", ("monkey", "android", "robot")),
     ("mono androide", ("monkey", "android", "robot")),
 )
+
+# Concise canonical visual-trait hints injected into the LLM system prompt (not verbatim into ComfyUI)
+# so small local LLMs never output bare names like "shaped like Hulk" without defining visual hallmarks.
+RECOGNIZABLE_CONCEPT_HINTS: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (
+        ("hulk", "hombre increíble", "hombre increible"),
+        "Hulk",
+        (
+            "massive hyper-muscular green-skinned humanoid giant, broad hunched shoulders, heavy furrowed brow, "
+            "fierce intense expression, wild dark hair, tattered purple shorts/pants"
+        ),
+    ),
+    (
+        ("optimus prime",),
+        "Optimus Prime",
+        (
+            "towering red-and-blue metallic Autobot leader robot, silver faceplate, glowing blue optics, "
+            "windshield chest plates, intricate mechanical joints and exhaust stacks"
+        ),
+    ),
+    (
+        ("bob esponja", "spongebob"),
+        "SpongeBob",
+        (
+            "cheerful square yellow porous sea-sponge character, large expressive blue eyes, buck teeth, "
+            "white collared shirt, red tie, brown square shorts"
+        ),
+    ),
+    (
+        ("spider-man", "spiderman"),
+        "Spider-Man",
+        (
+            "agile superhero in form-fitting red-and-blue webbed suit, expressive white eye lenses, "
+            "black spider emblem on chest"
+        ),
+    ),
+    (
+        ("batman",),
+        "Batman",
+        (
+            "imposing dark vigilante in sculpted charcoal-and-black armored batsuit, pointed-ear cowl, "
+            "bat chest emblem, utility belt, heavy dark cape"
+        ),
+    ),
+    (
+        ("iron man",),
+        "Iron Man",
+        (
+            "sleek crimson-and-gold metallic powered exoskeleton armor, glowing cyan chest arc reactor, "
+            "illuminated visor slits, articulated mechanical plates"
+        ),
+    ),
+    (
+        ("darth vader",),
+        "Darth Vader",
+        (
+            "tall imposing figure in glossy black samurai-inspired helmet and respirator mask, "
+            "illuminated chest control panel, dark armor, flowing black cape"
+        ),
+    ),
+    (
+        ("goku",),
+        "Goku",
+        (
+            "spiky black-haired martial artist (or glowing golden-haired Super Saiyan if specified) "
+            "in orange martial arts gi with blue undershirt, sash, and boots"
+        ),
+    ),
+    (
+        ("pikachu",),
+        "Pikachu",
+        (
+            "small plump bright-yellow electric mouse creature with long black-tipped pointed ears, "
+            "rosy red cheeks, and jagged lightning-bolt tail"
+        ),
+    ),
+    (
+        ("godzilla",),
+        "Godzilla",
+        (
+            "colossal prehistoric reptilian kaiju with rugged dark charcoal scales, jagged glowing "
+            "dorsal plates along its back, massive tail, and towering silhouette"
+        ),
+    ),
+)
+
+
+class SceneEffectSpec(BaseModel):
+    """Physical/elemental visual effect detected in a user prompt for scene-coherent integration."""
+
+    effect_id: Literal["fire", "water", "smoke", "energy", "ice"]
+    emits_light: bool = False
+    required_english_cues: tuple[str, ...]
+    prompt_guidance: str
+
+
+SCENE_EFFECT_RULES: tuple[tuple[tuple[str, ...], SceneEffectSpec], ...] = (
+    (
+        (
+            "en llamas",
+            "en fuego",
+            "prenda en fuego",
+            "prenda en llamas",
+            "prender en fuego",
+            "prender en llamas",
+            "prenderse fuego",
+            "ardiendo",
+            "llamas",
+            "fuego",
+            "incendi",
+            "on fire",
+            "catch fire",
+            "burst into flames",
+            "flames",
+            "burning",
+            "ignite",
+            "blazing",
+            "inferno",
+        ),
+        SceneEffectSpec(
+            effect_id="fire",
+            emits_light=True,
+            required_english_cues=(
+                "fire",
+                "flame",
+                "flames",
+                "burning",
+                "blaze",
+                "blazing",
+                "ember",
+                "embers",
+                "ignite",
+                "igniting",
+                "fiery",
+                "inferno",
+            ),
+            prompt_guidance=(
+                "FIRE & FLAMES INTEGRATION: Anchor vivid flickering flames directly onto the existing subject's "
+                "body, limbs, outfit, or specified surfaces; include rising glowing embers, heat shimmer, and "
+                "wisps of smoke; explicitly describe warm orange-amber firelight and dynamic flickering highlights "
+                "illuminating the existing subject's material/textures and nearby background while keeping subject "
+                "identity, proportions, framing, and setting layout intact."
+            ),
+        ),
+    ),
+    (
+        (
+            "bajo la lluvia",
+            "lluvia",
+            "mojad",
+            "salpic",
+            "lloviendo",
+            "rain",
+            "raining",
+            "soaked",
+            "wet",
+            "splashing",
+            "water droplets",
+        ),
+        SceneEffectSpec(
+            effect_id="water",
+            emits_light=False,
+            required_english_cues=(
+                "rain",
+                "raindrops",
+                "water",
+                "wet",
+                "soaked",
+                "droplets",
+                "puddle",
+                "puddles",
+                "splash",
+                "splashing",
+                "damp",
+            ),
+            prompt_guidance=(
+                "WATER & RAIN INTEGRATION: Render falling droplets or water splashes directly on the existing "
+                "subject and environment; describe realistic wet sheen, glistening highlights, darkened damp "
+                "materials, and subtle reflections on existing surfaces without altering subject identity or location."
+            ),
+        ),
+    ),
+    (
+        (
+            "humo",
+            "niebla",
+            "neblina",
+            "vapor",
+            "bruma",
+            "smoke",
+            "fog",
+            "mist",
+            "steam",
+            "haze",
+        ),
+        SceneEffectSpec(
+            effect_id="smoke",
+            emits_light=False,
+            required_english_cues=("smoke", "fog", "mist", "steam", "haze", "vapor", "billowing"),
+            prompt_guidance=(
+                "SMOKE & ATMOSPHERE INTEGRATION: Weave curling wisps of smoke, mist, or steam naturally around "
+                "the existing subject and background depth, softening backlit contours while keeping the subject's "
+                "face, identity, and layout clearly visible and unaltered."
+            ),
+        ),
+    ),
+    (
+        (
+            "rayos",
+            "relámpago",
+            "relampago",
+            "electricidad",
+            "energía",
+            "energia",
+            "aura",
+            "brillando",
+            "ojos brillantes",
+            "chispas",
+            "lightning",
+            "electricity",
+            "energy",
+            "glowing",
+            "sparks",
+            "radiant",
+        ),
+        SceneEffectSpec(
+            effect_id="energy",
+            emits_light=True,
+            required_english_cues=(
+                "lightning",
+                "electric",
+                "electricity",
+                "energy",
+                "glow",
+                "glowing",
+                "sparks",
+                "aura",
+                "luminous",
+                "radiant",
+                "crackling",
+            ),
+            prompt_guidance=(
+                "ENERGY & LIGHTNING INTEGRATION: Anchor crackling electric arcs, sparks, or luminous aura directly "
+                "around the existing subject's body, hands, or eyes; explicitly describe colored emissive rim-light "
+                "and reflections illuminating the existing subject's textures and surroundings while preserving "
+                "subject identity, proportions, framing, and environment."
+            ),
+        ),
+    ),
+    (
+        (
+            "congelad",
+            "hielo",
+            "escarcha",
+            "nieve",
+            "nevando",
+            "ice",
+            "icy",
+            "frost",
+            "frozen",
+            "snow",
+            "snowing",
+        ),
+        SceneEffectSpec(
+            effect_id="ice",
+            emits_light=False,
+            required_english_cues=("ice", "icy", "frost", "frozen", "snow", "snowflakes", "crystalline"),
+            prompt_guidance=(
+                "ICE & FROST INTEGRATION: Form crystalline frost, rime ice, or falling snowflakes directly over "
+                "the existing subject and surfaces, adding crisp cold specular reflections and pale icy light "
+                "bounce while preserving exact subject identity, pose, and background layout."
+            ),
+        ),
+    ),
+)
+
+
+def resolve_recognizable_concept_hints(text: str) -> list[tuple[str, str]]:
+    """Return deduplicated `(label, visual_traits)` hints for iconic concepts mentioned in `text`."""
+    low = f" {text.lower()} "
+    hits: list[tuple[str, str]] = []
+    seen_labels: set[str] = set()
+    for triggers, label, traits in RECOGNIZABLE_CONCEPT_HINTS:
+        if label in seen_labels:
+            continue
+        if any(re.search(rf"(?<!\w){re.escape(trig)}(?!\w)", low) for trig in triggers):
+            hits.append((label, traits))
+            seen_labels.add(label)
+    return hits
+
+
+def detect_scene_effects(text: str) -> list[SceneEffectSpec]:
+    """Detect explicit elemental/physical visual effects requested by the user."""
+    low = text.lower()
+    found: list[SceneEffectSpec] = []
+    seen_ids: set[str] = set()
+    for triggers, spec in SCENE_EFFECT_RULES:
+        if spec.effect_id in seen_ids:
+            continue
+        if any(
+            (re.search(rf"(?<!\w){re.escape(trig)}", low) if len(trig) <= 5 else trig in low)
+            for trig in triggers
+        ):
+            found.append(spec)
+            seen_ids.add(spec.effect_id)
+    return found
 
 UNDRESS_OR_NUDE_CUES = (
     "quitar la ropa",
@@ -400,6 +729,8 @@ class PromptIntentSpec(BaseModel):
     subject_count: Literal["single", "multiple", "unspecified"] = "unspecified"
     is_single_standing_person: bool = False
     required_entities: list[str] = Field(default_factory=list)
+    requested_effects: list[SceneEffectSpec] = Field(default_factory=list)
+    concept_hints: list[tuple[str, str]] = Field(default_factory=list)
     wants_nude_or_undress: bool = False
     has_mask: bool = False
 
@@ -635,6 +966,9 @@ def analyze_prompt_intent(
         if trigger in low:
             required_entities.append(trigger)
 
+    requested_effects = detect_scene_effects(normalized)
+    concept_hints = resolve_recognizable_concept_hints(normalized)
+
     # Single standing person (not lying/seated, not close-up/landscape) fits vertical 832x1216
     # much better than 1024x1024 on SDXL, preventing side-by-side duplicate people.
     is_single_standing = (
@@ -651,6 +985,8 @@ def analyze_prompt_intent(
         subject_count=subject_count,
         is_single_standing_person=is_single_standing,
         required_entities=required_entities,
+        requested_effects=requested_effects,
+        concept_hints=concept_hints,
         wants_nude_or_undress=wants_nude,
         has_mask=has_mask,
     )
@@ -710,6 +1046,46 @@ def audit_prompt_hallucinations(
                     "in the original image or user request. Keep the original setting strictly unchanged."
                 )
                 break
+
+    # 5. Requested physical/elemental effect omitted in edits (or explicit fire/flames in T2I)
+    for effect in intent.requested_effects:
+        if mode != "edit" and effect.effect_id != "fire":
+            continue
+        if not any(cue in pos_low for cue in effect.required_english_cues):
+            issues.append(
+                f"User explicitly requested a '{effect.effect_id}' effect, but `positive_prompt` omitted it. "
+                "Describe the effect anchored directly onto the subject/scene and its realistic light interaction."
+            )
+
+    return issues
+
+
+def audit_video_scene_coherence(
+    *,
+    positive_prompt: str,
+    user_prompt: str,
+    video_mode: Literal["t2v", "i2v"],
+    requested_effects: list[SceneEffectSpec],
+) -> list[str]:
+    """Verify video prompts retain explicitly requested entities (T2V) and physical effects (T2V/I2V)."""
+    issues: list[str] = []
+    pos_low = positive_prompt.lower()
+    user_low = f" {user_prompt.lower()} "
+
+    if video_mode == "t2v":
+        for trigger, aliases in NAMED_ENTITY_ALIASES:
+            if trigger in user_low and not any(alias in pos_low for alias in aliases):
+                issues.append(
+                    f"User explicitly requested '{trigger}', but video `positive_prompt` omitted it. "
+                    f"Include '{trigger}' with clear defining visual traits."
+                )
+
+    for effect in requested_effects:
+        if not any(cue in pos_low for cue in effect.required_english_cues):
+            issues.append(
+                f"User explicitly requested a '{effect.effect_id}' effect, but video `positive_prompt` "
+                "omitted it. Anchor the physical effect and its lighting interaction directly onto the scene."
+            )
 
     return issues
 

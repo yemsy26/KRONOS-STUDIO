@@ -32,12 +32,16 @@ from backend.llm.agent_guard import (
     AUTO_PROFILE_ID,
     SINGLE_SUBJECT_NEGATIVE_GUARDS,
     PromptIntentSpec,
+    SceneEffectSpec,
     analyze_prompt_intent,
     audit_prompt_hallucinations,
+    audit_video_scene_coherence,
+    detect_scene_effects,
     looks_like_english_only,
     normalize_user_prompt,
     resolve_auto_anatomy_plan,
     resolve_auto_profile,
+    resolve_recognizable_concept_hints,
     sanitize_spanish_proofread,
 )
 from backend.llm.base import (
@@ -119,6 +123,16 @@ VIDEO_I2V_CHARACTER_CUES = (
     "cartoon",
     "mascot",
     "creature",
+    "hulk",
+    "superhéroe",
+    "superheroe",
+    "superhero",
+    "muñeco",
+    "muneco",
+    "muñeca",
+    "muneca",
+    "figurine",
+    "doll",
 )
 VIDEO_I2V_DANCE_OR_ACTIVE_CUES = (
     "baile",
@@ -699,6 +713,8 @@ class PromptTranslator:
         if mode == "edit" and has_mask:
             mode_instructions = (
                 f"MODE: MASKED LOCAL INPAINTING ({engine_label}).\n"
+                "- MODE CAPABILITY ALIGNMENT: Local cropped inpainting patch ONLY. Match the surrounding "
+                "lighting, color temperature, grain, and art style seamlessly without altering anything outside.\n"
                 "- The user painted a mask isolating ONLY the patch to modify; all unmasked pixels "
                 "(face, pose, background) remain 100% pixel-locked.\n"
                 "- CRITICAL MASKED CROP RULE: The diffusion sampler ONLY sees this cropped patch. "
@@ -714,30 +730,50 @@ class PromptTranslator:
         elif mode == "edit":
             mode_instructions = (
                 f"MODE: IMAGE EDIT / TRANSFORMATION ({engine_label}).\n"
-                "- Write `positive_prompt` as a direct, clear ENGLISH editing/scene instruction.\n"
-                "- Explicitly specify BOTH what must change AND what must stay strictly unchanged "
-                "(subject identity, pose, lighting, background, proportions).\n"
+                "- MODE CAPABILITY ALIGNMENT: Targeted static image edit anchored strictly to the existing "
+                "frame's composition — avoid abrupt scene resets or disconnected elements.\n"
+                "- EXISTING SCENE COHERENCE PROTOCOL:\n"
+                "  1. First summarize the existing image in `scene_context` (subject, materials/clothing, "
+                "visible objects, framing, background, current lighting).\n"
+                "  2. In `positive_prompt`, specify EXACTLY which elements of the current scene receive the "
+                "requested change or effect AND how any new light/effect (such as flames, reflections, wet "
+                "sheen, or energy glow) physically illuminates and reflects on existing surfaces.\n"
+                "  3. Explicitly lock what stays strictly unchanged (subject identity, proportions, base "
+                "pose, camera framing, and background layout) — NEVER hallucinate unrelated props or locations.\n"
                 "- Populate `edit_instruction` with a concise 1-sentence ENGLISH summary of the exact edit.\n"
                 + (
-                    "- An input image is attached. Inspect it carefully and reference real visible details "
-                    "(hair, face, clothing, colors, background, visible defects).\n"
+                    "- An input image is attached. Inspect it carefully and anchor `scene_context` and "
+                    "`positive_prompt` to its real visible subject, materials/clothing, objects, framing, "
+                    "background, and lighting.\n"
                     if has_vision
                     else "- CRITICAL (NO-VISION EDIT MODE): You CANNOT see the attached input image. "
                     "NEVER invent, guess, or hallucinate new outfits, hair colors, floors, rooms, or backgrounds "
-                    "that the user did not mention! Reuse the original subject and setting from the verified "
-                    "source scene or conversation history when present, and write a strictly conservative edit "
-                    "description preserving the exact subject, pose, lighting, and setting while fixing ONLY "
-                    "the user's requested area (for feet/toes use 'five toes, natural foot anatomy'; for hands "
-                    "use 'five fingers, natural hand anatomy').\n"
+                    "that the user did not mention! Ground `scene_context` and `positive_prompt` strictly on the "
+                    "verified source scene or conversation history when present, preserving the exact subject, "
+                    "material, pose, lighting, and setting while applying ONLY the user's requested edit "
+                    "(for feet/toes use 'five toes, natural foot anatomy'; for hands use 'five fingers, natural "
+                    "hand anatomy').\n"
                 )
             )
         else:
             mode_instructions = (
                 f"MODE: TEXT-TO-IMAGE FROM SCRATCH ({engine_label} T2I).\n"
+                "- MODE CAPABILITY ALIGNMENT: Single decisive static frame — depict ONE coherent peak visual "
+                "moment with crisp physical consistency (never multi-beat timelines or contradictory poses).\n"
+                "- NEW CREATION VISUAL ARCHITECTURE (6-POINT BLUEPRINT):\n"
+                "  Before writing `positive_prompt`, decompose the user's concept into 6 coherent dimensions "
+                "with zero contradictions (summarize briefly in `scene_context`):\n"
+                "  1. Subject & Essential Visual Traits (unmistakable identity, anatomy, colors, materials, "
+                "textures, and signature attire — never leave a recognizable character or concept as a bare name).\n"
+                "  2. Scale & Proportions (explicit physical scale: colossal giant vs human vs tabletop figurine).\n"
+                "  3. Pose & Peak Action (one clear, physically grounded stance/expression).\n"
+                "  4. Framing & Camera Angle (shot type and perspective matched to the locked canvas aspect).\n"
+                "  5. Lighting & Atmosphere (coherent light sources, direction, shadows, atmospheric particles).\n"
+                "  6. Setting & Environment (grounded, concrete location matching the subject and mood).\n"
                 "- Write `positive_prompt` as a concrete, vivid, direct ENGLISH visual description of the scene.\n"
                 + (
-                    "- SDXL CLIP OPTIMIZATION: Front-load the most critical visual tokens (subject, posture, "
-                    "framing, clothing/materials, lighting, lens) concisely inside the first 65 words, and craft "
+                    "- SDXL CLIP OPTIMIZATION: Front-load the most critical visual tokens (subject, traits, "
+                    "posture, framing, materials, lighting, lens) concisely inside the first 65 words, and craft "
                     "a rich profile-aligned `negative_prompt` (SDXL actively uses it via CFG).\n"
                     if image_engine == "sdxl_checkpoint"
                     else ""
@@ -752,14 +788,27 @@ class PromptTranslator:
                 scene_memory_block = (
                     "\nSURROUNDING LIGHTING & STYLE CONTEXT (match lighting/style ONLY — do NOT copy "
                     "the whole person/face into the masked patch prompt):\n"
-                    f"{source_scene_prompt[:300]}\n"
+                    f"{source_scene_prompt[:350]}\n"
                 )
             else:
                 scene_memory_block = (
-                    "\nVERIFIED ORIGINAL IMAGE SCENE (from studio database — preserve all unedited details "
-                    "such as subject identity, ethnicity, pose, setting, and lighting):\n"
-                    f"{source_scene_prompt[:500]}\n"
+                    "\nVERIFIED ORIGINAL IMAGE SCENE (from studio database — anchor your edit to this exact "
+                    "subject, material/clothing, framing, lighting, and setting; preserve all unedited details):\n"
+                    f"{source_scene_prompt[:650]}\n"
                 )
+
+        concept_reference_block = ""
+        if mode == "t2i" and intent and intent.concept_hints:
+            hint_lines = "\n".join(
+                f"- {label}: {traits} (strictly adapt scale, material/medium, and art style to the user's request)."
+                for label, traits in intent.concept_hints
+            )
+            concept_reference_block = f"\nVISUAL CONCEPT REFERENCE (essential hallmarks to integrate cleanly):\n{hint_lines}\n"
+
+        effect_guidance_block = ""
+        if intent and intent.requested_effects:
+            eff_lines = "\n".join(f"- {eff.prompt_guidance}" for eff in intent.requested_effects)
+            effect_guidance_block = f"\nPHYSICAL EFFECT & LIGHTING INTERACTION:\n{eff_lines}\n"
 
         count_rule = ""
         if intent and intent.subject_count == "single" and not has_mask:
@@ -819,17 +868,21 @@ class PromptTranslator:
             f"TARGET CANVAS: {target_width}x{target_height} (already locked by the engine — do NOT change).\n\n"
             f"{mode_instructions}"
             f"{scene_memory_block}"
+            f"{concept_reference_block}"
+            f"{effect_guidance_block}"
             f"{count_rule}"
             f"{full_body_rule}"
             f"{format_contract}\n"
             "CRITICAL OUTPUT RULES:\n"
-            "1. `positive_prompt` MUST be 100% ENGLISH visual description — never Spanish, never 'I will generate'.\n"
-            "2. `negative_prompt` MUST be comma-separated ENGLISH artifacts to avoid.\n"
-            "3. `assistant_reply` MUST be concise Spanish (1 sentence) describing what will be generated.\n"
-            "4. `reasoning` MUST be 1 short Spanish sentence explaining visual choices.\n"
-            "5. Output ONLY a single valid JSON object with NO markdown fences and NO extra text.\n\n"
+            "1. `scene_context` MUST be 1 concise English sentence anchoring the current image elements (in edit) or the 6-point subject/setting blueprint (in T2I).\n"
+            "2. `positive_prompt` MUST be 100% ENGLISH visual description — never Spanish, never 'I will generate'.\n"
+            "3. `negative_prompt` MUST be comma-separated ENGLISH artifacts to avoid.\n"
+            "4. `assistant_reply` MUST be concise Spanish (1 sentence) describing what will be generated.\n"
+            "5. `reasoning` MUST be 1 short Spanish sentence explaining visual choices.\n"
+            "6. Output ONLY a single valid JSON object with NO markdown fences and NO extra text.\n\n"
             "REQUIRED JSON FORMAT:\n"
-            '{"positive_prompt":"<direct English visual description>","negative_prompt":"<English avoid list>",'
+            '{"scene_context":"<concise English scene/blueprint anchor>",'
+            '"positive_prompt":"<direct English visual description>","negative_prompt":"<English avoid list>",'
             '"edit_instruction":"<English edit summary or empty string>","assistant_reply":"<1 Spanish sentence>",'
             '"reasoning":"<1 short Spanish sentence>"}'
         )
@@ -847,62 +900,106 @@ class PromptTranslator:
         wants_wide_full_body: bool = False,
         block_unsolicited_zoom: bool = False,
         is_continuation: bool = False,
+        concept_hints: list[tuple[str, str]] | None = None,
+        requested_effects: list[SceneEffectSpec] | None = None,
     ) -> str:
         duration_s = round(frames / max(fps, 1), 1)
+        has_requested_effects = bool(requested_effects)
         if video_mode == "i2v" and is_continuation:
             mode_block = (
                 "MODE: SEAMLESS SCENE CONTINUATION (Wan 2.2 TI2V 5B — Frame 0 is the EXACT FINAL FRAME "
                 "extracted from the previous video clip).\n"
-                "- Write `positive_prompt` as a seamless 100% ENGLISH continuation prompt (35-75 words) "
-                "prioritizing uninterrupted temporal continuity of motion, posture, lighting, color palette, "
-                "framing, and camera trajectory directly from the final frame of the prior shot.\n"
+                f"- MODE CAPABILITY ALIGNMENT (SHORT VIDEO CONTINUATION, ~{duration_s}s): Plan ONE smooth, "
+                "physically coherent progression directly from Frame 0 achievable inside ~"
+                f"{duration_s}s — NEVER describe jump cuts, camera angle teleports, scene resets, or "
+                "complex multi-stage sequences.\n"
+                "- EXISTING SCENE COHERENCE PROTOCOL:\n"
+                "  1. Anchor `scene_context` with the existing ending frame's subject, material/clothing, "
+                "visible props, framing, lighting, and background.\n"
+                "  2. Specify WHICH real elements of that scene continue moving or receive any newly "
+                "requested effect (and how new firelight/glow/particles illuminate existing surfaces).\n"
+                "  3. Explicitly keep unchanged elements intact (subject identity, base material/outfit, "
+                "proportions, camera framing, and environment layout).\n"
+                "- Write `positive_prompt` as a seamless 100% ENGLISH continuation prompt (40-80 words) "
+                "prioritizing uninterrupted temporal continuity from the final frame of the prior shot.\n"
                 "- STRICT CONTINUATION & ANTI-DEFORMATION RULES:\n"
-                "  * NEVER reset the scene, jump to a new location, alter lighting/weather abruptly, or "
-                "invent new objects/props/characters absent from the ending frame.\n"
+                "  * NEVER reset the scene, jump to a new location, or invent unrelated props/characters "
+                "absent from the ending frame"
+                + (
+                    " (while faithfully rendering the user's explicitly requested physical/elemental effect "
+                    "progressively on the existing scene and letting its light reflect naturally on surfaces)."
+                    if has_requested_effects
+                    else ", or alter lighting/weather abruptly."
+                )
+                + "\n"
                 "  * Continue smoothly from the current posture and momentum with controlled, physically "
-                "coherent movement ('seamless continuation, consistent lighting and environment, stable "
-                "facial features, consistent character design and proportions').\n"
-                "  * Keep subject identity, outfit, background, and framing 100% continuous across the cut.\n"
+                "coherent movement preserving facial geometry, character design, and proportions.\n"
                 "- NEVER output Spanish in `positive_prompt` and NEVER describe a jump cut or new scene.\n"
                 + (
-                    "- The extracted final frame is attached. Inspect it carefully and continue its exact motion and lighting.\n"
+                    "- The extracted final frame is attached. Inspect its real subject, materials/clothing, "
+                    "framing, background, and lighting carefully before planning the continuation.\n"
                     if has_vision
                     else "- CRITICAL (NO-VISION CONTINUATION MODE): You CANNOT see the extracted final frame. "
-                    "Use the previous shot context strictly to maintain identical subject, lighting, and setting — "
-                    "DO NOT reset the scene and translate the user's exact next motion seamlessly.\n"
+                    "Use the previous shot context strictly to anchor `scene_context` and keep subject, "
+                    "material, framing, and setting identical — DO NOT reset the scene and translate the "
+                    "user's exact next action/effect seamlessly.\n"
                 )
             )
         elif video_mode == "i2v":
             mode_block = (
                 "MODE: IMAGE-TO-VIDEO ANIMATION (Wan 2.2 TI2V 5B — Frame 0 is locked to the input image).\n"
-                "- Write `positive_prompt` as a focused 100% ENGLISH motion prompt (35-75 words) describing "
-                "EXCLUSIVELY subtle, controlled, physically stable continuous motion anchored to the starting "
-                "image's existing anatomy and geometry (e.g. subtle rhythmic body sway, gentle arm motion, "
-                "soft breeze in hair/fabric, natural blinking, light shimmer, or gentle camera drift if asked).\n"
+                f"- MODE CAPABILITY ALIGNMENT (SHORT VIDEO I2V, ~{duration_s}s): Frame 0 is pixel-locked "
+                f"to the attached image. Design ONE continuous, physically plausible evolution inside ~{duration_s}s "
+                "starting directly from the existing pose and framing — NEVER request sudden teleportation, "
+                "scene cuts, outfit/location swaps, or multi-beat choreography impossible in a short clip.\n"
+                "- EXISTING SCENE COHERENCE PROTOCOL:\n"
+                "  1. Anchor `scene_context` with the current image's subject, material/clothing, visible "
+                "objects, framing, background, and lighting.\n"
+                "  2. Specify EXACTLY which real elements of the existing scene move or receive the requested "
+                "effect (e.g. flames igniting along limbs/torso, tense stance shift, breeze in hair/fabric) "
+                "AND how any new emitted light/particles physically illuminate the existing textures and "
+                "surroundings.\n"
+                "  3. Explicitly lock what stays unchanged (subject identity, base material/outfit, "
+                "proportions, framing, and background environment).\n"
+                "- Write `positive_prompt` as a focused 100% ENGLISH motion/effect prompt (40-80 words) "
+                "matched to the requested tone (calm ambient motion, rhythmic sway for dance, OR progressive "
+                "tense posture/fierce expression and dynamic elemental effects when requested) — ALWAYS "
+                "anchored to the starting image's existing anatomy and geometry.\n"
                 "- STRICT I2V ANTI-DEFORMATION & PRESERVATION RULE:\n"
-                "  * NEVER invent new objects, props, food, tools, outfits, extra characters, or complex "
-                "multi-step actions that do not already exist in the starting image.\n"
-                "  * Translate energetic requests (such as dancing or expressive gestures) into smooth, "
-                "controlled, anatomically anchored movement ('subtle rhythmic body sway, gentle arm motion, "
-                "stable facial features, consistent character design and proportions') so eyes, mouth, "
-                "limbs, and textures never deform or melt.\n"
-                "  * Keep the starting image's exact face/identity, clothing, initial pose, framing, and "
-                "background environment 100% intact.\n"
+                "  * NEVER invent unrelated objects, props, food, tools, outfits, extra characters, or "
+                "disconnected compositions not present in the starting image.\n"
+                "  * Keep motion anatomically controlled and physically coherent ('stable facial features, "
+                "consistent character design and proportions') so eyes, mouth, limbs, and base textures "
+                "never melt or warp.\n"
+                "  * Keep the starting image's exact identity, base material/clothing, framing, and "
+                "background environment intact.\n"
                 "- NEVER output Spanish in `positive_prompt` and NEVER merely copy a static description.\n"
                 + (
-                    "- The starting image is attached. Inspect it carefully and animate ONLY real visible elements naturally.\n"
+                    "- The starting image is attached. Inspect its real subject, materials/clothing, visible "
+                    "objects, framing, background, and lighting carefully, and animate/transform ONLY real "
+                    "visible elements coherently.\n"
                     if has_vision
                     else "- CRITICAL (NO-VISION I2V MODE): You CANNOT see the attached starting image. "
-                    "Use the starting subject context ONLY to keep subject/setting accurate — DO NOT copy it verbatim "
-                    "and DO NOT invent any objects/actions not explicitly requested by the user.\n"
+                    "Anchor `scene_context` strictly to the verified starting subject context below — DO NOT "
+                    "copy it verbatim as a static photo and DO NOT invent unrelated objects or settings; apply "
+                    "ONLY the user's requested motion/effect directly onto that existing subject and setting.\n"
                 )
             )
         else:
             mode_block = (
                 "MODE: TEXT-TO-VIDEO FROM SCRATCH (Wan 2.2 TI2V 5B).\n"
+                f"- MODE CAPABILITY ALIGNMENT (SHORT VIDEO T2V, ~{duration_s}s): Plan ONE cohesive, "
+                f"self-contained continuous single-shot action that unfolds cleanly in ~{duration_s}s — "
+                "NEVER multi-scene montages, jump cuts, or contradictory visual transitions.\n"
+                "- NEW CREATION VISUAL ARCHITECTURE (6-POINT VIDEO BLUEPRINT):\n"
+                "  Structure the shot clearly before writing `positive_prompt` (summarize in `scene_context`):\n"
+                "  1. Subject & Essential Visual Traits (distinctive identity, anatomy, colors, materials, attire).\n"
+                "  2. Scale & Proportions (explicit physical scale matched to surroundings).\n"
+                "  3. Continuous Physical Action (clear, fluid motion from start to end of the clip).\n"
+                "  4. Framing & Camera Behavior (shot type, perspective, and smooth camera trajectory).\n"
+                "  5. Lighting & Atmosphere (coherent light sources, dynamic reflections, weather/particles).\n"
+                "  6. Setting & Environment (specific grounded environment with zero contradictions).\n"
                 "- Write `positive_prompt` as a vivid, cinematic ENGLISH video shot description (50-95 words).\n"
-                "- Explicitly describe ONLY the subject, continuous physical action, camera behavior, and natural "
-                "environmental dynamics requested by the user — never add unrelated people, props, or stock phrasing.\n"
                 "- NEVER describe a static frozen photograph or still image.\n"
             )
 
@@ -923,10 +1020,26 @@ class PromptTranslator:
         scene_memory_block = ""
         if video_mode == "i2v" and source_scene_prompt:
             scene_memory_block = (
-                "\nSTARTING SUBJECT CONTEXT (reference ONLY — DO NOT copy verbatim; preserve this subject/setting "
-                "and focus on the user's NEW motion instruction):\n"
-                f"{source_scene_prompt[:300]}\n"
+                "\nSTARTING SUBJECT CONTEXT (verified studio scene lineage — anchor `scene_context` and "
+                "your motion/effect directly to this exact subject, material/clothing, framing, and setting; "
+                "DO NOT copy it as a static photo and DO NOT replace its setting):\n"
+                f"{source_scene_prompt[:650]}\n"
             )
+
+        concept_reference_block = ""
+        if video_mode == "t2v" and concept_hints:
+            hint_lines = "\n".join(
+                f"- {label}: {traits} (strictly adapt scale, material/medium, and style to the user's request)."
+                for label, traits in concept_hints
+            )
+            concept_reference_block = (
+                f"\nVISUAL CONCEPT REFERENCE (essential hallmarks to integrate cleanly):\n{hint_lines}\n"
+            )
+
+        effect_guidance_block = ""
+        if requested_effects:
+            eff_lines = "\n".join(f"- {eff.prompt_guidance}" for eff in requested_effects)
+            effect_guidance_block = f"\nPHYSICAL EFFECT & LIGHTING INTERACTION:\n{eff_lines}\n"
 
         return (
             "You are the Lead Video Cinematographer & Motion Prompt Engineer inside KRONOS STUDIO.\n"
@@ -935,16 +1048,20 @@ class PromptTranslator:
             f"TARGET VIDEO CLIP: {target_width}x{target_height} · {frames} frames @ {fps} fps (~{duration_s}s).\n\n"
             f"{mode_block}"
             f"{framing_guard_block}"
-            f"{scene_memory_block}\n"
+            f"{scene_memory_block}"
+            f"{concept_reference_block}"
+            f"{effect_guidance_block}\n"
             "CRITICAL OUTPUT RULES:\n"
-            "1. `positive_prompt` MUST be 100% ENGLISH motion/cinematography description — never Spanish, never 'I will generate'.\n"
-            "2. `negative_prompt` MUST be comma-separated ENGLISH video artifacts to avoid (static frame, morphing, flicker, deformed hands).\n"
-            "3. `edit_instruction` MUST be empty string `\"\"` for T2V or a 1-sentence ENGLISH motion summary for I2V.\n"
-            "4. `assistant_reply` MUST be concise Spanish (1 sentence) describing the video clip being generated.\n"
-            "5. `reasoning` MUST be 1 short Spanish sentence explaining camera and motion choices.\n"
-            "6. Output ONLY a single valid JSON object with NO markdown fences and NO extra text.\n\n"
+            "1. `scene_context` MUST be 1 concise English sentence anchoring the current frame (in I2V/continuation) or the 6-point shot blueprint (in T2V).\n"
+            "2. `positive_prompt` MUST be 100% ENGLISH motion/cinematography description — never Spanish, never 'I will generate'.\n"
+            "3. `negative_prompt` MUST be comma-separated ENGLISH video artifacts to avoid (static frame, morphing, flicker, deformed hands).\n"
+            "4. `edit_instruction` MUST be empty string `\"\"` for T2V or a 1-sentence ENGLISH motion/effect summary for I2V.\n"
+            "5. `assistant_reply` MUST be concise Spanish (1 sentence) describing the video clip being generated.\n"
+            "6. `reasoning` MUST be 1 short Spanish sentence explaining scene coherence, camera, and motion choices.\n"
+            "7. Output ONLY a single valid JSON object with NO markdown fences and NO extra text.\n\n"
             "REQUIRED JSON FORMAT:\n"
-            '{"positive_prompt":"<direct English video motion & camera description>","negative_prompt":"<English video avoid list>",'
+            '{"scene_context":"<concise English scene/blueprint anchor>",'
+            '"positive_prompt":"<direct English video motion & camera description>","negative_prompt":"<English video avoid list>",'
             '"edit_instruction":"<English I2V motion summary or empty string>","assistant_reply":"<1 Spanish sentence>",'
             '"reasoning":"<1 short Spanish sentence>"}'
         )
@@ -1136,7 +1253,7 @@ class PromptTranslator:
             )
         except (PromptTranslationError, ValidationError) as first_err:
             scene_ctx = (
-                f"\nVerified original image scene to preserve: {source_scene_prompt[:400]}"
+                f"\nVerified original image scene to preserve: {source_scene_prompt[:550]}"
                 if mode == "edit" and source_scene_prompt
                 else ""
             )
@@ -1145,10 +1262,10 @@ class PromptTranslator:
                     role="system",
                     content=(
                         "Generate ONE fresh, concise, strictly valid JSON object with keys: "
-                        "positive_prompt, negative_prompt, edit_instruction, assistant_reply, reasoning. "
+                        "scene_context, positive_prompt, negative_prompt, edit_instruction, assistant_reply, reasoning. "
                         "CRITICAL: `positive_prompt` MUST be 40-85 words, vivid, concrete, non-repetitive, "
                         "100% ENGLISH visual description (no Spanish words, no 'I will generate' / 'Generaré'). "
-                        "Strictly follow the user's subject, count, and requested edit — NEVER invent alien locations. "
+                        "Strictly follow the user's subject, count, requested effects, and edit — NEVER invent alien locations. "
                         f"Active profile: {profile.name} ({profile.style_directives}). "
                         "Return ONLY the raw JSON object."
                     ),
@@ -1160,6 +1277,7 @@ class PromptTranslator:
                         f"Previous attempt error to fix: {first_err}\n"
                         f"Snippet of previous attempt (do NOT repeat errors or loops): {response.content[:350]}"
                     ),
+                    image_path=input_image_path if has_vision else None,
                 ),
             ]
             repair_resp = await client.chat(
@@ -1254,6 +1372,8 @@ class PromptTranslator:
         has_vision = bool(
             input_image_path is not None and model_meta is not None and model_meta.supports_vision
         )
+        concept_hints = resolve_recognizable_concept_hints(clean_spanish)
+        requested_effects = detect_scene_effects(clean_spanish)
 
         system_prompt = self.build_video_system_prompt(
             video_mode=video_mode,
@@ -1266,6 +1386,8 @@ class PromptTranslator:
             wants_wide_full_body=wants_wide_full_body,
             block_unsolicited_zoom=block_unsolicited_zoom,
             is_continuation=is_continuation,
+            concept_hints=concept_hints,
+            requested_effects=requested_effects,
         )
         messages: list[ChatMessageInput] = [ChatMessageInput(role="system", content=system_prompt)]
         for turn in (chat_history or [])[-4:]:
@@ -1300,6 +1422,16 @@ class PromptTranslator:
             lang_issue = validate_english_visual_prompt(positive)
             if lang_issue is not None:
                 raise PromptTranslationError(lang_issue)
+            coherence_issues = audit_video_scene_coherence(
+                positive_prompt=positive,
+                user_prompt=clean_spanish,
+                video_mode=video_mode,
+                requested_effects=requested_effects,
+            )
+            if coherence_issues:
+                raise PromptTranslationError(
+                    "Scene coherence guard rejected video prompt: " + " | ".join(coherence_issues)
+                )
 
             # Enforce no-zoom guard deterministically if LLM sneaked in zooming in / close-up
             if block_unsolicited_zoom:
@@ -1331,12 +1463,19 @@ class PromptTranslator:
                 cue in f"{clean_spanish} {positive}".lower()
                 for cue in VIDEO_I2V_DANCE_OR_ACTIVE_CUES
             )
+            has_emissive_effect = any(eff.emits_light for eff in requested_effects)
             if video_mode == "i2v":
                 pos_low_now = positive.lower()
-                if is_continuation and "consistent lighting" not in pos_low_now:
+                if is_continuation and "consistent lighting" not in pos_low_now and not has_emissive_effect:
                     positive = (
                         f"{positive.rstrip('.')}, seamless continuation from the previous shot, "
                         "consistent lighting, framing, and environment."
+                    )
+                    pos_low_now = positive.lower()
+                elif is_continuation and "seamless continuation" not in pos_low_now:
+                    positive = (
+                        f"{positive.rstrip('.')}, seamless continuation from the previous shot, "
+                        "consistent framing and environment."
                     )
                     pos_low_now = positive.lower()
                 if wants_active_motion_i2v and "stable facial features" not in pos_low_now:
@@ -1362,7 +1501,10 @@ class PromptTranslator:
             if video_mode == "i2v":
                 required_video_negs.extend(VIDEO_I2V_NEGATIVE_GUARDS)
             if is_continuation:
-                required_video_negs.extend(VIDEO_CONTINUATION_NEGATIVE_GUARDS)
+                for tok in VIDEO_CONTINUATION_NEGATIVE_GUARDS:
+                    if has_emissive_effect and tok == "lighting shift":
+                        continue
+                    required_video_negs.append(tok)
             if wants_wide_full_body or forbids_zoom:
                 required_video_negs.extend(VIDEO_WIDE_NEGATIVE_GUARDS)
             if block_unsolicited_zoom:
@@ -1426,6 +1568,7 @@ class PromptTranslator:
                 shift=float(overrides.get("shift") or default_shift),
             )
             interpreted_es = "" if looks_like_english_only(clean_spanish) else clean_spanish
+            scene_context = str(raw_obj.get("scene_context") or "").strip()[:320]
             return PromptPlan(
                 modality="video",
                 mode="video",
@@ -1435,6 +1578,7 @@ class PromptTranslator:
                 video_engine=video_engine,
                 checkpoint_name=checkpoint_name or "Wan2.2-TI2V-5B-Q5_K_M.gguf",
                 interpreted_spanish=interpreted_es,
+                scene_context=scene_context,
                 positive_prompt=positive,
                 negative_prompt=negative,
                 edit_instruction=edit_instr,
@@ -1456,7 +1600,7 @@ class PromptTranslator:
             return _build_validated(extract_json_object(response.content), response.context_length)
         except (PromptTranslationError, ValidationError) as first_err:
             scene_ctx = (
-                f"\nVerified starting frame scene: {source_scene_prompt[:400]}"
+                f"\nVerified starting frame scene: {source_scene_prompt[:550]}"
                 if video_mode == "i2v" and source_scene_prompt
                 else ""
             )
@@ -1465,9 +1609,10 @@ class PromptTranslator:
                     role="system",
                     content=(
                         "Generate ONE strictly valid JSON object with keys: "
-                        "positive_prompt, negative_prompt, edit_instruction, assistant_reply, reasoning. "
+                        "scene_context, positive_prompt, negative_prompt, edit_instruction, assistant_reply, reasoning. "
                         "CRITICAL: `positive_prompt` MUST be 45-95 words of vivid 100% ENGLISH video motion "
-                        "and camera description (no Spanish words, no static-photo phrasing). "
+                        "and camera description anchored to the existing scene and requested effects "
+                        "(no Spanish words, no static-photo phrasing). "
                         "Return ONLY the raw JSON object."
                     ),
                 ),
@@ -1478,6 +1623,7 @@ class PromptTranslator:
                         f"Previous attempt error to fix: {first_err}\n"
                         f"Snippet: {response.content[:300]}"
                     ),
+                    image_path=input_image_path if has_vision else None,
                 ),
             ]
             repair_resp = await client.chat(
@@ -1774,6 +1920,7 @@ class PromptTranslator:
         )
 
         interpreted_spanish = "" if looks_like_english_only(user_prompt) else user_prompt
+        scene_context = str(raw_obj.get("scene_context") or "").strip()[:320]
 
         return PromptPlan(
             mode=mode,
@@ -1781,6 +1928,7 @@ class PromptTranslator:
             image_engine=image_engine,
             checkpoint_name=resolved_ckpt,
             interpreted_spanish=interpreted_spanish,
+            scene_context=scene_context,
             positive_prompt=positive,
             negative_prompt=negative,
             edit_instruction=edit_instruction,

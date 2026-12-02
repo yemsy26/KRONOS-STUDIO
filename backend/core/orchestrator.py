@@ -248,9 +248,10 @@ class KronosOrchestrator:
             input_image_path = self.resolve_asset_path(input_asset)
             if not input_image_path.exists():
                 raise FileNotFoundError(f"Asset file missing on disk: {input_image_path}")
-            origin_gen = self.repo.get_asset_origin_generation(input_asset_id)
-            if origin_gen and origin_gen.get("positive_prompt"):
-                source_scene_prompt = str(origin_gen["positive_prompt"])
+            lineage = self.repo.get_asset_scene_lineage(input_asset_id)
+            origin_gen = lineage["origin_generation"]
+            if lineage["combined_scene_prompt"]:
+                source_scene_prompt = str(lineage["combined_scene_prompt"])
             if input_asset.get("asset_type") == "video":
                 if modality != "video":
                     raise ValueError(
@@ -501,6 +502,8 @@ class KronosOrchestrator:
                     initial_params["source_video_asset_id"] = input_asset_id
                 if plan.interpreted_spanish:
                     initial_params["interpreted_spanish"] = plan.interpreted_spanish
+                if plan.scene_context:
+                    initial_params["scene_context"] = plan.scene_context
                 initial_params["detailer_auto"] = plan.detailer_auto
                 if plan.anatomy_guards:
                     initial_params["anatomy_guards"] = plan.anatomy_guards
@@ -705,6 +708,8 @@ class KronosOrchestrator:
                         final_params["auto_detailer_reason"] = plan.auto_detailer_reason
                 if plan.interpreted_spanish:
                     final_params["interpreted_spanish"] = plan.interpreted_spanish
+                if plan.scene_context:
+                    final_params["scene_context"] = plan.scene_context
                 final_params["comfy_prompt_id"] = exec_result.prompt_id
 
                 self.repo.update_generation(

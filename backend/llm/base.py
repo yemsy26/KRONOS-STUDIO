@@ -145,6 +145,7 @@ class PromptPlan(BaseModel):
     video_engine: VideoEngineId | None = None
     checkpoint_name: str = "flux1-kontext-dev-Q4_K_M.gguf"
     interpreted_spanish: str = ""
+    scene_context: str = ""
     positive_prompt: str = Field(min_length=5)
     negative_prompt: str = ""
     edit_instruction: str = ""

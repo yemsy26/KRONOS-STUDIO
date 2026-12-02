@@ -307,6 +307,10 @@ function AssistantGenerationCard({
     typeof gen?.params?.interpreted_spanish === "string"
       ? gen.params.interpreted_spanish.trim()
       : "";
+  const sceneContext =
+    typeof gen?.params?.scene_context === "string"
+      ? gen.params.scene_context.trim()
+      : "";
   const denoise = typeof gen?.params?.denoise === "number" ? gen.params.denoise : null;
   const isVideo =
     gen?.modality === "video" ||
@@ -553,6 +557,17 @@ function AssistantGenerationCard({
                 </div>
                 <p className="mt-1 rounded-lg border border-indigo-500/25 bg-indigo-500/[0.06] p-2 text-[11px] leading-relaxed text-indigo-100">
                   {interpretedSpanish}
+                </p>
+              </div>
+            )}
+
+            {sceneContext && (
+              <div>
+                <span className="text-[10px] font-semibold tracking-wider text-cyan-300 uppercase">
+                  Contexto de escena anclado
+                </span>
+                <p className="mt-1 rounded-lg border border-cyan-500/25 bg-cyan-500/[0.06] p-2 text-[11px] leading-relaxed text-cyan-100">
+                  {sceneContext}
                 </p>
               </div>
             )}
