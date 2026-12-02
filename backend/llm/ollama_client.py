@@ -10,6 +10,7 @@ import httpx
 
 from backend.config import Settings, get_settings
 from backend.llm.base import (
+    SPANISH_PROOFREAD_SYSTEM_PROMPT,
     BaseLLMClient,
     ChatMessageInput,
     LLMError,
@@ -205,6 +206,8 @@ class OllamaClient(BaseLLMClient):
         thinking_field = str(msg_obj.get("thinking") or "").strip()
         cleaned, tag_reasoning = strip_thinking_tags(raw_content)
         combined_reasoning = "\n".join(p for p in (thinking_field, tag_reasoning) if p)
+        if not cleaned and combined_reasoning and "{" in combined_reasoning:
+            cleaned = combined_reasoning
 
         return LLMResponse(
             provider="ollama",
@@ -216,6 +219,51 @@ class OllamaClient(BaseLLMClient):
             completion_tokens=data.get("eval_count"),
             context_length=int(load_info["context_length"]),
         )
+
+    async def proofread_spanish(
+        self,
+        *,
+        model_id: str,
+        text: str,
+        context_length: int | None = None,
+    ) -> tuple[str, int]:
+        """Run a ~0.6s dedicated Spanish spell-check keeping the model warm for `chat()`."""
+        t0 = time.perf_counter()
+        # Match chat()'s exact num_ctx so Ollama reuses the warm loaded model with zero reload!
+        target_ctx = min(
+            context_length or self.settings.lmstudio_context_length,
+            self.settings.lmstudio_context_length,
+        )
+        payload: dict[str, Any] = {
+            "model": model_id,
+            "messages": [
+                {"role": "system", "content": SPANISH_PROOFREAD_SYSTEM_PROMPT},
+                {"role": "user", "content": text},
+            ],
+            "stream": False,
+            "think": False,
+            "keep_alive": "30s",  # Stays warm for the immediate `chat()` call (which sets keep_alive=0)
+            "options": {
+                "num_ctx": target_ctx,
+                "temperature": 0.05,
+                "num_predict": 160,
+                "repeat_penalty": 1.1,
+            },
+        }
+        timeout = httpx.Timeout(connect=8.0, read=25.0, write=10.0, pool=8.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.post(f"{self.base_url}/api/chat", json=payload)
+                if resp.status_code == 400:
+                    payload.pop("think", None)
+                    resp = await client.post(f"{self.base_url}/api/chat", json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+            raw = str((data.get("message") or {}).get("content") or "")
+            cleaned, _ = strip_thinking_tags(raw)
+            return (cleaned.strip() or text), int((time.perf_counter() - t0) * 1000)
+        except (httpx.HTTPError, ValueError):
+            return text, int((time.perf_counter() - t0) * 1000)
 
     async def unload_all(self) -> bool:
         """Unload all running models in Ollama via `keep_alive: 0` and verify via `/api/ps`."""

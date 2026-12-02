@@ -290,6 +290,7 @@ class KronosRepository:
         generation_id: str,
         *,
         status: str | None = None,
+        profile_id: str | None = None,
         assistant_message_id: str | None = None,
         positive_prompt: str | None = None,
         negative_prompt: str | None = None,
@@ -304,6 +305,8 @@ class KronosRepository:
         fields: dict[str, Any] = {}
         if status is not None:
             fields["status"] = status
+        if profile_id is not None:
+            fields["profile_id"] = profile_id
         if assistant_message_id is not None:
             fields["assistant_message_id"] = assistant_message_id
         if positive_prompt is not None:

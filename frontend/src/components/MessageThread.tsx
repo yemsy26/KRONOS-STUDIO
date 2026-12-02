@@ -257,6 +257,10 @@ function AssistantGenerationCard({
     typeof gen?.params?.detailer_mode === "string" ? gen.params.detailer_mode : "off";
   const maskedInpaint = Boolean(gen?.params?.masked_inpaint);
   const requestedAuto = gen?.params?.requested_profile === "auto";
+  const interpretedSpanish =
+    typeof gen?.params?.interpreted_spanish === "string"
+      ? gen.params.interpreted_spanish.trim()
+      : "";
   const denoise = typeof gen?.params?.denoise === "number" ? gen.params.denoise : null;
   const isSdxl =
     gen?.engine_name === "comfyui_sdxl" || gen?.params?.image_engine === "sdxl_checkpoint";
@@ -399,6 +403,31 @@ function AssistantGenerationCard({
         <div className="mt-3.5 space-y-3 rounded-xl border border-slate-800 bg-[#090b10] p-3.5 text-xs">
           {/* Prompts sent to ComfyUI */}
           <div className="space-y-2.5">
+            {interpretedSpanish && (
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-semibold tracking-wider text-indigo-300 uppercase">
+                    Intención interpretada (ES → Pre-traducción)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => copyText("es", interpretedSpanish)}
+                    className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-slate-200"
+                  >
+                    {copiedKey === "es" ? (
+                      <Check className="h-3 w-3 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    Copiar
+                  </button>
+                </div>
+                <p className="mt-1 rounded-lg border border-indigo-500/25 bg-indigo-500/[0.06] p-2 text-[11px] leading-relaxed text-indigo-100">
+                  {interpretedSpanish}
+                </p>
+              </div>
+            )}
+
             <div>
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-semibold tracking-wider text-emerald-400 uppercase">

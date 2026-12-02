@@ -25,7 +25,10 @@ from backend.llm.agent_guard import (
     PromptIntentSpec,
     analyze_prompt_intent,
     audit_prompt_hallucinations,
+    looks_like_english_only,
+    normalize_user_prompt,
     resolve_auto_profile,
+    sanitize_spanish_proofread,
 )
 from backend.llm.base import (
     BaseLLMClient,
@@ -590,9 +593,28 @@ class PromptTranslator:
             raise ValueError("User prompt cannot be empty.")
 
         mode: Literal["t2i", "edit"] = "edit" if input_image_path is not None else "t2i"
+
+        # Stage 1 (deterministic, < 1 ms): fix known Spanish typos & keyboard transpositions
+        stage1_clean, _ = normalize_user_prompt(raw_clean)
+
+        # Stage 2 (warm contextual LLM proofreader, ~0.6 s, 0 extra VRAM): resolve remaining
+        # Spanish typos using full sentence context BEFORE profile routing, framing & English translation
+        proofread_ms = 0
+        clean_spanish = stage1_clean
+        is_english_input = looks_like_english_only(stage1_clean)
+        if not is_english_input and len(stage1_clean.split()) >= 2:
+            candidate_es, proofread_ms = await client.proofread_spanish(
+                model_id=model_id,
+                text=stage1_clean,
+                context_length=context_length,
+            )
+            validated_es = sanitize_spanish_proofread(stage1_clean, candidate_es)
+            if validated_es:
+                clean_spanish = validated_es
+
         resolved_profile_id = (
             resolve_auto_profile(
-                raw_clean,
+                clean_spanish,
                 has_input_image=(input_image_path is not None),
                 has_mask=has_mask,
             )
@@ -602,19 +624,16 @@ class PromptTranslator:
         profile = get_profile(resolved_profile_id)
         preset = get_quality_preset(quality_preset)
 
-        posture = detect_posture(raw_clean)
-        aspect_kind, is_full_body = detect_framing_intent(raw_clean)
+        posture = detect_posture(clean_spanish)
+        aspect_kind, is_full_body = detect_framing_intent(clean_spanish)
         intent = analyze_prompt_intent(
-            raw_clean,
+            clean_spanish,
             mode=mode,
             has_mask=has_mask,
             posture=posture,
             is_full_body=is_full_body,
         )
         clean_prompt = intent.normalized_prompt
-        # Re-run posture/framing on typo-normalized prompt (e.g. 'chiba' -> 'chica', 'debo' -> 'dedos')
-        posture = detect_posture(clean_prompt)
-        aspect_kind, is_full_body = detect_framing_intent(clean_prompt)
         # Single standing person in SDXL fits vertical 832x1216 far better than square 1024x1024,
         # preventing side-by-side duplicate people in empty horizontal space.
         if (
@@ -690,7 +709,7 @@ class PromptTranslator:
             json_mode=use_json_mode,
         )
 
-        total_duration_ms = response.duration_ms
+        total_duration_ms = proofread_ms + response.duration_ms
         try:
             raw_obj = extract_json_object(response.content)
             return self._validate_plan(
@@ -1024,11 +1043,14 @@ class PromptTranslator:
             detailer_mode=resolved_detailer,
         )
 
+        interpreted_spanish = "" if looks_like_english_only(user_prompt) else user_prompt
+
         return PromptPlan(
             mode=mode,
             profile_id=profile.id,
             image_engine=image_engine,
             checkpoint_name=resolved_ckpt,
+            interpreted_spanish=interpreted_spanish,
             positive_prompt=positive,
             negative_prompt=negative,
             edit_instruction=edit_instruction,

@@ -14,6 +14,13 @@ from pydantic import BaseModel, Field, field_validator
 
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 
+SPANISH_PROOFREAD_SYSTEM_PROMPT = (
+    "Eres un corrector ortográfico estricto de español para un estudio de generación de imágenes. "
+    "Corrige ÚNICAMENTE errores de escritura, letras faltantes, sobrantes o intercambiadas en la frase del usuario. "
+    "NO inventes objetos, NO agregues descripciones nuevas, NO cambies el significado ni traduzcas al inglés. "
+    "Devuelve SOLO la frase corregida en español en una sola línea, sin comillas ni explicaciones."
+)
+
 
 class LLMError(RuntimeError):
     """Base error for local LLM provider communication or loading failures."""
@@ -112,6 +119,7 @@ class PromptPlan(BaseModel):
     profile_id: str
     image_engine: ImageEngineId = "flux_kontext"
     checkpoint_name: str = "flux1-kontext-dev-Q4_K_M.gguf"
+    interpreted_spanish: str = ""
     positive_prompt: str = Field(min_length=5)
     negative_prompt: str = ""
     edit_instruction: str = ""
@@ -191,6 +199,16 @@ class BaseLLMClient(ABC):
         json_mode: bool = False,
     ) -> LLMResponse:
         """Execute a chat/vision completion request."""
+
+    async def proofread_spanish(
+        self,
+        *,
+        model_id: str,
+        text: str,
+        context_length: int | None = None,
+    ) -> tuple[str, int]:
+        """Fast optional Spanish typo-cleaner keeping model warm for the immediate `chat()` call."""
+        return text, 0
 
     @abstractmethod
     async def unload_all(self) -> bool:

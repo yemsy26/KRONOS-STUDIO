@@ -40,6 +40,7 @@ from backend.llm import (
     strip_thinking_tags,
     validate_english_visual_prompt,
 )
+from backend.llm.agent_guard import looks_like_english_only, sanitize_spanish_proofread
 
 
 class FakeLLMClient(BaseLLMClient):
@@ -786,6 +787,131 @@ async def test_agentic_guard_auto_profile_anti_duplicate_and_hallucination_repai
     assert "VERIFIED ORIGINAL IMAGE SCENE" in fake_halluc.calls[0][0].content
     assert "computer room" in plan_repaired.positive_prompt.lower()
     assert "forest" not in plan_repaired.positive_prompt.lower()
+
+
+async def test_spanish_typo_pre_translator_and_interpreted_spanish_chain() -> None:
+    # 1. Stage 1 fixes keyboard omissions, insertions, transpositions, and common short visual typos
+    noisy = "una mujerr jven rubia acostda en la cmaa cuerppo complto desndua"
+    cleaned, notes = normalize_user_prompt(noisy)
+    assert cleaned == "una mujer joven rubia acostada en la cama cuerpo completo desnuda"
+    assert len(notes) == 7
+
+    cleaned_edit, _ = normalize_user_prompt("cambia el vestdo asul por una chaquta en la cafetria")
+    assert cleaned_edit == "cambia el vestido azul por una chaqueta en la cafeteria"
+
+    cleaned_foot, _ = normalize_user_prompt("corije los ddos del pei que slen mal formdos")
+    assert cleaned_foot == "corrige los dedos del pie que salen mal formados"
+
+    # 2. Zero false-positive rewrites on valid Spanish minimal pairs, plurals, verbs, and English
+    safe_prompts = (
+        "una mujer joven de pie en la plaza con falda larga y camisa corta",
+        "un plato de comida de manera realista en una mesa de madera",
+        "espero que no le falta ningun dedo en sus vestidos y camisas",
+        "portrait of a blonde woman standing near a vintage desk in warm lighting",
+    )
+    for text in safe_prompts:
+        out, out_notes = normalize_user_prompt(text)
+        assert out == text, f"Unexpected rewrite on safe prompt: {text!r} -> {out!r} ({out_notes})"
+        assert out_notes == []
+
+    # 3. Proofreader sanitizer guards against refusals, English drift, expansion, and dropped entities
+    assert looks_like_english_only("portrait of a blonde woman wearing a red dress") is True
+    assert looks_like_english_only("una mujer rubia con vestido rojo") is False
+    assert (
+        sanitize_spanish_proofread(
+            "una mujer en un cuarto luminoso",
+            'Frase corregida: "una mujer en un cuarto luminoso"',
+        )
+        == "una mujer en un cuarto luminoso"
+    )
+    assert sanitize_spanish_proofread("una mujer desnuda", "Lo siento, no puedo ayudarte.") is None
+    assert (
+        sanitize_spanish_proofread(
+            "una mujer con vestido rojo",
+            "a woman wearing a red dress standing near the window",
+        )
+        is None
+    )
+    assert (
+        sanitize_spanish_proofread(
+            "Transformer Optimus Prime en ciudad",
+            "un robot azul en una ciudad",
+        )
+        is None
+    )
+
+    # 4. Stage 2 warm `proofread_spanish` cleans remaining typos BEFORE profile routing, framing & chat()
+    class ProofreadingFakeLLM(FakeLLMClient):
+        def __init__(self, *, proofread_map: dict[str, str], responses: list[str]) -> None:
+            super().__init__(responses=responses)
+            self.proofread_map = proofread_map
+            self.proofread_calls: list[str] = []
+
+        async def proofread_spanish(
+            self,
+            *,
+            model_id: str,
+            text: str,
+            context_length: int | None = None,
+        ) -> tuple[str, int]:
+            self.proofread_calls.append(text)
+            return self.proofread_map.get(text, text), 420
+
+    translator = PromptTranslator()
+    fake_llm = ProofreadingFakeLLM(
+        proofread_map={
+            "una mujer joven rubia acostada en una cama con vestido rojo en un cuarto luminoso cuerpo completo": (
+                "una mujer joven rubia acostada en una cama con vestido rojo en un cuarto luminoso, cuerpo completo"
+            )
+        },
+        responses=[
+            (
+                '{"positive_prompt": "Wide full-length candid photograph of a solo young blonde woman lying on a '
+                'bed wearing a red dress in a bright sunlit room, entire reclining body visible.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Generando escena solicitada.", "reasoning": "Encuadre horizontal acostada."}'
+            )
+        ],
+    )
+    plan = await translator.translate(
+        client=fake_llm,
+        model_id="mock-7b",
+        user_prompt="una mujerr jven rubia acostda en una cmaa con vestdo rogo en un cuartto luminso cuerppo complto",
+        profile_id=AUTO_PROFILE_ID,
+        image_engine="sdxl_checkpoint",
+        quality_preset="fast",
+    )
+    assert len(fake_llm.proofread_calls) == 1
+    assert plan.params.width > plan.params.height
+    assert (
+        plan.interpreted_spanish
+        == "una mujer joven rubia acostada en una cama con vestido rojo en un cuarto luminoso, cuerpo completo"
+    )
+    # Main chat() call receives the clean Spanish directly (and stays focused on 5-key English JSON)
+    assert "vestido rojo" in fake_llm.calls[0][-1].content
+    assert plan.llm_duration_ms >= 420
+
+    # 5. Pure English input skips Spanish proofreading completely
+    fake_en = ProofreadingFakeLLM(
+        proofread_map={},
+        responses=[
+            (
+                '{"positive_prompt": "Candid portrait of a solo blonde woman smiling by a bright window.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Generando retrato.", "reasoning": "Retrato natural."}'
+            )
+        ],
+    )
+    plan_en = await translator.translate(
+        client=fake_en,
+        model_id="mock-7b",
+        user_prompt="portrait of a blonde woman smiling by a window",
+        profile_id=AUTO_PROFILE_ID,
+        image_engine="sdxl_checkpoint",
+        quality_preset="fast",
+    )
+    assert fake_en.proofread_calls == []
+    assert plan_en.interpreted_spanish == ""
 
 
 async def _async_return(val: Any) -> Any:

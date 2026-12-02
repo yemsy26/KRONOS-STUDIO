@@ -33,7 +33,211 @@ TYPO_CORRECTIONS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"\bpisina\b", re.IGNORECASE), "piscina", "pisina -> piscina"),
     (re.compile(r"\bdebo\s+de\s+los\s+pies\b", re.IGNORECASE), "dedos de los pies", "debo -> dedos"),
     (re.compile(r"\bdebos\b", re.IGNORECASE), "dedos", "debos -> dedos"),
+    (re.compile(r"\bddos\b", re.IGNORECASE), "dedos", "ddos -> dedos"),
+    (re.compile(r"\bde\s+pei\b", re.IGNORECASE), "de pie", "de pei -> de pie"),
+    (re.compile(r"\bdel\s+pei\b", re.IGNORECASE), "del pie", "del pei -> del pie"),
+    (re.compile(r"\brpoa\b", re.IGNORECASE), "ropa", "rpoa -> ropa"),
+    (re.compile(r"\bcmaa\b", re.IGNORECASE), "cama", "cmaa -> cama"),
+    (re.compile(r"\bgfas\b", re.IGNORECASE), "gafas", "gfas -> gafas"),
+    (re.compile(r"\brogo\b", re.IGNORECASE), "rojo", "rogo -> rojo"),
+    (re.compile(r"\basul\b", re.IGNORECASE), "azul", "asul -> azul"),
+    (re.compile(r"\bmima\s+(cra|cara)\b", re.IGNORECASE), "misma cara", "mima cra -> misma cara"),
+    (re.compile(r"\b(la|su)\s+cra\b", re.IGNORECASE), r"\1 cara", "cra -> cara"),
+    (re.compile(r"\bcorije\b", re.IGNORECASE), "corrige", "corije -> corrige"),
+    (re.compile(r"\bcorrije\b", re.IGNORECASE), "corrige", "corrije -> corrige"),
+    (re.compile(r"\bslen\b", re.IGNORECASE), "salen", "slen -> salen"),
+    (re.compile(r"\bjven\b", re.IGNORECASE), "joven", "jven -> joven"),
 )
+
+# High-frequency Spanish visual vocabulary for conservative fuzzy typo correction (1-edit / transposition)
+SPANISH_VISUAL_VOCAB: frozenset[str] = frozenset(
+    {
+        # Subjects & demographics
+        "mujer", "mujeres", "chica", "chicas", "hombre", "hombres", "chico", "chicos",
+        "joven", "persona", "personas", "modelo", "arquitecta", "violinista", "fotógrafa",
+        "asiática", "asiatica", "rusa", "latina", "europea", "africana", "rubia", "rubio",
+        "morena", "moreno", "pelirroja", "pelirrojo", "personaje", "muñeco", "muñeca",
+        "androide", "robot", "guerrero", "guerrera", "princesa", "samurái", "gato", "perro",
+        # Framing, posture & body
+        "cuerpo", "completo", "completa", "retrato", "primer", "plano", "vertical", "horizontal",
+        "acostada", "acostado", "recostada", "recostado", "sentada", "sentado", "arrodillada",
+        "parada", "parado", "caminando", "corriendo", "sonriendo", "mirando", "espaldas",
+        "desnuda", "desnudo", "completamente", "delgada", "delgado", "atlética", "atletica",
+        "rostro", "cabeza", "ojos", "boca", "labios", "cabello", "pelo", "largo", "corto",
+        "manos", "mano", "dedos", "dedo", "pies", "piernas", "brazos", "hombros", "espalda",
+        "descalza", "descalzo", "piel", "natural", "anatomía", "anatomia",
+        # Clothing & objects
+        "ropa", "vestido", "chaqueta", "camisa", "camiseta", "blusa", "falda", "pantalón",
+        "pantalon", "jeans", "shorts", "bikini", "bañador", "lencería", "lenceria",
+        "zapatos", "zapatillas", "tacones", "botas", "gafas", "lentes", "sombrero", "collar",
+        "reloj", "bolso", "mochila", "cuero", "encaje", "seda", "algodón", "algodon",
+        "cámara", "camara", "violín", "violin", "café", "cafe", "taza", "escritorio", "mesa",
+        "silla", "sillón", "sillon", "espejo", "computadora", "teléfono", "telefono",
+        # Environments & lighting
+        "playa", "piscina", "cama", "cuarto", "habitación", "habitacion", "dormitorio",
+        "informática", "informatica", "oficina", "estudio", "cafetería", "cafeteria",
+        "parque", "bosque", "ciudad", "calle", "ventana", "balcón", "balcon", "terraza",
+        "baño", "cocina", "sala", "gimnasio", "atardecer", "amanecer", "noche", "soleado",
+        "lluvia", "nieve", "madera", "metal", "cristal", "agua", "arena", "iluminación",
+        "iluminacion", "luminoso", "luminosa", "sombra", "sombras", "fondo", "escena", "detalle", "detalles",
+        # Colors & styles
+        "blanco", "blanca", "negro", "negra", "rojo", "roja", "azul", "verde", "amarillo",
+        "amarilla", "rosado", "rosada", "morado", "dorado", "plateado", "oscuro", "oscura",
+        "claro", "clara", "realista", "realismo", "fotografía", "fotografia", "anime",
+        "ilustración", "ilustracion", "dibujo", "cinematográfico", "editorial", "moderno",
+        "moderna", "vintage", "elegante", "ajustada", "ajustado",
+        # Actions & edit verbs
+        "crea", "crear", "genera", "generar", "cambia", "cambiar", "quitar", "quita",
+        "ponle", "poner", "agrega", "añade", "corrige", "corregir", "arregla", "arreglar",
+        "mejora", "mejorar", "transforma", "transformar", "convierte", "convertir",
+        "dejarla", "dejarlo", "manteniendo", "conservando", "formado", "formada", "formados", "formadas",
+        "deformado", "deformada", "malformado", "malformada", "borroso", "borrosa",
+        "máxima", "maxima", "estándar", "estandar", "ágil", "agil", "imagen", "foto",
+    }
+)
+
+# Common valid Spanish/English words that must NEVER be fuzzy-rewritten into visual nouns
+SAFE_KNOWN_WORDS: frozenset[str] = frozenset(
+    {
+        "para", "pero", "como", "esta", "este", "esto", "esas", "esos", "unas", "unos",
+        "sobre", "entre", "desde", "hasta", "donde", "cuando", "porque", "aunque", "tambien",
+        "también", "solo", "sola", "todo", "toda", "todos", "todas", "otro", "otra", "otros",
+        "mismo", "misma", "bien", "muy", "mas", "más", "menos", "poco", "mucho", "gran",
+        "grande", "pequeño", "pequeña", "nuevo", "nueva", "viejo", "vieja", "bueno", "buena",
+        "malo", "mala", "salen", "sale", "tiene", "tienen", "hace", "hacer", "estar", "siendo",
+        "junto", "cerca", "lejos", "dentro", "fuera", "arriba", "abajo", "delante", "detrás",
+        "detras", "alrededor", "hacia", "contra", "durante", "antes", "después", "despues",
+        "sin", "con", "por", "los", "las", "del", "una", "uno", "que", "sus", "ese", "esa",
+        "ella", "ellos", "ellas", "aquí", "aqui", "allí", "alli", "ahora", "luego", "siempre",
+        "nunca", "casi", "nada", "algo", "alguien", "quien", "cual", "color", "estilo",
+        "forma", "parte", "partes", "zona", "lado", "suave", "fuerte", "brillante", "calida",
+        "cálida", "fría", "fria", "limpio", "limpia", "sucio", "húmedo", "humedo", "mojado",
+        "mojada", "seco", "seca", "abierto", "abierta", "cerrado", "cerrada", "alto", "alta",
+        "bajo", "baja", "fino", "fina", "grueso", "suelto", "suelta", "recogido", "niños",
+        "ninos", "niña", "nina", "niño", "nino", "bebé", "bebe", "adulto", "adulta",
+        "prime", "optimus", "leica", "spongebob", "esponja", "banana", "mono", "android",
+        # Common English words so English prompts are untouched
+        "woman", "girl", "body", "full", "nude", "naked", "beach", "pool", "standing",
+        "lying", "seated", "wearing", "dress", "jacket", "shirt", "shoes", "hands", "fingers",
+        "feet", "toes", "face", "eyes", "hair", "blonde", "black", "white", "red", "blue",
+        "green", "light", "lighting", "sunset", "photo", "photograph", "realistic", "portrait",
+        "close", "shot", "room", "office", "studio", "wood", "dark", "natural", "skin",
+        "camera", "vintage", "metal", "desk", "coffee", "table", "chair", "window", "change",
+        "remove", "clothes", "clothing", "keep", "same", "preserve", "fix", "detail", "detailed",
+    }
+)
+
+WORD_TOKEN_RE = re.compile(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+")
+VOCAB_LIST = sorted(SPANISH_VISUAL_VOCAB)
+
+
+def _damerau_levenshtein(a: str, b: str) -> int:
+    """Compute exact Damerau-Levenshtein distance (insert, delete, substitute, adjacent swap)."""
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 2:
+        return 3
+    dp = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        dp[i][0] = i
+    for j in range(lb + 1):
+        dp[0][j] = j
+    for i in range(1, la + 1):
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            best = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                best = min(best, dp[i - 2][j - 2] + 1)
+            dp[i][j] = best
+    return dp[la][lb]
+
+
+def _is_single_adjacent_transposition(a: str, b: str) -> bool:
+    """Return True iff `a` and `b` have equal length and differ by exactly one adjacent char swap."""
+    if len(a) != len(b):
+        return False
+    diffs = [i for i, (ca, cb) in enumerate(zip(a, b, strict=True)) if ca != cb]
+    return (
+        len(diffs) == 2
+        and diffs[1] == diffs[0] + 1
+        and a[diffs[0]] == b[diffs[1]]
+        and a[diffs[1]] == b[diffs[0]]
+    )
+
+
+def _is_spanish_inflection_of(token: str, base: str) -> bool:
+    """Protect valid Spanish plurals/verbs (e.g. 'vestidos', 'camisas', 'desnudar', 'cambian')."""
+    if token == f"{base}s" and not base.endswith("s"):
+        return True
+    if token == f"{base}es":
+        return True
+    if token == f"{base}n":
+        return True
+    return token == f"{base}r" and len(token) >= 2 and token[-1] != token[-2]
+
+
+def _fuzzy_correct_spanish_tokens(text: str) -> tuple[str, list[str]]:
+    """Conservatively correct clear Spanish keyboard typos without touching valid minimal pairs."""
+    notes: list[str] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_word = match.group(0)
+        low = raw_word.lower()
+        # Never touch short words (<= 4 chars), mid-sentence proper nouns, or known valid words
+        if len(low) < 5 or low in SPANISH_VISUAL_VOCAB or low in SAFE_KNOWN_WORDS:
+            return raw_word
+        if raw_word[0].isupper() and match.start() > 0:
+            return raw_word
+
+        best_dist = 3
+        best_matches: list[str] = []
+        for candidate in VOCAB_LIST:
+            if abs(len(candidate) - len(low)) > 2:
+                continue
+            # Require matching first letter OR first-two transposition
+            if candidate[0] != low[0] and not (
+                len(candidate) >= 2
+                and len(low) >= 2
+                and candidate[0] == low[1]
+                and candidate[1] == low[0]
+            ):
+                continue
+            if _is_spanish_inflection_of(low, candidate):
+                return raw_word
+
+            dist = _damerau_levenshtein(low, candidate)
+            if dist > 2:
+                continue
+            if dist == 2 and (len(low) < 8 or len(candidate) < 8):
+                continue
+            # For <= 7-char words at dist == 1, reject same-length substitutions (prevents valid
+            # Spanish minimal pairs like plaza/playa, plato/plano, falta/falda, manera/madera,
+            # larga/largo, corta/corto, vestida/vestido) while allowing omissions, insertions,
+            # and adjacent transpositions (e.g. mujerr, cuerppo, vestdo, acostda, desndua).
+            if (
+                dist == 1
+                and len(low) <= 7
+                and len(low) == len(candidate)
+                and not _is_single_adjacent_transposition(low, candidate)
+            ):
+                continue
+
+            if dist < best_dist:
+                best_dist = dist
+                best_matches = [candidate]
+            elif dist == best_dist:
+                best_matches.append(candidate)
+
+        # Require a single unambiguous winner at the minimum edit distance
+        if len(best_matches) != 1:
+            return raw_word
+
+        best = best_matches[0]
+        corrected = best.capitalize() if raw_word[0].isupper() else best
+        notes.append(f"{raw_word} -> {corrected}")
+        return corrected
+
+    cleaned = WORD_TOKEN_RE.sub(_replace, text)
+    return cleaned, notes
 
 MULTIPLE_PEOPLE_CUES = (
     "dos mujeres",
@@ -199,7 +403,7 @@ class PromptIntentSpec(BaseModel):
 
 
 def normalize_user_prompt(raw: str) -> tuple[str, list[str]]:
-    """Apply conservative typo normalizations so small LLMs don't misinterpret visual nouns."""
+    """Apply phrase + conservative fuzzy typo normalization so small LLMs understand noisy Spanish."""
     text = raw.strip()
     notes: list[str] = []
     for pattern, repl, note in TYPO_CORRECTIONS:
@@ -207,7 +411,90 @@ def normalize_user_prompt(raw: str) -> tuple[str, list[str]]:
         if updated != text:
             text = updated
             notes.append(note)
+    text, fuzzy_notes = _fuzzy_correct_spanish_tokens(text)
+    notes.extend(fuzzy_notes)
     return text, notes
+
+
+ENGLISH_ONLY_MARKERS: frozenset[str] = frozenset(
+    {
+        "the", "with", "wearing", "standing", "lying", "sitting", "woman", "girl", "man", "boy",
+        "portrait", "photo", "photograph", "realistic", "lighting", "background", "change",
+        "remove", "clothes", "dress", "jacket", "shoes", "hands", "fingers", "feet", "toes",
+        "beach", "pool", "room", "sunset", "window", "smiling", "looking", "blonde", "hair",
+        "eyes", "skin", "body", "full", "shot", "close", "wide", "cinematic", "anime",
+    }
+)
+SPANISH_DETECTION_MARKERS: frozenset[str] = frozenset(
+    {
+        "una", "uno", "unos", "unas", "con", "sin", "por", "para", "del", "los", "las", "que",
+        "mujer", "chica", "hombre", "chico", "joven", "cuerpo", "completo", "desnuda", "desnudo",
+        "ropa", "vestido", "chaqueta", "cama", "cuarto", "playa", "piscina", "cambia", "cambiar",
+        "quita", "quitar", "ponle", "corrige", "arregla", "mejora", "crea", "genera", "foto",
+        "imagen", "pelo", "ojos", "cara", "rostro", "manos", "dedos", "pies", "estilo", "rojo",
+        "azul", "negro", "blanco", "rubia", "morena", "acostada", "sentada", "parada", "junto",
+    }
+)
+PROOFREAD_REFUSAL_CUES: tuple[str, ...] = (
+    "lo siento",
+    "no puedo",
+    "como modelo",
+    "as an ai",
+    "i cannot",
+    "i'm sorry",
+    "sorry,",
+)
+PROOFREAD_PREFIX_RE = re.compile(
+    r"^(?:frase\s+corregida|correcci[oó]n|resultado|espa[ñn]ol|texto\s+corregido)\s*:\s*",
+    re.IGNORECASE,
+)
+
+
+def looks_like_english_only(text: str) -> bool:
+    """Return True when the prompt is already written in English (no Spanish proofreading needed)."""
+    low = text.lower()
+    if any(ch in low for ch in "áéíóúñü¿¡"):
+        return False
+    tokens = WORD_TOKEN_RE.findall(low)
+    if not tokens:
+        return True
+    es_hits = sum(1 for t in tokens if t in SPANISH_DETECTION_MARKERS)
+    en_hits = sum(1 for t in tokens if t in ENGLISH_ONLY_MARKERS)
+    return en_hits >= 2 and es_hits == 0
+
+
+def sanitize_spanish_proofread(original: str, candidate: str) -> str | None:
+    """Validate LLM-proofread Spanish so it never hallucinates, refuses, or translates to English."""
+    cleaned = (candidate or "").strip()
+    if not cleaned:
+        return None
+    # Keep first non-empty line only and strip wrapping quotes / helper labels
+    first_line = next((ln.strip() for ln in cleaned.splitlines() if ln.strip()), "")
+    first_line = PROOFREAD_PREFIX_RE.sub("", first_line).strip().strip('"\'«»`')
+    if not first_line:
+        return None
+
+    low = first_line.lower()
+    if any(cue in low for cue in PROOFREAD_REFUSAL_CUES):
+        return None
+
+    # Guard against wild expansion/truncation (proofreading must stay close to original length)
+    orig_len = max(len(original.strip()), 1)
+    ratio = len(first_line) / orig_len
+    if ratio < 0.55 or ratio > 1.55:
+        return None
+
+    # Reject if the proofreader accidentally translated Spanish into English
+    if not looks_like_english_only(original) and looks_like_english_only(first_line):
+        return None
+
+    # Preserve explicitly named iconic entities from Stage 1
+    orig_low = original.lower()
+    for trigger, aliases in NAMED_ENTITY_ALIASES:
+        if trigger in orig_low and not any(a in low for a in (*aliases, trigger)):
+            return None
+
+    return first_line
 
 
 def resolve_auto_profile(

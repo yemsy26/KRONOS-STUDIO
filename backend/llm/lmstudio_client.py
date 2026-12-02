@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 from backend.config import Settings, get_settings
 from backend.llm.base import (
+    SPANISH_PROOFREAD_SYSTEM_PROMPT,
     BaseLLMClient,
     ChatMessageInput,
     LLMError,
@@ -374,6 +375,40 @@ class LMStudioClient(BaseLLMClient):
             completion_tokens=usage.get("completion_tokens"),
             context_length=int(load_info["context_length"]),
         )
+
+    async def proofread_spanish(
+        self,
+        *,
+        model_id: str,
+        text: str,
+        context_length: int | None = None,
+    ) -> tuple[str, int]:
+        """Run a lightweight dedicated Spanish typo-check before English prompt translation."""
+        t0 = time.perf_counter()
+        try:
+            base_url = await self.resolve_base_url()
+            load_info = await self.ensure_model_loaded(model_id, context_length=context_length)
+            payload: dict[str, Any] = {
+                "model": load_info["identifier"],
+                "messages": [
+                    {"role": "system", "content": SPANISH_PROOFREAD_SYSTEM_PROMPT},
+                    {"role": "user", "content": text},
+                ],
+                "temperature": 0.05,
+                "max_tokens": 200,
+                "stream": False,
+            }
+            timeout = httpx.Timeout(connect=8.0, read=30.0, write=10.0, pool=8.0)
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.post(f"{base_url}/v1/chat/completions", json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+            choices = data.get("choices") or []
+            raw = str((choices[0].get("message") or {}).get("content") or "") if choices else ""
+            cleaned, _ = strip_thinking_tags(raw)
+            return (cleaned.strip() or text), int((time.perf_counter() - t0) * 1000)
+        except (httpx.HTTPError, LLMError, ValueError, OSError):
+            return text, int((time.perf_counter() - t0) * 1000)
 
     async def unload_all(self) -> bool:
         rc, _, _ = await self._run_lms("unload", "--all", timeout=45.0)

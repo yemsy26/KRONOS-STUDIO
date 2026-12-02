@@ -411,7 +411,7 @@ class KronosOrchestrator:
                     client=llm_client,
                     model_id=model_id,
                     user_prompt=user_prompt,
-                    profile_id=active_profile,
+                    profile_id=requested_profile,
                     image_engine=image_engine,
                     checkpoint_name=resolved_checkpoint,
                     input_image_path=input_image_path,
@@ -422,13 +422,17 @@ class KronosOrchestrator:
                     quality_preset=quality_preset,
                     context_length=self.settings.lmstudio_context_length,
                 )
+                initial_params = plan.params.model_dump()
+                if plan.interpreted_spanish:
+                    initial_params["interpreted_spanish"] = plan.interpreted_spanish
                 self.repo.update_generation(
                     gen_id,
+                    profile_id=plan.profile_id,
                     positive_prompt=plan.positive_prompt,
                     negative_prompt=plan.negative_prompt,
                     edit_instruction=plan.edit_instruction,
                     llm_reasoning=plan.reasoning,
-                    params=plan.params.model_dump(),
+                    params=initial_params,
                 )
                 await end_stage(
                     st2,
@@ -442,6 +446,7 @@ class KronosOrchestrator:
                         "used_vision": plan.used_vision,
                         "context_length": plan.context_length,
                         "seed": plan.params.seed,
+                        "interpreted_spanish": plan.interpreted_spanish,
                     },
                 )
 
@@ -561,6 +566,8 @@ class KronosOrchestrator:
                 )
                 final_params["masked_inpaint"] = mask_image_path is not None
                 final_params["requested_profile"] = requested_profile
+                if plan.interpreted_spanish:
+                    final_params["interpreted_spanish"] = plan.interpreted_spanish
                 final_params["comfy_prompt_id"] = exec_result.prompt_id
 
                 self.repo.update_generation(
