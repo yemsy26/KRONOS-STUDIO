@@ -499,3 +499,124 @@ async def test_orchestrator_and_api_video_pipeline_enforces_ram_purge(tmp_path: 
         body = prof_resp.json()
         assert body["video_engines"][0]["id"] == "wan22_ti2v_5b"
         assert len(body["video_presets"]) == 3
+
+
+async def test_video_auto_vertical_wide_anchor_no_zoom_and_i2v_aspect_preservation(
+    tmp_path: Path,
+) -> None:
+    translator = PromptTranslator()
+
+    # 1. Auto 9:16 vertical across Ágil (448x768), Estándar (544x960), Máxima (704x1280)
+    #    for full-body, standing, plano general, short, reel prompts
+    vertical_cases = [
+        ("una mujer de pie cuerpo completo caminando por la playa", "fast", (448, 768)),
+        ("plano general de una bailarina girando suavemente", "balanced", (544, 960)),
+        ("reel corto estilo cine de un corredor al amanecer", "quality", (704, 1280)),
+        ("video short de una mujer de pie junto a una fuente", "fast", (448, 768)),
+    ]
+    for prompt_es, preset_id, expected_res in vertical_cases:
+        fake = MockVideoLLM(
+            responses=[
+                (
+                    '{"positive_prompt": "Slowly zooming in on a woman walking along the shoreline, '
+                    'gentle ocean breeze moving her dress and hair under golden sunset light.", '
+                    '"negative_prompt": "blurry", "edit_instruction": "", '
+                    '"assistant_reply": "Generando video.", "reasoning": "Vertical."}'
+                )
+            ]
+        )
+        plan = await translator.translate(
+            client=fake,
+            model_id="mock-video-llm",
+            user_prompt=prompt_es,
+            profile_id="auto",
+            modality="video",
+            quality_preset=preset_id,
+        )
+        assert (plan.params.width, plan.params.height) == expected_res
+
+    # 2. Wide full-body anchor + unsolicited zoom-in stripped + anti-crop negatives injected
+    fake_zoom_leak = MockVideoLLM(
+        responses=[
+            (
+                '{"positive_prompt": "Camera zooming in to a close-up of a young woman standing on a sunlit '
+                'terrace, warm breeze gently moving her hair and skirt.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Generando video.", "reasoning": "Plano amplio."}'
+            )
+        ]
+    )
+    plan_wide = await translator.translate(
+        client=fake_zoom_leak,
+        model_id="mock-video-llm",
+        user_prompt="una mujer de cuerpo completo de pie en una terraza con brisa suave",
+        profile_id="auto",
+        modality="video",
+        quality_preset="balanced",
+    )
+    assert (plan_wide.params.width, plan_wide.params.height) == (544, 960)
+    pos_low = plan_wide.positive_prompt.lower()
+    neg_low = plan_wide.negative_prompt.lower()
+    assert pos_low.startswith(
+        "wide full-body shot, entire figure visible from head to toe, stable framing,"
+    )
+    assert "zooming in" not in pos_low
+    assert "close-up" not in pos_low
+    assert "cropped body" in neg_low
+    assert "close-up crop" in neg_low
+    assert "cut-off head" in neg_low
+    assert "cut-off legs" in neg_low
+    assert "zooming in" in neg_low
+    assert "MANDATORY WIDE FRAMING & NO-ZOOM RULE" in fake_zoom_leak.calls[0][0].content
+
+    # 3. Explicit "sin acercamiento" blocks unsolicited zoom even without "cuerpo completo"
+    fake_no_zoom = MockVideoLLM(
+        responses=[
+            (
+                '{"positive_prompt": "Gentle dolly-in on ocean waves breaking on dark volcanic rocks at dusk.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Generando video.", "reasoning": "Sin zoom."}'
+            )
+        ]
+    )
+    plan_no_zoom = await translator.translate(
+        client=fake_no_zoom,
+        model_id="mock-video-llm",
+        user_prompt="olas rompiendo en las rocas al atardecer sin acercamiento",
+        profile_id="auto",
+        modality="video",
+        quality_preset="fast",
+    )
+    assert (plan_no_zoom.params.width, plan_no_zoom.params.height) == (768, 448)
+    assert "dolly-in" not in plan_no_zoom.positive_prompt.lower()
+    assert "stable wide framing" in plan_no_zoom.positive_prompt.lower()
+    assert "cropped body" in plan_no_zoom.negative_prompt.lower()
+
+    # 4. I2V ALWAYS preserves input image aspect ratio even if prompt mentions 'cuerpo completo / de pie'
+    #    and includes strict I2V motion-preservation system instructions
+    landscape_img = tmp_path / "wide_scene.png"
+    Image.new("RGB", (1216, 832), (80, 120, 150)).save(landscape_img)
+    fake_i2v_wide = MockVideoLLM(
+        responses=[
+            (
+                '{"positive_prompt": "Soft ocean breeze gently ripples her hair and dress while water '
+                'shimmers behind her, natural subtle blinking and calm breathing, steady camera.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Subtle breeze and water motion.", '
+                '"assistant_reply": "Animando imagen.", "reasoning": "Mantiene formato horizontal."}'
+            )
+        ],
+        supports_vision=False,
+    )
+    plan_i2v_wide = await translator.translate(
+        client=fake_i2v_wide,
+        model_id="mock-video-llm",
+        user_prompt="anima su cabello con brisa suave de pie cuerpo completo sin acercamiento",
+        profile_id="auto",
+        modality="video",
+        input_image_path=landscape_img,
+        source_scene_prompt="Wide candid photograph of a young woman standing on a sunset beach.",
+        quality_preset="fast",
+    )
+    assert plan_i2v_wide.video_mode == "i2v"
+    assert (plan_i2v_wide.params.width, plan_i2v_wide.params.height) == (768, 448)
+    assert "STRICT I2V PRESERVATION RULE" in fake_i2v_wide.calls[0][0].content

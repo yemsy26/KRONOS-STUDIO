@@ -59,7 +59,8 @@ SPANISH_VISUAL_VOCAB: frozenset[str] = frozenset(
         "morena", "moreno", "pelirroja", "pelirrojo", "personaje", "muñeco", "muñeca",
         "androide", "robot", "guerrero", "guerrera", "princesa", "samurái", "gato", "perro",
         # Framing, posture & body
-        "cuerpo", "completo", "completa", "retrato", "primer", "plano", "vertical", "horizontal",
+        "cuerpo", "completo", "completa", "entero", "entera", "general", "abierto", "abierta",
+        "retrato", "primer", "plano", "vertical", "horizontal", "video", "short", "reel",
         "acostada", "acostado", "recostada", "recostado", "sentada", "sentado", "arrodillada",
         "parada", "parado", "caminando", "corriendo", "sonriendo", "mirando", "espaldas",
         "desnuda", "desnudo", "completamente", "delgada", "delgado", "atlética", "atletica",
@@ -165,14 +166,14 @@ def _is_single_adjacent_transposition(a: str, b: str) -> bool:
 
 
 def _is_spanish_inflection_of(token: str, base: str) -> bool:
-    """Protect valid Spanish plurals/verbs (e.g. 'vestidos', 'camisas', 'desnudar', 'cambian')."""
+    """Protect valid Spanish plurals, verbs, and -al adjectives (e.g. 'vestidos', 'desnudar', 'general')."""
     if token == f"{base}s" and not base.endswith("s"):
         return True
     if token == f"{base}es":
         return True
     if token == f"{base}n":
         return True
-    return token == f"{base}r" and len(token) >= 2 and token[-1] != token[-2]
+    return token[-1] in ("r", "l", "d") and token[:-1] == base and len(token) >= 2 and token[-1] != token[-2]
 
 
 def _fuzzy_correct_spanish_tokens(text: str) -> tuple[str, list[str]]:

@@ -54,12 +54,83 @@ VIDEO_NEGATIVE_BASELINE = (
     "morphing limbs, deformed hands, extra fingers, extra toes, flickering, jitter, distorted face, "
     "unnatural motion, choppy movement, watermark, text, subtitles"
 )
+VIDEO_WIDE_NEGATIVE_GUARDS = (
+    "cropped body",
+    "close-up crop",
+    "cut-off head",
+    "cut-off legs",
+)
 
 EXPLICIT_SQUARE_PATTERNS = (
     "cuadrado",
     "cuadrada",
     "1:1",
     "square",
+)
+VIDEO_VERTICAL_EXTRA_PATTERNS = (
+    "short",
+    "shorts",
+    "reel",
+    "reels",
+    "tiktok",
+    "stories",
+    "historia vertical",
+)
+VIDEO_WIDE_FRAMING_PATTERNS = (
+    "plano general",
+    "plano abierto",
+    "plano entero",
+    "wide shot",
+    "full shot",
+    "long shot",
+    "wide full-body",
+)
+VIDEO_STANDING_PATTERNS = (
+    "de pie",
+    "parada",
+    "parado",
+    "caminando",
+    "standing",
+    "walking",
+)
+VIDEO_NO_ZOOM_PATTERNS = (
+    "sin acercamiento",
+    "sin acercar",
+    "sin zoom",
+    "no zoom",
+    "no acercamiento",
+    "no se acerque",
+    "cámara fija",
+    "camara fija",
+    "trípode fijo",
+    "tripode fijo",
+    "static camera",
+    "fixed camera",
+    "do not zoom",
+    "no close-up",
+    "sin primer plano",
+)
+VIDEO_EXPLICIT_ZOOM_PATTERNS = (
+    "acercamiento",
+    "acercándose",
+    "acercandose",
+    "acerca la cámara",
+    "acerca la camara",
+    "zoom in",
+    "zooming in",
+    "dolly in",
+    "dolly-in",
+    "push in",
+    "primer plano",
+    "close-up",
+    "close up",
+)
+VIDEO_UNSOLICITED_ZOOM_RE = re.compile(
+    r"\b(?:slow(?:ly)?\s+|gentle\s+|gradual(?:ly)?\s+|smooth(?:ly)?\s+|subtle\s+)?"
+    r"(?:camera\s+)?"
+    r"(?:zoom(?:s|ing)?\s+in|dolly[\s-]+in|dollying\s+in|push(?:es|ing)?\s+in|"
+    r"moves?\s+closer|approaching\s+close(?:-up)?|close[\s-]+up(?:\s+shot)?)\b",
+    re.IGNORECASE,
 )
 
 HAND_EDIT_CUES = (
@@ -352,25 +423,40 @@ def detect_framing_intent(user_prompt: str) -> tuple[AspectKind, bool]:
     return "square", False
 
 
+def detect_video_framing_guards(user_prompt: str) -> tuple[bool, bool, bool]:
+    """Return `(wants_wide_full_body, forbids_zoom, block_unsolicited_zoom)` for video prompts."""
+    lowered = user_prompt.lower()
+    wants_wide_full_body = any(p in lowered for p in FULL_BODY_PATTERNS) or any(
+        p in lowered for p in VIDEO_WIDE_FRAMING_PATTERNS
+    )
+    forbids_zoom = any(p in lowered for p in VIDEO_NO_ZOOM_PATTERNS)
+    # Strip negated zoom phrases before checking explicit zoom requests
+    cleaned_for_zoom = lowered
+    for neg_phrase in VIDEO_NO_ZOOM_PATTERNS:
+        cleaned_for_zoom = cleaned_for_zoom.replace(neg_phrase, " ")
+    wants_zoom_explicitly = (not forbids_zoom) and any(
+        p in cleaned_for_zoom for p in VIDEO_EXPLICIT_ZOOM_PATTERNS
+    )
+    block_unsolicited_zoom = forbids_zoom or (wants_wide_full_body and not wants_zoom_explicitly)
+    return wants_wide_full_body, forbids_zoom, block_unsolicited_zoom
+
+
 def detect_video_aspect(
     user_prompt: str,
     *,
     input_image_path: Path | None = None,
     override_aspect: str | None = None,
 ) -> VideoAspectKind:
-    """Choose video aspect ratio (`landscape`/`portrait`/`square`) from overrides, cues, or I2V frame."""
+    """Choose video aspect ratio (`landscape`/`portrait`/`square`):
+    - Manual `override_aspect` always wins.
+    - In I2V (`input_image_path` set), ALWAYS preserve the starting image's aspect ratio.
+    - In T2V Auto, select vertical `9:16` (`portrait`) for full-body, standing, wide-figure,
+      or vertical/short/reel prompts (unless explicitly horizontal/landscape or lying posture).
+    """
     if override_aspect in ("landscape", "portrait", "square"):
         return override_aspect  # type: ignore[return-value]
 
-    lowered = user_prompt.lower()
-    if any(p in lowered for p in EXPLICIT_VERTICAL_PATTERNS):
-        return "portrait"
-    if any(p in lowered for p in EXPLICIT_LANDSCAPE_PATTERNS):
-        return "landscape"
-    if any(p in lowered for p in EXPLICIT_SQUARE_PATTERNS):
-        return "square"
-
-    # In I2V mode, preserve the start image's natural orientation so portraits aren't cropped to 16:9
+    # In I2V mode, strictly preserve the start image's natural orientation
     if input_image_path is not None and input_image_path.exists():
         try:
             with Image.open(input_image_path) as img:
@@ -382,6 +468,21 @@ def detect_video_aspect(
             return "square"
         except OSError:
             pass
+
+    lowered = user_prompt.lower()
+    if any(p in lowered for p in EXPLICIT_LANDSCAPE_PATTERNS):
+        return "landscape"
+    if any(p in lowered for p in EXPLICIT_SQUARE_PATTERNS):
+        return "square"
+    if any(p in lowered for p in EXPLICIT_VERTICAL_PATTERNS) or any(
+        re.search(rf"\b{re.escape(p)}\b", lowered) for p in VIDEO_VERTICAL_EXTRA_PATTERNS
+    ):
+        return "portrait"
+
+    wants_wide_full_body, _, _ = detect_video_framing_guards(user_prompt)
+    mentions_standing = any(p in lowered for p in VIDEO_STANDING_PATTERNS)
+    if (wants_wide_full_body or mentions_standing) and detect_posture(user_prompt) != "lying":
+        return "portrait"
 
     return "landscape"
 
@@ -635,38 +736,57 @@ class PromptTranslator:
         frames: int,
         fps: int,
         source_scene_prompt: str | None = None,
+        wants_wide_full_body: bool = False,
+        block_unsolicited_zoom: bool = False,
     ) -> str:
         duration_s = round(frames / max(fps, 1), 1)
         if video_mode == "i2v":
             mode_block = (
                 "MODE: IMAGE-TO-VIDEO ANIMATION (Wan 2.2 TI2V 5B — Frame 0 is locked to the input image).\n"
-                "- Write `positive_prompt` as a vivid, continuous ENGLISH motion & camera prompt (40-85 words) "
-                "focused PRIMARILY on the user's requested movement, expression change, environmental motion, and camera motion.\n"
+                "- Write `positive_prompt` as a focused ENGLISH motion prompt (35-80 words) describing "
+                "EXCLUSIVELY natural, continuous physical motion (breeze, hair movement, fabric sway, water "
+                "ripples, subtle blinking/breathing, shifting ambient light, or subtle camera motion if requested).\n"
+                "- STRICT I2V PRESERVATION RULE: Keep the starting image's exact face/identity, clothing, "
+                "initial pose, framing, and background environment 100% intact. NEVER invent new outfits, "
+                "extra people, scene cuts, or sudden framing jumps.\n"
                 "- NEVER merely repeat a static photo description without translating every movement, gesture, "
-                "and camera move requested by the user.\n"
-                "- Keep subject identity, clothing, and setting consistent with Frame 0 while animating the requested action.\n"
+                "and camera direction requested by the user.\n"
                 + (
                     "- The starting image is attached. Inspect it carefully and animate real visible elements naturally.\n"
                     if has_vision
                     else "- CRITICAL (NO-VISION I2V MODE): You CANNOT see the attached starting image. "
                     "Use the starting subject context ONLY to keep subject/setting accurate — DO NOT copy it verbatim; "
-                    "you MUST prominently describe the user's exact requested motion, expression, and camera movement.\n"
+                    "you MUST prominently describe the user's exact requested motion, expression, and camera behavior.\n"
                 )
             )
         else:
             mode_block = (
                 "MODE: TEXT-TO-VIDEO FROM SCRATCH (Wan 2.2 TI2V 5B).\n"
                 "- Write `positive_prompt` as a vivid, cinematic ENGLISH video shot description (50-95 words).\n"
-                "- Explicitly describe ONLY the subject, continuous physical action, camera motion, and natural "
+                "- Explicitly describe ONLY the subject, continuous physical action, camera behavior, and natural "
                 "environmental dynamics requested by the user — never add unrelated people, props, or stock phrasing.\n"
                 "- NEVER describe a static frozen photograph or still image.\n"
             )
 
+        framing_guard_block = ""
+        if wants_wide_full_body or block_unsolicited_zoom:
+            framing_guard_block = "\nMANDATORY WIDE FRAMING & NO-ZOOM RULE:\n"
+            if wants_wide_full_body:
+                framing_guard_block += (
+                    "- Start `positive_prompt` with a wide full-body composition showing the entire figure "
+                    "clearly from head to toe inside the frame with stable framing and ample headroom.\n"
+                )
+            if block_unsolicited_zoom:
+                framing_guard_block += (
+                    "- STRICTLY FORBIDDEN: Do NOT add 'zoom in', 'zooming in', 'dolly-in', 'push in', or "
+                    "'close-up' on your own. Keep camera distance stable/locked throughout the clip.\n"
+                )
+
         scene_memory_block = ""
         if video_mode == "i2v" and source_scene_prompt:
             scene_memory_block = (
-                "\nSTARTING SUBJECT CONTEXT (reference ONLY — DO NOT copy verbatim; combine this subject with "
-                "the user's NEW motion and camera instruction):\n"
+                "\nSTARTING SUBJECT CONTEXT (reference ONLY — DO NOT copy verbatim; preserve this subject/setting "
+                "and focus on the user's NEW motion instruction):\n"
                 f"{source_scene_prompt[:300]}\n"
             )
 
@@ -676,6 +796,7 @@ class PromptTranslator:
             "Be concise and fast: output ONLY the JSON object immediately.\n\n"
             f"TARGET VIDEO CLIP: {target_width}x{target_height} · {frames} frames @ {fps} fps (~{duration_s}s).\n\n"
             f"{mode_block}"
+            f"{framing_guard_block}"
             f"{scene_memory_block}\n"
             "CRITICAL OUTPUT RULES:\n"
             "1. `positive_prompt` MUST be 100% ENGLISH motion/cinematography description — never Spanish, never 'I will generate'.\n"
@@ -973,6 +1094,9 @@ class PromptTranslator:
         video_mode: Literal["t2v", "i2v"] = "i2v" if input_image_path is not None else "t2v"
         recipe = get_video_recipe(str(quality_preset) if quality_preset else "fast")
         overrides = param_overrides or {}
+        wants_wide_full_body, forbids_zoom, block_unsolicited_zoom = detect_video_framing_guards(
+            clean_spanish
+        )
         aspect = detect_video_aspect(
             clean_spanish,
             input_image_path=input_image_path,
@@ -998,6 +1122,8 @@ class PromptTranslator:
             frames=target_frames,
             fps=target_fps,
             source_scene_prompt=source_scene_prompt,
+            wants_wide_full_body=wants_wide_full_body,
+            block_unsolicited_zoom=block_unsolicited_zoom,
         )
         messages: list[ChatMessageInput] = [ChatMessageInput(role="system", content=system_prompt)]
         for turn in (chat_history or [])[-4:]:
@@ -1033,13 +1159,41 @@ class PromptTranslator:
             if lang_issue is not None:
                 raise PromptTranslationError(lang_issue)
 
+            # Enforce no-zoom guard deterministically if LLM sneaked in zooming in / close-up
+            if block_unsolicited_zoom:
+                positive = VIDEO_UNSOLICITED_ZOOM_RE.sub("stable wide framing", positive)
+                positive = re.sub(r"\s{2,}", " ", positive).strip(" ,")
+
+            # Front-load wide full-body / stable framing anchor when requested
+            pos_low = positive.lower()
+            first_chunk = " ".join(pos_low.split()[:18])
+            if wants_wide_full_body:
+                has_wide_anchor = any(
+                    cue in first_chunk
+                    for cue in ("wide full-body shot", "entire figure visible", "head to toe")
+                )
+                if not has_wide_anchor:
+                    positive = (
+                        "Wide full-body shot, entire figure visible from head to toe, stable framing, "
+                        f"{positive}"
+                    )
+            elif forbids_zoom and "stable framing" not in first_chunk and "steady framing" not in first_chunk:
+                positive = f"Stable wide framing, fixed camera distance, {positive}"
+
             negative = str(raw_obj.get("negative_prompt") or "").strip() or VIDEO_NEGATIVE_BASELINE
             neg_low = negative.lower()
-            extra_video_negs = [
-                tok
-                for tok in ("static image", "frozen frame", "morphing limbs", "flickering", "watermark")
-                if tok not in neg_low
+            required_video_negs: list[str] = [
+                "static image",
+                "frozen frame",
+                "morphing limbs",
+                "flickering",
+                "watermark",
             ]
+            if wants_wide_full_body or forbids_zoom:
+                required_video_negs.extend(VIDEO_WIDE_NEGATIVE_GUARDS)
+            if block_unsolicited_zoom:
+                required_video_negs.append("zooming in")
+            extra_video_negs = [tok for tok in required_video_negs if tok not in neg_low]
             if extra_video_negs:
                 negative = f"{negative.rstrip(', ')}, {', '.join(extra_video_negs)}"
 
