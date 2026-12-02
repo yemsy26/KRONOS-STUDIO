@@ -118,7 +118,12 @@ async def start_generation(
     if payload.input_asset_id:
         asset = container.repo.get_asset(payload.input_asset_id)
         if not asset or asset["chat_id"] != chat_id:
-            raise HTTPException(status_code=422, detail="Imagen adjunta inválida para este chat.")
+            raise HTTPException(status_code=422, detail="Archivo adjunto inválido para este chat.")
+        if asset.get("asset_type") == "video" and payload.modality != "video":
+            raise HTTPException(
+                status_code=422,
+                detail="Un clip de video solo puede usarse en modo Video (Continuar escena).",
+            )
 
     if payload.mask_asset_id and payload.modality == "image":
         if not payload.input_asset_id:

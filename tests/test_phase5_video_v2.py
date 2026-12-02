@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import subprocess
 from pathlib import Path
 from typing import Any, Self
 
@@ -33,8 +34,12 @@ from backend.image_engine import (
     ComfyUIClient,
     EngineHealthStatus,
     FluxKontextWorkflowBuilder,
+    MediaEngineError,
     MediaExecutionResult,
     ProgressCallback,
+    extract_last_frame,
+    find_ffmpeg_executable,
+    temporary_last_frame,
 )
 from backend.llm import (
     BaseLLMClient,
@@ -736,3 +741,242 @@ async def test_video_i2v_stability_hyperparams_anti_deformation_and_spanish_guar
     assert plan_t2v.params.guidance == 5.0
     assert plan_t2v.params.shift == 8.0
     assert plan_t2v.params.steps == 16
+
+
+def _create_test_mp4(dest: Path, *, width: int = 320, height: int = 192, fps: int = 24) -> None:
+    """Create a real synthetic MP4 whose initial frames are red and final frames are green."""
+    ffmpeg = find_ffmpeg_executable()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"color=c=red:s={width}x{height}:r={fps}:d=0.5",
+        "-f",
+        "lavfi",
+        "-i",
+        f"color=c=lime:s={width}x{height}:r={fps}:d=0.15",
+        "-filter_complex",
+        "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        str(dest),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"ffmpeg test fixture failed: {res.stderr}"
+
+
+def test_extract_last_frame_ffmpeg_accuracy_validation_and_cleanup(tmp_path: Path) -> None:
+    clip = tmp_path / "two_color.mp4"
+    _create_test_mp4(clip, width=320, height=192, fps=24)
+
+    # 1. Exact last frame extracted (green, NOT initial red) & dimensions match
+    temp_dir = tmp_path / "temp_frames"
+    extracted = extract_last_frame(clip, temp_dir=temp_dir)
+    try:
+        assert extracted.exists()
+        assert extracted.parent == temp_dir
+        with Image.open(extracted) as img:
+            assert img.size == (320, 192)
+            r, g, b = img.convert("RGB").getpixel((160, 96))
+            assert g > 180 and r < 80 and b < 80, f"Expected green final frame, got RGB=({r},{g},{b})"
+    finally:
+        extracted.unlink(missing_ok=True)
+
+    # 2. Context manager guarantees temp file removal even on error
+    leaked_path: Path | None = None
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        temporary_last_frame(clip, temp_dir=temp_dir) as frame_path,
+    ):
+        leaked_path = frame_path
+        assert frame_path.exists()
+        raise RuntimeError("boom")
+    assert leaked_path is not None and not leaked_path.exists()
+
+    # 3. Missing & empty/corrupt clips raise clear errors without leaving temp files
+    with pytest.raises(FileNotFoundError):
+        extract_last_frame(tmp_path / "missing.mp4", temp_dir=temp_dir)
+
+    empty_clip = tmp_path / "empty.mp4"
+    empty_clip.write_bytes(b"")
+    with pytest.raises(MediaEngineError):
+        extract_last_frame(empty_clip, temp_dir=temp_dir)
+
+    corrupt_clip = tmp_path / "corrupt.mp4"
+    corrupt_clip.write_bytes(b"not a real mp4 file")
+    with pytest.raises(MediaEngineError):
+        extract_last_frame(corrupt_clip, temp_dir=temp_dir)
+    assert list(temp_dir.glob("*.png")) == []
+
+
+async def test_video_scene_continuation_preserves_resolution_fps_and_cleans_temp_frame(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(kronos_data_dir=tmp_path / "data")
+    settings.ensure_data_dirs()
+    db = Database(settings.db_path)
+    db.initialize()
+    repo = KronosRepository(db)
+    vram = FakeVideoVRAM(settings)
+
+    chat = repo.create_chat(
+        title="Continuation Test",
+        brain_provider="ollama",
+        brain_model="mock-video-llm",
+        profile_id="auto",
+    )
+
+    # Create a real 960x544 @ 24fps parent video clip in data/outputs/
+    parent_mp4 = settings.outputs_dir / "parent_clip.mp4"
+    _create_test_mp4(parent_mp4, width=960, height=544, fps=24)
+    parent_bytes = parent_mp4.read_bytes()
+    parent_asset = repo.create_asset(
+        chat_id=chat["id"],
+        role="output",
+        asset_type="video",
+        file_path="outputs/parent_clip.mp4",
+        original_filename="parent_clip.mp4",
+        mime_type="video/mp4",
+        width=960,
+        height=544,
+        duration_ms=650,
+        size_bytes=len(parent_bytes),
+        sha256=hashlib.sha256(parent_bytes).hexdigest(),
+    )
+    user_m1 = repo.add_message(chat_id=chat["id"], role="user", content="velero al atardecer")
+    asst_m1 = repo.add_message(chat_id=chat["id"], role="assistant", content="Video generado.")
+    g1 = repo.create_generation(
+        chat_id=chat["id"],
+        user_message_id=user_m1["id"],
+        modality="video",
+        mode="video",
+        brain_provider="ollama",
+        brain_model="mock-video-llm",
+        profile_id="video_wan22",
+        engine_name="comfyui_wan22",
+        checkpoint_name="Wan2.2-TI2V-5B-Q5_K_M.gguf",
+    )
+    repo.update_generation(
+        g1["id"],
+        status="completed",
+        assistant_message_id=asst_m1["id"],
+        positive_prompt="Wide cinematic tracking shot of a white sailboat gliding over calm sunset ocean.",
+        output_asset_id=parent_asset["id"],
+        params={"modality": "video", "video_mode": "t2v", "width": 960, "height": 544, "fps": 24, "frames": 73},
+        completed=True,
+    )
+
+    llm = MockVideoLLM(
+        responses=[
+            (
+                '{"positive_prompt": "Continuing smoothly from the last frame, the white sailboat gently '
+                'turns into the warm sunset breeze while ripples shimmer steadily across the water.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Continue sailboat gliding smoothly.", '
+                '"assistant_reply": "Continuando escena desde el último cuadro.", '
+                '"reasoning": "Continuidad temporal y de luz."}'
+            )
+        ],
+        supports_vision=False,
+    )
+
+    observed_input_sizes: list[tuple[int, int]] = []
+    observed_input_paths: list[Path] = []
+
+    class SpyVideoEngine(FakeVideoEngine):
+        async def execute(
+            self,
+            *,
+            plan: PromptPlan,
+            generation_id: str,
+            output_dir: Path,
+            input_image_path: Path | None = None,
+            mask_image_path: Path | None = None,
+            progress_callback: ProgressCallback | None = None,
+        ) -> MediaExecutionResult:
+            assert input_image_path is not None and input_image_path.exists()
+            assert input_image_path.suffix == ".png"
+            observed_input_paths.append(input_image_path)
+            with Image.open(input_image_path) as img:
+                observed_input_sizes.append(img.size)
+            return await super().execute(
+                plan=plan,
+                generation_id=generation_id,
+                output_dir=output_dir,
+                input_image_path=input_image_path,
+                mask_image_path=mask_image_path,
+                progress_callback=progress_callback,
+            )
+
+    engine = SpyVideoEngine()
+    orch = KronosOrchestrator(
+        repository=repo,
+        settings=settings,
+        vram_manager=vram,
+        ollama_client=llm,
+        image_engine=engine,
+    )
+
+    # Even on preset 'fast' (normally 768x448) and a conflicting aspect_ratio override,
+    # continuation MUST lock to parent clip's 960x544 @ 24fps while using active preset's 49 frames!
+    result = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="el velero gira suavemente hacia el horizonte mientras cambia la brisa",
+        modality="video",
+        input_asset_id=parent_asset["id"],
+        quality_preset="fast",
+        param_overrides={"aspect_ratio": "portrait"},
+    )
+
+    assert observed_input_sizes == [(960, 544)]
+    assert len(observed_input_paths) == 1
+    # Temp extracted PNG must be cleaned up automatically after generation finishes
+    assert not observed_input_paths[0].exists()
+    assert list(settings.temp_dir.glob("*.png")) == []
+
+    executed_plan, _ = engine.executed_plans[0]
+    assert executed_plan.video_mode == "i2v"
+    assert (executed_plan.params.width, executed_plan.params.height) == (960, 544)
+    assert executed_plan.params.fps == 24
+    assert executed_plan.params.frames == 49
+    assert executed_plan.params.guidance == 3.8
+    assert executed_plan.params.shift == 5.5
+    assert "MODE: SEAMLESS SCENE CONTINUATION" in llm.calls[0][0].content
+    assert "seamless continuation from the previous shot" in executed_plan.positive_prompt.lower()
+    neg_low = executed_plan.negative_prompt.lower()
+    assert "scene cut" in neg_low
+    assert "jump cut" in neg_low
+    assert "melted face" in neg_low
+
+    assert result.generation["params"]["is_continuation"] is True
+    assert result.generation["params"]["source_video_asset_id"] == parent_asset["id"]
+    assert (result.output_asset["width"], result.output_asset["height"]) == (960, 544)
+    assert vram.release_comfy_calls == [True]
+
+    # API guard: attaching a video clip while in modality='image' must return HTTP 422
+    container = AppContainer(
+        settings=settings,
+        db=db,
+        repo=repo,
+        vram=vram,
+        ollama=llm,
+        lmstudio=llm,
+        image_engine=engine,
+    )
+    app = create_app(container=container)
+    with TestClient(app) as tc:
+        bad_resp = tc.post(
+            f"/api/chats/{chat['id']}/generate",
+            json={
+                "prompt": "edita este clip como foto",
+                "modality": "image",
+                "input_asset_id": parent_asset["id"],
+            },
+        )
+        assert bad_resp.status_code == 422

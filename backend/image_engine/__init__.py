@@ -10,6 +10,11 @@ from backend.image_engine.base import (
     ProgressCallback,
 )
 from backend.image_engine.comfyui_client import ComfyUIClient
+from backend.image_engine.video_utils import (
+    extract_last_frame,
+    find_ffmpeg_executable,
+    temporary_last_frame,
+)
 from backend.image_engine.workflow_builder import (
     FluxKontextWorkflowBuilder,
     WorkflowValidationError,
@@ -26,4 +31,7 @@ __all__ = [
     "PipelineProgressEvent",
     "ProgressCallback",
     "WorkflowValidationError",
+    "extract_last_frame",
+    "find_ffmpeg_executable",
+    "temporary_last_frame",
 ]

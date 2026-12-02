@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import io
@@ -23,6 +24,7 @@ from backend.image_engine.base import (
     ProgressCallback,
 )
 from backend.image_engine.comfyui_client import ComfyUIClient
+from backend.image_engine.video_utils import extract_last_frame
 from backend.llm.agent_guard import AUTO_PROFILE_ID, resolve_auto_profile
 from backend.llm.base import BaseLLMClient, ImageEngineId, ModalityId, VideoEngineId
 from backend.llm.lmstudio_client import LMStudioClient
@@ -237,6 +239,8 @@ class KronosOrchestrator:
         input_asset: dict[str, Any] | None = None
         input_image_path: Path | None = None
         source_scene_prompt: str | None = None
+        origin_gen: dict[str, Any] | None = None
+        is_continuation = False
         if input_asset_id:
             input_asset = self.repo.get_asset(input_asset_id)
             if not input_asset or input_asset["chat_id"] != chat_id:
@@ -247,6 +251,34 @@ class KronosOrchestrator:
             origin_gen = self.repo.get_asset_origin_generation(input_asset_id)
             if origin_gen and origin_gen.get("positive_prompt"):
                 source_scene_prompt = str(origin_gen["positive_prompt"])
+            if input_asset.get("asset_type") == "video":
+                if modality != "video":
+                    raise ValueError(
+                        "Un clip de video solo puede usarse en modo Video (Continuar escena)."
+                    )
+                is_continuation = True
+
+        effective_overrides: dict[str, Any] = dict(param_overrides or {})
+        if is_continuation:
+            origin_params = (origin_gen or {}).get("params") or {}
+            parent_w = (
+                (input_asset or {}).get("width")
+                or origin_params.get("actual_width")
+                or origin_params.get("width")
+            )
+            parent_h = (
+                (input_asset or {}).get("height")
+                or origin_params.get("actual_height")
+                or origin_params.get("height")
+            )
+            parent_fps = origin_params.get("fps") or 24
+            effective_overrides.pop("aspect_ratio", None)
+            if parent_w and "width" not in effective_overrides:
+                effective_overrides["width"] = int(parent_w)
+            if parent_h and "height" not in effective_overrides:
+                effective_overrides["height"] = int(parent_h)
+            if parent_fps and "fps" not in effective_overrides:
+                effective_overrides["fps"] = int(parent_fps)
 
         mask_image_path: Path | None = None
         if mask_asset_id and modality == "image":
@@ -330,7 +362,10 @@ class KronosOrchestrator:
             engine_name=resolved_engine_name,
             checkpoint_name=resolved_checkpoint,
             input_asset_id=input_asset_id,
-            params=param_overrides or {},
+            params={
+                **effective_overrides,
+                **({"is_continuation": True, "source_video_asset_id": input_asset_id} if is_continuation else {}),
+            },
         )
         gen_id = generation["id"]
 
@@ -405,6 +440,8 @@ class KronosOrchestrator:
         async with self.vram.gpu_lock:
             self._active_generation_id = gen_id
             self.repo.update_generation(gen_id, status="running")
+            temp_last_frame_path: Path | None = None
+            effective_input_image_path: Path | None = input_image_path
 
             try:
                 # ── Stage 1: Prepare memory for LLM ───────────────────────
@@ -417,8 +454,25 @@ class KronosOrchestrator:
                 self._check_cancelled(gen_id)
                 st2 = await begin_stage(
                     "llm_plan",
-                    f"Analizando solicitud con {provider} ({model_id})...",
+                    (
+                        f"Extrayendo último cuadro del clip y planificando continuación con {provider} ({model_id})..."
+                        if is_continuation
+                        else f"Analizando solicitud con {provider} ({model_id})..."
+                    ),
                 )
+                if is_continuation and input_image_path is not None:
+                    temp_last_frame_path = await asyncio.to_thread(
+                        extract_last_frame,
+                        input_image_path,
+                        temp_dir=self.settings.temp_dir,
+                    )
+                    effective_input_image_path = temp_last_frame_path
+                    if "width" not in effective_overrides or "height" not in effective_overrides:
+                        with Image.open(temp_last_frame_path) as extracted_img:
+                            ext_w, ext_h = extracted_img.size
+                        effective_overrides.setdefault("width", ext_w)
+                        effective_overrides.setdefault("height", ext_h)
+
                 llm_client = self.get_llm_client(provider)
                 plan = await self.translator.translate(
                     client=llm_client,
@@ -429,11 +483,12 @@ class KronosOrchestrator:
                     image_engine=image_engine,
                     video_engine=video_engine,
                     checkpoint_name=resolved_checkpoint,
-                    input_image_path=input_image_path,
+                    input_image_path=effective_input_image_path,
+                    is_continuation=is_continuation,
                     has_mask=(mask_image_path is not None),
                     source_scene_prompt=source_scene_prompt,
                     chat_history=prior_messages,
-                    param_overrides=param_overrides,
+                    param_overrides=effective_overrides,
                     quality_preset=quality_preset,
                     context_length=self.settings.lmstudio_context_length,
                 )
@@ -441,6 +496,9 @@ class KronosOrchestrator:
                 initial_params["modality"] = modality
                 if plan.video_mode:
                     initial_params["video_mode"] = plan.video_mode
+                if is_continuation:
+                    initial_params["is_continuation"] = True
+                    initial_params["source_video_asset_id"] = input_asset_id
                 if plan.interpreted_spanish:
                     initial_params["interpreted_spanish"] = plan.interpreted_spanish
                 initial_params["detailer_auto"] = plan.detailer_auto
@@ -461,7 +519,11 @@ class KronosOrchestrator:
                     st2,
                     "llm_plan",
                     (
-                        f"Prompt temporal optimizado para Wan 2.2 ({(plan.video_mode or 't2v').upper()})."
+                        (
+                            "Prompt de continuación optimizado desde el último cuadro (Wan 2.2 I2V)."
+                            if is_continuation
+                            else f"Prompt temporal optimizado para Wan 2.2 ({(plan.video_mode or 't2v').upper()})."
+                        )
                         if is_video
                         else (
                             "Prompt optimizado para SDXL."
@@ -472,6 +534,7 @@ class KronosOrchestrator:
                     details={
                         "modality": modality,
                         "video_mode": plan.video_mode,
+                        "is_continuation": is_continuation,
                         "used_vision": plan.used_vision,
                         "context_length": plan.context_length,
                         "seed": plan.params.seed,
@@ -538,7 +601,7 @@ class KronosOrchestrator:
                     plan=plan,
                     generation_id=gen_id,
                     output_dir=self.settings.outputs_dir,
-                    input_image_path=input_image_path,
+                    input_image_path=effective_input_image_path,
                     mask_image_path=mask_image_path,
                     progress_callback=forward_comfy_progress,
                 )
@@ -620,7 +683,10 @@ class KronosOrchestrator:
                 final_params["quality_preset"] = quality_preset or "fast"
                 if is_video:
                     final_params["video_engine"] = video_engine
-                    final_params["video_mode"] = plan.video_mode or ("i2v" if input_image_path else "t2v")
+                    final_params["video_mode"] = plan.video_mode or ("i2v" if effective_input_image_path else "t2v")
+                    if is_continuation:
+                        final_params["is_continuation"] = True
+                        final_params["source_video_asset_id"] = input_asset_id
                     final_params["frames"] = exec_result.frame_count or plan.params.frames
                     final_params["fps"] = exec_result.fps or plan.params.fps or 24
                     final_params["duration_s"] = round(
@@ -713,6 +779,8 @@ class KronosOrchestrator:
                 raise
 
             finally:
+                if temp_last_frame_path is not None:
+                    temp_last_frame_path.unlink(missing_ok=True)
                 self._cancel_requested_for.discard(gen_id)
                 self._active_generation_id = None
                 self.vram.set_owner("idle")

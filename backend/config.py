@@ -101,6 +101,10 @@ class Settings(BaseSettings):
         return self.data_path / "outputs"
 
     @property
+    def temp_dir(self) -> Path:
+        return self.data_path / "temp"
+
+    @property
     def workflows_dir(self) -> Path:
         return PROJECT_ROOT / "workflows"
 

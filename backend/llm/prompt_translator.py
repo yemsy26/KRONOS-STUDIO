@@ -73,6 +73,13 @@ VIDEO_I2V_NEGATIVE_GUARDS = (
     "morphing character",
     "hallucinated objects",
 )
+VIDEO_CONTINUATION_NEGATIVE_GUARDS = (
+    "scene cut",
+    "abrupt transition",
+    "jump cut",
+    "lighting shift",
+    "sudden background change",
+)
 VIDEO_I2V_CHARACTER_CUES = (
     "personaje",
     "bob esponja",
@@ -839,9 +846,33 @@ class PromptTranslator:
         source_scene_prompt: str | None = None,
         wants_wide_full_body: bool = False,
         block_unsolicited_zoom: bool = False,
+        is_continuation: bool = False,
     ) -> str:
         duration_s = round(frames / max(fps, 1), 1)
-        if video_mode == "i2v":
+        if video_mode == "i2v" and is_continuation:
+            mode_block = (
+                "MODE: SEAMLESS SCENE CONTINUATION (Wan 2.2 TI2V 5B — Frame 0 is the EXACT FINAL FRAME "
+                "extracted from the previous video clip).\n"
+                "- Write `positive_prompt` as a seamless 100% ENGLISH continuation prompt (35-75 words) "
+                "prioritizing uninterrupted temporal continuity of motion, posture, lighting, color palette, "
+                "framing, and camera trajectory directly from the final frame of the prior shot.\n"
+                "- STRICT CONTINUATION & ANTI-DEFORMATION RULES:\n"
+                "  * NEVER reset the scene, jump to a new location, alter lighting/weather abruptly, or "
+                "invent new objects/props/characters absent from the ending frame.\n"
+                "  * Continue smoothly from the current posture and momentum with controlled, physically "
+                "coherent movement ('seamless continuation, consistent lighting and environment, stable "
+                "facial features, consistent character design and proportions').\n"
+                "  * Keep subject identity, outfit, background, and framing 100% continuous across the cut.\n"
+                "- NEVER output Spanish in `positive_prompt` and NEVER describe a jump cut or new scene.\n"
+                + (
+                    "- The extracted final frame is attached. Inspect it carefully and continue its exact motion and lighting.\n"
+                    if has_vision
+                    else "- CRITICAL (NO-VISION CONTINUATION MODE): You CANNOT see the extracted final frame. "
+                    "Use the previous shot context strictly to maintain identical subject, lighting, and setting — "
+                    "DO NOT reset the scene and translate the user's exact next motion seamlessly.\n"
+                )
+            )
+        elif video_mode == "i2v":
             mode_block = (
                 "MODE: IMAGE-TO-VIDEO ANIMATION (Wan 2.2 TI2V 5B — Frame 0 is locked to the input image).\n"
                 "- Write `positive_prompt` as a focused 100% ENGLISH motion prompt (35-75 words) describing "
@@ -931,6 +962,7 @@ class PromptTranslator:
         checkpoint_name: str | None = None,
         input_image_path: Path | None = None,
         has_mask: bool = False,
+        is_continuation: bool = False,
         source_scene_prompt: str | None = None,
         chat_history: list[dict[str, str]] | None = None,
         param_overrides: dict[str, Any] | None = None,
@@ -950,6 +982,7 @@ class PromptTranslator:
                 video_engine=video_engine,
                 checkpoint_name=checkpoint_name,
                 input_image_path=input_image_path,
+                is_continuation=is_continuation,
                 source_scene_prompt=source_scene_prompt,
                 chat_history=chat_history,
                 param_overrides=param_overrides,
@@ -1178,6 +1211,7 @@ class PromptTranslator:
         video_engine: VideoEngineId,
         checkpoint_name: str | None,
         input_image_path: Path | None,
+        is_continuation: bool = False,
         source_scene_prompt: str | None,
         chat_history: list[dict[str, str]] | None,
         param_overrides: dict[str, Any] | None,
@@ -1231,6 +1265,7 @@ class PromptTranslator:
             source_scene_prompt=source_scene_prompt,
             wants_wide_full_body=wants_wide_full_body,
             block_unsolicited_zoom=block_unsolicited_zoom,
+            is_continuation=is_continuation,
         )
         messages: list[ChatMessageInput] = [ChatMessageInput(role="system", content=system_prompt)]
         for turn in (chat_history or [])[-4:]:
@@ -1298,6 +1333,12 @@ class PromptTranslator:
             )
             if video_mode == "i2v":
                 pos_low_now = positive.lower()
+                if is_continuation and "consistent lighting" not in pos_low_now:
+                    positive = (
+                        f"{positive.rstrip('.')}, seamless continuation from the previous shot, "
+                        "consistent lighting, framing, and environment."
+                    )
+                    pos_low_now = positive.lower()
                 if wants_active_motion_i2v and "stable facial features" not in pos_low_now:
                     positive = (
                         f"{positive.rstrip('.')}, subtle rhythmic body sway, gentle arm motion, "
@@ -1320,6 +1361,8 @@ class PromptTranslator:
             ]
             if video_mode == "i2v":
                 required_video_negs.extend(VIDEO_I2V_NEGATIVE_GUARDS)
+            if is_continuation:
+                required_video_negs.extend(VIDEO_CONTINUATION_NEGATIVE_GUARDS)
             if wants_wide_full_body or forbids_zoom:
                 required_video_negs.extend(VIDEO_WIDE_NEGATIVE_GUARDS)
             if block_unsolicited_zoom:
@@ -1334,9 +1377,13 @@ class PromptTranslator:
                 else ""
             )
             assistant_reply = str(raw_obj.get("assistant_reply") or "").strip() or (
-                "Animando imagen con Wan 2.2 TI2V 5B."
-                if video_mode == "i2v"
-                else "Generando video con Wan 2.2 TI2V 5B."
+                "Continuando escena desde el último cuadro con Wan 2.2 TI2V 5B."
+                if is_continuation
+                else (
+                    "Animando imagen con Wan 2.2 TI2V 5B."
+                    if video_mode == "i2v"
+                    else "Generando video con Wan 2.2 TI2V 5B."
+                )
             )
             reasoning = str(raw_obj.get("reasoning") or "").strip() or response.reasoning[:500]
 

@@ -5,6 +5,7 @@ import {
   Clock,
   Copy,
   Download,
+  FastForward,
   Film,
   ImagePlus,
   Maximize2,
@@ -75,6 +76,7 @@ interface MessageThreadProps {
   onCancelGeneration: () => void;
   onUseOutputAsReference: (asset: AssetRecord) => void;
   onAnimateOutputImage: (asset: AssetRecord) => void;
+  onContinueVideoScene: (asset: AssetRecord) => void;
   onReuseSeed: (seed: number) => void;
   onPickStarter: (prompt: string, profileId: string) => void;
 }
@@ -90,6 +92,7 @@ export function MessageThread({
   onCancelGeneration,
   onUseOutputAsReference,
   onAnimateOutputImage,
+  onContinueVideoScene,
   onReuseSeed,
   onPickStarter,
 }: MessageThreadProps) {
@@ -150,18 +153,37 @@ export function MessageThread({
                 <div className="max-w-2xl rounded-2xl border border-amber-500/25 bg-amber-500/[0.08] px-4 py-3 text-sm text-slate-100">
                   {msg.input_asset && (
                     <div className="mb-2.5 flex items-center gap-3 rounded-xl border border-slate-800 bg-[#090b10]/80 p-2">
-                      <img
-                        src={msg.input_asset.url}
-                        alt={msg.input_asset.original_filename ?? "Referencia"}
-                        onClick={() => setLightboxUrl(msg.input_asset!.url)}
-                        className="h-16 w-16 cursor-zoom-in rounded-lg object-cover ring-1 ring-slate-700"
-                      />
+                      {msg.input_asset.asset_type === "video" ? (
+                        <video
+                          src={msg.input_asset.url}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          className="h-16 w-24 rounded-lg bg-black object-cover ring-1 ring-fuchsia-500/40"
+                        />
+                      ) : (
+                        <img
+                          src={msg.input_asset.url}
+                          alt={msg.input_asset.original_filename ?? "Referencia"}
+                          onClick={() => setLightboxUrl(msg.input_asset!.url)}
+                          className="h-16 w-16 cursor-zoom-in rounded-lg object-cover ring-1 ring-slate-700"
+                        />
+                      )}
                       <div className="min-w-0 text-xs">
-                        <span className="inline-block rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                          Imagen adjunta
+                        <span
+                          className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                            msg.input_asset.asset_type === "video"
+                              ? "bg-fuchsia-500/15 text-fuchsia-200"
+                              : "bg-amber-500/15 text-amber-300"
+                          }`}
+                        >
+                          {msg.input_asset.asset_type === "video"
+                            ? "Continuar desde clip"
+                            : "Imagen adjunta"}
                         </span>
                         <p className="mt-1 truncate text-slate-300">
-                          {msg.input_asset.original_filename ?? "referencia.png"}
+                          {msg.input_asset.original_filename ??
+                            (msg.input_asset.asset_type === "video" ? "clip.mp4" : "referencia.png")}
                         </p>
                         {msg.input_asset.width && msg.input_asset.height && (
                           <p className="text-[10px] text-slate-500 tabular-nums">
@@ -189,6 +211,7 @@ export function MessageThread({
                 onInspectUrl={setLightboxUrl}
                 onUseOutputAsReference={onUseOutputAsReference}
                 onAnimateOutputImage={onAnimateOutputImage}
+                onContinueVideoScene={onContinueVideoScene}
                 onReuseSeed={onReuseSeed}
               />
             ),
@@ -240,6 +263,7 @@ function AssistantGenerationCard({
   onInspectUrl,
   onUseOutputAsReference,
   onAnimateOutputImage,
+  onContinueVideoScene,
   onReuseSeed,
 }: {
   message: MessageRecord;
@@ -248,6 +272,7 @@ function AssistantGenerationCard({
   onInspectUrl: (url: string) => void;
   onUseOutputAsReference: (asset: AssetRecord) => void;
   onAnimateOutputImage: (asset: AssetRecord) => void;
+  onContinueVideoScene: (asset: AssetRecord) => void;
   onReuseSeed: (seed: number) => void;
 }) {
   const [showRecipe, setShowRecipe] = useState(true);
@@ -288,7 +313,12 @@ function AssistantGenerationCard({
     gen?.mode === "video" ||
     gen?.engine_name === "comfyui_wan22" ||
     gen?.output_asset?.asset_type === "video";
-  const videoModeLabel = gen?.params?.video_mode === "i2v" ? "I2V" : "T2V";
+  const isContinuation = Boolean(gen?.params?.is_continuation);
+  const videoModeLabel = isContinuation
+    ? "Continuación"
+    : gen?.params?.video_mode === "i2v"
+      ? "I2V"
+      : "T2V";
   const videoFrames = typeof gen?.params?.frames === "number" ? gen.params.frames : null;
   const videoFps = typeof gen?.params?.fps === "number" ? gen.params.fps : null;
   const videoShift = typeof gen?.params?.shift === "number" ? gen.params.shift : null;
@@ -456,6 +486,17 @@ function AssistantGenerationCard({
                     </button>
                   )}
                 </>
+              )}
+              {isVideo && videoAvailable && (
+                <button
+                  type="button"
+                  onClick={() => onContinueVideoScene(gen.output_asset!)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-fuchsia-500/40 bg-fuchsia-500/15 px-2.5 py-1 text-[11px] font-medium text-fuchsia-200 transition hover:bg-fuchsia-500/25"
+                  title="Extraer el último cuadro de este clip y continuar la escena con Wan 2.2 (misma resolución y 24 fps)"
+                >
+                  <FastForward className="h-3.5 w-3.5" />
+                  Continuar escena
+                </button>
               )}
               <a
                 href={gen.output_asset.url}

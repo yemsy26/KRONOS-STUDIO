@@ -486,7 +486,7 @@ export function App() {
           ? autoMode
             ? {}
             : {
-                ...(paramsOverride.aspect_ratio
+                ...(paramsOverride.aspect_ratio && currentAsset?.asset_type !== "video"
                   ? { aspect_ratio: paramsOverride.aspect_ratio }
                   : {}),
                 ...(paramsOverride.frames ? { frames: paramsOverride.frames } : {}),
@@ -650,6 +650,15 @@ export function App() {
               "Imagen cargada para animar con Wan 2.2 (I2V). Describe el movimiento y la cámara.",
             );
           }}
+          onContinueVideoScene={(asset) => {
+            setModality("video");
+            setAttachedAsset(asset);
+            setMaskAsset(null);
+            showNotice(
+              "info",
+              "Último cuadro del clip preparado para continuar la escena (misma resolución y 24 fps). Describe cómo sigue la acción.",
+            );
+          }}
           onReuseSeed={(seed) => {
             setAutoMode(false);
             setParamsOverride((prev) => ({ ...prev, seed }));
@@ -657,6 +666,10 @@ export function App() {
           }}
           onPickStarter={(starterPrompt, starterProfile) => {
             setModality("image");
+            if (attachedAsset?.asset_type === "video") {
+              setAttachedAsset(null);
+              setMaskAsset(null);
+            }
             setPrompt(starterPrompt);
             if (!autoMode) {
               void handleProfileChange(starterProfile);
@@ -693,6 +706,9 @@ export function App() {
           onModalityChange={(nextMod) => {
             setModality(nextMod);
             if (nextMod === "video") {
+              setMaskAsset(null);
+            } else if (attachedAsset?.asset_type === "video") {
+              setAttachedAsset(null);
               setMaskAsset(null);
             }
           }}

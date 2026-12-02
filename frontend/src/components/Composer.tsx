@@ -167,6 +167,7 @@ export function Composer({
   const wanOption = videoEngines.find((e) => e.id === "wan22_ti2v_5b");
   const videoAvailable = Boolean(wanOption?.available);
   const isVideo = modality === "video";
+  const isVideoContinuation = isVideo && attachedAsset?.asset_type === "video";
   const activeVideoPreset = videoPresets.find((p) => p.id === qualityPreset);
   const canSubmit =
     prompt.trim().length > 0 &&
@@ -444,38 +445,49 @@ export function Composer({
               <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/20 bg-emerald-500/[0.06] px-2.5 py-0.5 text-[11px] text-slate-300">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                 <span>
-                  {isVideo
-                    ? `Automático activo · ${activeVideoPreset?.description ?? "Wan 2.2 · 24 fps · encuadre y movimiento automáticos"}`
-                    : "Automático activo · perfil, encuadre y refinado inteligente (rostro · manos · pies)"}
+                  {isVideoContinuation
+                    ? `Continuación activa · último cuadro bloqueado · ${attachedAsset?.width && attachedAsset?.height ? `${attachedAsset.width}×${attachedAsset.height}` : "misma resolución"} · 24 fps`
+                    : isVideo
+                      ? `Automático activo · ${activeVideoPreset?.description ?? "Wan 2.2 · 24 fps · encuadre y movimiento automáticos"}`
+                      : "Automático activo · perfil, encuadre y refinado inteligente (rostro · manos · pies)"}
                 </span>
               </div>
             ) : isVideo ? (
               <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1">
-                  <span className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-                    Formato:
+                {isVideoContinuation ? (
+                  <span className="rounded-full border border-fuchsia-500/35 bg-fuchsia-500/10 px-2.5 py-0.5 text-[11px] font-medium text-fuchsia-200">
+                    Resolución fija:{" "}
+                    {attachedAsset?.width && attachedAsset?.height
+                      ? `${attachedAsset.width}×${attachedAsset.height} · 24 fps`
+                      : "igual al clip"}
                   </span>
-                  {VIDEO_ASPECT_OPTIONS.map((opt) => {
-                    const active = paramsOverride.aspect_ratio === opt.id;
-                    return (
-                      <button
-                        key={opt.label}
-                        type="button"
-                        disabled={isGenerating}
-                        onClick={() =>
-                          onParamsChange({ ...paramsOverride, aspect_ratio: opt.id })
-                        }
-                        className={`rounded-full border px-2 py-0.5 text-[11px] font-medium transition ${
-                          active
-                            ? "border-fuchsia-400/60 bg-fuchsia-500/15 text-fuchsia-200"
-                            : "border-slate-800 bg-[#090b10] text-slate-400 hover:border-slate-700 hover:text-slate-200"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                ) : (
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                      Formato:
+                    </span>
+                    {VIDEO_ASPECT_OPTIONS.map((opt) => {
+                      const active = paramsOverride.aspect_ratio === opt.id;
+                      return (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          disabled={isGenerating}
+                          onClick={() =>
+                            onParamsChange({ ...paramsOverride, aspect_ratio: opt.id })
+                          }
+                          className={`rounded-full border px-2 py-0.5 text-[11px] font-medium transition ${
+                            active
+                              ? "border-fuchsia-400/60 bg-fuchsia-500/15 text-fuchsia-200"
+                              : "border-slate-800 bg-[#090b10] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 <div className="flex items-center gap-1">
                   <span className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
                     Duración:
@@ -703,13 +715,23 @@ export function Composer({
               }`}
             >
               <div className="flex items-center gap-3">
-                <img
-                  src={attachedAsset.url}
-                  alt="Referencia adjunta"
-                  className={`h-11 w-11 rounded-lg object-cover ring-1 ${
-                    isVideo ? "ring-fuchsia-500/40" : "ring-amber-500/40"
-                  }`}
-                />
+                {isVideoContinuation ? (
+                  <video
+                    src={attachedAsset.url}
+                    muted
+                    playsInline
+                    preload="metadata"
+                    className="h-11 w-16 rounded-lg bg-black object-cover ring-1 ring-fuchsia-500/40"
+                  />
+                ) : (
+                  <img
+                    src={attachedAsset.url}
+                    alt="Referencia adjunta"
+                    className={`h-11 w-11 rounded-lg object-cover ring-1 ${
+                      isVideo ? "ring-fuchsia-500/40" : "ring-amber-500/40"
+                    }`}
+                  />
+                )}
                 <div className="text-xs">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span
@@ -717,11 +739,13 @@ export function Composer({
                         isVideo ? "text-fuchsia-200" : "text-amber-200"
                       }`}
                     >
-                      {isVideo
-                        ? "Imagen-a-Video (I2V · Frame inicial bloqueado)"
-                        : maskAsset
-                          ? "Inpainting Local (Máscara activa)"
-                          : "Modo Edición / Transformación"}
+                      {isVideoContinuation
+                        ? "Continuar escena (desde último cuadro)"
+                        : isVideo
+                          ? "Imagen-a-Video (I2V · Frame inicial bloqueado)"
+                          : maskAsset
+                            ? "Inpainting Local (Máscara activa)"
+                            : "Modo Edición / Transformación"}
                     </span>
                     <span
                       className={`rounded px-1.5 py-0.5 text-[10px] ${
@@ -732,17 +756,21 @@ export function Composer({
                             : "bg-amber-500/20 text-amber-300"
                       }`}
                     >
-                      {isVideo
-                        ? "Wan 2.2 TI2V 5B · 24 fps"
-                        : maskAsset
-                          ? "DifferentialDiffusion · Fondo 100% bloqueado"
-                          : imageEngine === "sdxl_checkpoint"
-                            ? "SDXL Img2Img"
-                            : "ReferenceLatent"}
+                      {isVideoContinuation
+                        ? attachedAsset.width && attachedAsset.height
+                          ? `Misma resolución (${attachedAsset.width}×${attachedAsset.height} · 24 fps)`
+                          : "Wan 2.2 Continuación · 24 fps"
+                        : isVideo
+                          ? "Wan 2.2 TI2V 5B · 24 fps"
+                          : maskAsset
+                            ? "DifferentialDiffusion · Fondo 100% bloqueado"
+                            : imageEngine === "sdxl_checkpoint"
+                              ? "SDXL Img2Img"
+                              : "ReferenceLatent"}
                     </span>
                   </div>
                   <p className="mt-0.5 text-[11px] text-slate-400">
-                    {attachedAsset.original_filename ?? "imagen.png"}
+                    {attachedAsset.original_filename ?? (isVideoContinuation ? "clip.mp4" : "imagen.png")}
                     {attachedAsset.width && attachedAsset.height
                       ? ` · ${attachedAsset.width}×${attachedAsset.height} px`
                       : ""}
@@ -783,7 +811,7 @@ export function Composer({
                   type="button"
                   onClick={onRemoveAttachment}
                   className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-                  title="Quitar imagen adjunta"
+                  title={isVideoContinuation ? "Quitar clip adjunto" : "Quitar imagen adjunta"}
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -795,9 +823,11 @@ export function Composer({
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                 <span>
                   <strong>{selectedModelMeta.id}</strong> no tiene visión:{" "}
-                  {isVideo
-                    ? "usará memoria de escena del estudio y tu descripción de movimiento para animar la imagen."
-                    : "aplicará edición conservadora guiada solo por tu texto. Para analizar visualmente defectos/ropa de la foto, cambia a un modelo VLM en LM Studio."}
+                  {isVideoContinuation
+                    ? "usará el último cuadro del clip, la memoria de escena y tu descripción para continuar la acción sin cortes."
+                    : isVideo
+                      ? "usará memoria de escena del estudio y tu descripción de movimiento para animar la imagen."
+                      : "aplicará edición conservadora guiada solo por tu texto. Para analizar visualmente defectos/ropa de la foto, cambia a un modelo VLM en LM Studio."}
                 </span>
               </div>
             )}
@@ -854,9 +884,11 @@ export function Composer({
             }}
             placeholder={
               isVideo
-                ? attachedAsset
-                  ? "Describe el movimiento, expresión y recorrido de cámara para animar esta imagen... (Enter para animar)"
-                  : "Describe la escena, acción continua y movimiento de cámara para tu video Wan 2.2... (Enter para generar)"
+                ? isVideoContinuation
+                  ? "Describe cómo continúa la acción desde el último cuadro del clip... (Enter para continuar)"
+                  : attachedAsset
+                    ? "Describe el movimiento, expresión y recorrido de cámara para animar esta imagen... (Enter para animar)"
+                    : "Describe la escena, acción continua y movimiento de cámara para tu video Wan 2.2... (Enter para generar)"
                 : attachedAsset
                   ? "Describe exactamente qué corregir, cambiar o transformar en la imagen adjunta... (Enter para ejecutar)"
                   : "Describe la imagen a crear o arrastra/pega una foto para editar... (Enter para generar)"
@@ -873,7 +905,15 @@ export function Composer({
             }`}
           >
             {isVideo ? <Film className="h-3.5 w-3.5" /> : <Send className="h-3.5 w-3.5" />}
-            {isVideo ? (attachedAsset ? "Animar" : "Generar video") : attachedAsset ? "Editar" : "Generar"}
+            {isVideo
+              ? isVideoContinuation
+                ? "Continuar"
+                : attachedAsset
+                  ? "Animar"
+                  : "Generar video"
+              : attachedAsset
+                ? "Editar"
+                : "Generar"}
           </button>
         </div>
       </div>
