@@ -460,6 +460,7 @@ class ComfyUIClient(BaseMediaEngine):
         ws_url = f"{self.ws_base_url}/ws?clientId={client_id}"
         prompt_id = ""
         last_reported_step: str = ""
+        detailer_steps_seen: dict[str, int] = {"21": 0, "23": 0}
 
         try:
             async with websockets.connect(
@@ -521,6 +522,8 @@ class ComfyUIClient(BaseMediaEngine):
                         step_key = f"{step_node}:{step_val}/{step_max}"
                         if step_max > 0 and step_key != last_reported_step:
                             last_reported_step = step_key
+                            if step_node in detailer_steps_seen:
+                                detailer_steps_seen[step_node] += 1
                             pct = round(min(100.0, (step_val / step_max) * 100.0), 1)
                             label_prefix = self._step_label_prefix(step_node, is_sdxl=is_sdxl)
                             await _emit_progress(
@@ -554,6 +557,8 @@ class ComfyUIClient(BaseMediaEngine):
                             step_key = f"{nid}:{step_val}/{step_max}"
                             if step_max > 0 and step_key != last_reported_step:
                                 last_reported_step = step_key
+                                if nid in detailer_steps_seen:
+                                    detailer_steps_seen[nid] += 1
                                 pct = round(min(100.0, (step_val / step_max) * 100.0), 1)
                                 label_prefix = self._step_label_prefix(nid, is_sdxl=is_sdxl)
                                 await _emit_progress(
@@ -575,6 +580,26 @@ class ComfyUIClient(BaseMediaEngine):
             raise
         except (OSError, TimeoutError, websockets.WebSocketException, httpx.HTTPError) as exc:
             raise MediaEngineError(f"ComfyUI WebSocket/HTTP execution failed: {exc}") from exc
+
+        if "23" in workflow and detailer_steps_seen["23"] == 0:
+            logger.info(
+                "Hand detector (%s) had 0 detections on prompt %s (passthrough; detects hands only, not feet).",
+                self.settings.detailer_hand_model,
+                prompt_id,
+            )
+            await _emit_progress(
+                progress_callback,
+                PipelineProgressEvent(
+                    generation_id=generation_id,
+                    stage="comfy_execute",
+                    status="running",
+                    message=(
+                        "Detector de manos (hand_yolov8s.pt): 0 detecciones "
+                        "(passthrough; solo detecta manos, no pies)"
+                    ),
+                    stage_elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                ),
+            )
 
         image_bytes, mime_type = await self._download_generated_image(prompt_id)
         ext = ".png" if "png" in mime_type else ".jpg"

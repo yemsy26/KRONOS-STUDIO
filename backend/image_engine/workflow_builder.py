@@ -327,10 +327,21 @@ class FluxKontextWorkflowBuilder:
 
         # Surgical enhance_fix mode: refine ONLY detected faces/hands directly over LoadImage
         # so 100% of background, clothing, lighting, and pose remain untouched.
+        # IMPORTANT: Do NOT bypass global KSampler when repairing feet/toes or higher-denoise
+        # body anatomy (>= 0.50), because YOLO face/hand detectors do NOT detect feet.
+        prompt_blob = f"{plan.positive_prompt} {plan.negative_prompt} {plan.edit_instruction}".lower()
+        targets_non_face_hand_anatomy = (
+            float(plan.params.denoise) >= 0.50
+            or any(
+                cue in prompt_blob
+                for cue in ("five toes", "foot anatomy", "deformed foot", "extra toes", "malformed feet")
+            )
+        )
         if (
             enable_detailer
             and plan.profile_id == "enhance_fix"
             and plan.params.detailer_mode in ("face", "face_hands")
+            and not targets_non_face_hand_anatomy
         ):
             for unused_id in ("3", "4", "7", "8"):
                 wf.pop(unused_id, None)
@@ -481,6 +492,25 @@ class FluxKontextWorkflowBuilder:
                 "_meta": {"title": title},
             }
 
+        prompt_blob = f"{plan.positive_prompt} {plan.negative_prompt} {plan.edit_instruction}".lower()
+        is_anatomy_repair = plan.mode == "edit" and (
+            plan.profile_id == "enhance_fix"
+            or any(
+                cue in prompt_blob
+                for cue in (
+                    "polydactyly",
+                    "extra fingers",
+                    "extra toes",
+                    "malformed",
+                    "deformed foot",
+                    "five fingers",
+                    "five toes",
+                    "hand anatomy",
+                    "foot anatomy",
+                )
+            )
+        )
+
         wf["20"] = {
             "class_type": "UltralyticsDetectorProvider",
             "inputs": {"model_name": self.settings.detailer_face_model},
@@ -490,8 +520,8 @@ class FluxKontextWorkflowBuilder:
             src_image=image_ref,
             detector_id="20",
             guide_size=640 if is_flux else 768,
-            steps=10 if is_flux else 12,
-            denoise=0.35 if is_flux else 0.38,
+            steps=10 if is_flux else (14 if is_anatomy_repair else 12),
+            denoise=0.38 if is_flux else (0.45 if is_anatomy_repair else 0.40),
             seed_offset=101,
             bbox_threshold=0.5,
             bbox_dilation=16,
@@ -510,10 +540,10 @@ class FluxKontextWorkflowBuilder:
                 src_image=["21", 0],
                 detector_id="22",
                 guide_size=512 if is_flux else 576,
-                steps=10 if is_flux else 12,
-                denoise=0.35,
+                steps=12 if is_flux else (16 if is_anatomy_repair else 14),
+                denoise=0.45 if is_flux else (0.52 if is_anatomy_repair else 0.42),
                 seed_offset=202,
-                bbox_threshold=0.45,
+                bbox_threshold=0.35 if is_anatomy_repair else 0.40,
                 bbox_dilation=20,
                 bbox_crop_factor=2.2,
                 title="FaceDetailer (Manos)",

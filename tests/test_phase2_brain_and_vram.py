@@ -650,5 +650,55 @@ async def test_detailer_mode_resolution_rules(tmp_path: Path) -> None:
     assert p_explicit_flux.params.detailer_mode == "face_hands"
 
 
+async def test_foot_and_hand_anatomy_repair_guards_and_denoise(tmp_path: Path) -> None:
+    translator = PromptTranslator()
+    ref_img = tmp_path / "feet_ref.png"
+    Image.new("RGB", (512, 512), (120, 110, 100)).save(ref_img)
+
+    valid_json = (
+        '{"positive_prompt": "Preserve the exact subject, pose, bed, and natural lighting while '
+        'correcting the feet cleanly.", "negative_prompt": "blurry, watermark", '
+        '"edit_instruction": "Fix foot anatomy while preserving the scene.", '
+        '"assistant_reply": "Corrigiendo anatomía de pies.", "reasoning": "Ajuste anatómico."}'
+    )
+
+    # 1. Foot deformity fix in SDXL edit raises denoise to 0.62, injects foot anatomy positive/negative,
+    #    and avoids face-only surgical bypass in enhance_fix.
+    fake_foot = FakeLLMClient(responses=[valid_json], supports_vision=False)
+    plan_foot = await translator.translate(
+        client=fake_foot,
+        model_id="mock-llm",
+        user_prompt="debo de los pies salen mal formado",
+        profile_id="enhance_fix",
+        image_engine="sdxl_checkpoint",
+        input_image_path=ref_img,
+        quality_preset="quality",
+    )
+    assert plan_foot.params.denoise == 0.62
+    assert plan_foot.params.detailer_mode == "off"
+    assert "five toes" in plan_foot.positive_prompt.lower()
+    assert "natural foot anatomy" in plan_foot.positive_prompt.lower()
+    neg_low = plan_foot.negative_prompt.lower()
+    assert "extra toes" in neg_low
+    assert "polydactyly" in neg_low
+    assert "deformed foot" in neg_low
+
+    # 2. Explicit hand deformity repair injects hand anatomy terms and raises denoise
+    fake_hand = FakeLLMClient(responses=[valid_json], supports_vision=False)
+    plan_hand = await translator.translate(
+        client=fake_hand,
+        model_id="mock-llm",
+        user_prompt="corrige dedos extra de las manos mal formadas",
+        profile_id="enhance_fix",
+        image_engine="sdxl_checkpoint",
+        input_image_path=ref_img,
+        quality_preset="balanced",
+    )
+    assert plan_hand.params.denoise == 0.62
+    assert plan_hand.params.detailer_mode == "face_hands"
+    assert "five fingers" in plan_hand.positive_prompt.lower()
+    assert "polydactyly" in plan_hand.negative_prompt.lower()
+
+
 async def _async_return(val: Any) -> Any:
     return val

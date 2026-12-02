@@ -610,7 +610,39 @@ def test_workflow_builder_splices_face_hand_detailer_and_surgical_enhance_fix() 
     assert "7" not in wf_surgical  # No global KSampler re-encoding whole background
     assert wf_surgical["21"]["class_type"] == "FaceDetailer"
     assert wf_surgical["21"]["inputs"]["image"] == ["2", 0]
+    assert wf_surgical["21"]["inputs"]["denoise"] == 0.45
     assert wf_surgical["9"]["inputs"]["images"] == ["21", 0]
+
+    # 2b. Foot anatomy repair in enhance_fix keeps global KSampler (denoise 0.62) + stronger hand detailer
+    foot_fix_plan = PromptPlan(
+        mode="edit",
+        profile_id="enhance_fix",
+        image_engine="sdxl_checkpoint",
+        checkpoint_name="unrealvisionXLPhotoreal_cinematicEdition.safetensors",
+        positive_prompt="Natural reclining pose on bed, five toes, natural foot anatomy.",
+        negative_prompt="extra toes, polydactyly, deformed foot",
+        params=GenerationParams(
+            width=1216,
+            height=864,
+            steps=30,
+            guidance=5.5,
+            seed=123,
+            sampler_name="dpmpp_2m_sde_gpu",
+            scheduler="karras",
+            denoise=0.62,
+            detailer_mode="face_hands",
+        ),
+        brain_provider="ollama",
+        brain_model="dolphin-mistral:7b",
+    )
+    wf_foot = builder.build_sdxl_img2img(plan=foot_fix_plan, comfy_input_image="ref.png")
+    assert "7" in wf_foot
+    assert wf_foot["7"]["inputs"]["denoise"] == 0.62
+    assert wf_foot["21"]["inputs"]["image"] == ["8", 0]
+    assert wf_foot["23"]["inputs"]["denoise"] == 0.52
+    assert wf_foot["23"]["inputs"]["steps"] == 16
+    assert wf_foot["23"]["inputs"]["bbox_threshold"] == 0.35
+    assert wf_foot["9"]["inputs"]["images"] == ["23", 0]
 
     # 3. FLUX Edit + FaceDetailer uses dedicated non-ReferenceLatent FluxGuidance ("19") and cfg=1.0
     flux_edit_plan = _sample_plan("edit")

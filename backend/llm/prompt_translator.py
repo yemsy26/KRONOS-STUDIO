@@ -40,6 +40,40 @@ HAND_EDIT_CUES = (
     "finger",
     "fingers",
 )
+FOOT_ANATOMY_CUES = (
+    "pie",
+    "pies",
+    "dedo del pie",
+    "dedos del pie",
+    "dedos de los pies",
+    "debo de los pies",
+    "tobillo",
+    "tobillos",
+    "descalza",
+    "descalzo",
+    "foot",
+    "feet",
+    "toe",
+    "toes",
+    "barefoot",
+    "ankle",
+)
+ANATOMY_DEFORMITY_CUES = (
+    "mal formado",
+    "malformad",
+    "deformad",
+    "dedos extra",
+    "dedo extra",
+    "polidactil",
+    "anatom",
+    "extra fingers",
+    "extra toes",
+    "malformed",
+    "deformed",
+    "polydactyly",
+    "fused toes",
+    "fused fingers",
+)
 
 SDXL_UNIVERSAL_NEGATIVE_GUARDS = (
     "lowres",
@@ -56,6 +90,25 @@ SDXL_FULL_BODY_NEGATIVE_GUARDS = (
     "out of frame",
     "close-up",
     "cut-off feet",
+    "extra toes",
+    "polydactyly",
+    "deformed foot",
+)
+SDXL_FOOT_NEGATIVE_GUARDS = (
+    "extra toes",
+    "polydactyly",
+    "deformed foot",
+    "malformed feet",
+    "fused toes",
+    "missing toes",
+)
+SDXL_HAND_ANATOMY_NEGATIVE_GUARDS = (
+    "extra fingers",
+    "polydactyly",
+    "fused fingers",
+    "mutated hands",
+    "malformed hands",
+    "deformed fingers",
 )
 HEAD_FACE_CUES = (
     "full head",
@@ -374,10 +427,11 @@ class PromptTranslator:
                 "(hair, face, clothing, colors, background, visible defects).\n"
                 if has_vision
                 else "- CRITICAL (NO-VISION EDIT MODE): You CANNOT see the attached input image. "
-                "NEVER invent, guess, or hallucinate new outfits, hair colors, locations, or backgrounds "
-                "that the user did not mention! Write a strictly conservative surgical edit instruction "
-                "saying: 'Preserve the exact subject, face, clothing, pose, lighting, and background of the "
-                "reference image unchanged, while applying ONLY the user's requested improvement/change.'\n"
+                "NEVER invent, guess, or hallucinate new outfits, hair colors, floors, rooms, or backgrounds "
+                "that the user did not mention! Reuse the original subject and setting from recent conversation "
+                "history when present, and write a strictly conservative edit description preserving the exact "
+                "subject, pose, lighting, and setting while fixing ONLY the user's requested area (for feet/toes "
+                "use 'five toes, natural foot anatomy'; for hands use 'five fingers, natural hand anatomy').\n"
             )
             if mode == "edit"
             else f"MODE: TEXT-TO-IMAGE FROM SCRATCH ({engine_label} T2I).\n"
@@ -691,6 +745,24 @@ class PromptTranslator:
                     )
             lowered_pos = positive.lower()
 
+        lowered_user = user_prompt.lower()
+        mentions_feet = any(cue in lowered_user for cue in FOOT_ANATOMY_CUES)
+        mentions_hands = any(cue in lowered_user for cue in HAND_EDIT_CUES)
+        mentions_deformity = any(cue in lowered_user for cue in ANATOMY_DEFORMITY_CUES)
+
+        if mentions_feet and "five toes" not in lowered_pos and "foot anatomy" not in lowered_pos:
+            positive = f"{positive.rstrip('.')}, five toes, natural foot anatomy."
+            lowered_pos = positive.lower()
+        if (
+            mode == "edit"
+            and mentions_hands
+            and mentions_deformity
+            and "five fingers" not in lowered_pos
+            and "hand anatomy" not in lowered_pos
+        ):
+            positive = f"{positive.rstrip('.')}, five fingers, natural hand anatomy."
+            lowered_pos = positive.lower()
+
         if (
             profile.id == "realism"
             and mode == "t2i"
@@ -700,14 +772,23 @@ class PromptTranslator:
             positive = f"{positive.rstrip('.')}. {profile.realism_anchor}"
 
         negative = str(raw_obj.get("negative_prompt") or "").strip() or profile.negative_directives
+        extra_neg_guards: list[str] = []
         if image_engine == "sdxl_checkpoint":
-            neg_lower = negative.lower()
-            guards = list(SDXL_UNIVERSAL_NEGATIVE_GUARDS)
+            extra_neg_guards.extend(SDXL_UNIVERSAL_NEGATIVE_GUARDS)
             if is_full_body:
-                guards.extend(SDXL_FULL_BODY_NEGATIVE_GUARDS)
-            extras = [g for g in guards if g not in neg_lower]
-            if extras:
-                negative = f"{negative.rstrip(', ')}, {', '.join(extras)}"
+                extra_neg_guards.extend(SDXL_FULL_BODY_NEGATIVE_GUARDS)
+        if mentions_feet:
+            extra_neg_guards.extend(SDXL_FOOT_NEGATIVE_GUARDS)
+        if mode == "edit" and mentions_hands and mentions_deformity:
+            extra_neg_guards.extend(SDXL_HAND_ANATOMY_NEGATIVE_GUARDS)
+        if extra_neg_guards:
+            neg_lower = negative.lower()
+            dedup_extras: list[str] = []
+            for g in extra_neg_guards:
+                if g not in neg_lower and g not in dedup_extras:
+                    dedup_extras.append(g)
+            if dedup_extras:
+                negative = f"{negative.rstrip(', ')}, {', '.join(dedup_extras)}"
         edit_instruction = str(raw_obj.get("edit_instruction") or "").strip()
         if mode == "edit" and not edit_instruction:
             edit_instruction = positive[:240]
@@ -752,6 +833,10 @@ class PromptTranslator:
             default_sampler = sdxl_recipe.sampler_name
             default_scheduler = sdxl_recipe.scheduler
             default_denoise = profile.defaults.sdxl_img2img_denoise if mode == "edit" else 1.0
+            # Malformed toes/feet or explicit anatomical deformities need stronger denoise (>= 0.62)
+            # in SDXL img2img so extra/fused digits can actually be redrawn instead of preserved.
+            if mode == "edit" and (mentions_feet or mentions_deformity):
+                default_denoise = max(default_denoise, 0.62)
             default_pag_scale = sdxl_recipe.pag_scale
             default_hires_polish = sdxl_recipe.hires_polish if mode == "t2i" else False
         else:
@@ -767,19 +852,15 @@ class PromptTranslator:
 
         # Resolve optional Face/Hand Detailer mode (Option 2: Off by default in all presets):
         # - Explicit 'face' / 'face_hands' from UI/API is always honored on any preset or engine.
-        # - In 'enhance_fix' edit mode on SDXL, automatically enables surgical Face/Hand detailing.
+        # - In 'enhance_fix' edit mode on SDXL, automatically enables surgical Face/Hand detailing
+        #   UNLESS the request targets feet/toes (not detectable by face/hand YOLO models).
         # - In all other cases ('fast', 'balanced', 'quality', FLUX), remains 'off' unless selected.
         raw_detailer = str(param_overrides.get("detailer_mode") or "").strip().lower()
         resolved_detailer: DetailerMode = "off"
         if raw_detailer in ("face", "face_hands"):
             resolved_detailer = raw_detailer  # type: ignore[assignment]
-        elif is_sdxl and mode == "edit" and profile.id == "enhance_fix":
-            lowered_req = user_prompt.lower()
-            resolved_detailer = (
-                "face_hands"
-                if any(cue in lowered_req for cue in HAND_EDIT_CUES)
-                else "face"
-            )
+        elif is_sdxl and mode == "edit" and profile.id == "enhance_fix" and not mentions_feet:
+            resolved_detailer = "face_hands" if mentions_hands else "face"
 
         # Respect explicit user overrides; otherwise use deterministic preset + inferred aspect
         width = param_overrides.get("width") or default_width
