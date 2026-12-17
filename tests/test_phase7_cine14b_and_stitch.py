@@ -489,7 +489,7 @@ async def test_auto_keyframe_t2v_cine14b_pipeline_and_vlm_grounding(tmp_path: Pa
     chat = repo.create_chat(
         title="Auto Keyframe T2V",
         brain_provider="ollama",
-        brain_model="qwen3-vl:8b",
+        brain_model="qwen3-vl:8b-instruct",
         profile_id="auto",
     )
 
@@ -512,9 +512,9 @@ async def test_auto_keyframe_t2v_cine14b_pipeline_and_vlm_grounding(tmp_path: Pa
         async def list_models(self) -> list[LLMModelInfo]:
             return [
                 LLMModelInfo(
-                    id="qwen3-vl:8b",
+                    id="qwen3-vl:8b-instruct",
                     provider="ollama",
-                    display_name="qwen3-vl:8b",
+                    display_name="qwen3-vl:8b-instruct",
                     supports_vision=True,
                 )
             ]
@@ -646,7 +646,7 @@ async def test_auto_keyframe_t2v_cine14b_pipeline_and_vlm_grounding(tmp_path: Pa
         chat_id=chat["id"],
         user_prompt="retrato fotográfico de un hombre mayor en un taller con luz cálida",
         brain_provider="ollama",
-        brain_model="qwen3-vl:8b",
+        brain_model="qwen3-vl:8b-instruct",
         profile_id="auto",
         modality="video",
         video_engine="wan22_a14b_cine",
@@ -679,7 +679,7 @@ async def test_auto_keyframe_t2v_cine14b_pipeline_and_vlm_grounding(tmp_path: Pa
         chat_id=chat["id"],
         user_prompt="Hulk el hombre increíble bajo la lluvia nocturna",
         brain_provider="ollama",
-        brain_model="qwen3-vl:8b",
+        brain_model="qwen3-vl:8b-instruct",
         profile_id="auto",
         modality="video",
         video_engine="wan22_a14b_cine",
@@ -767,7 +767,7 @@ async def test_ollama_context_cap_think_false_and_smart_system_defaults(
         kronos_data_dir=tmp_path / "data",
         comfyui_models_root=models_dir,
         default_brain_provider="lmstudio",
-        ollama_default_model="qwen3-vl:8b",
+        ollama_default_model="qwen3-vl:8b-instruct",
     )
     cfg.ensure_data_dirs()
     for rel in (
@@ -791,9 +791,9 @@ async def test_ollama_context_cap_think_false_and_smart_system_defaults(
         async def list_models(self) -> list[LLMModelInfo]:
             return [
                 LLMModelInfo(
-                    id="qwen3-vl:8b",
+                    id="qwen3-vl:8b-instruct",
                     provider="ollama",
-                    display_name="qwen3-vl:8b",
+                    display_name="qwen3-vl:8b-instruct",
                     supports_vision=True,
                 )
             ]
@@ -815,7 +815,7 @@ async def test_ollama_context_cap_think_false_and_smart_system_defaults(
         assert m_resp.status_code == 200
         defaults = m_resp.json()["defaults"]
         assert defaults["brain_provider"] == "ollama"
-        assert defaults["ollama_model"] == "qwen3-vl:8b"
+        assert defaults["ollama_model"] == "qwen3-vl:8b-instruct"
 
         p_resp = tc.get("/api/system/profiles")
         assert p_resp.status_code == 200

@@ -868,7 +868,7 @@ export function Composer({
                     ? "usará el último cuadro del clip, la memoria de escena y tu descripción para continuar la acción sin cortes."
                     : isVideo
                       ? "usará memoria de escena del estudio y tu descripción de movimiento para animar la imagen."
-                      : "aplicará edición conservadora guiada solo por tu texto. Para analizar visualmente defectos/ropa de la foto, selecciona un modelo VLM con visión (ej. qwen3-vl:8b en Ollama)."}
+                      : "aplicará edición conservadora guiada solo por tu texto. Para analizar visualmente defectos/ropa de la foto, selecciona un modelo VLM con visión (ej. qwen3-vl:8b-instruct en Ollama)."}
                 </span>
               </div>
             )}
