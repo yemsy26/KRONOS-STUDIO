@@ -38,6 +38,7 @@ from backend.llm.agent_guard import (
     analyze_prompt_intent,
     audit_prompt_hallucinations,
     audit_video_scene_coherence,
+    detect_llm_refusal,
     detect_scene_effects,
     looks_like_english_only,
     normalize_user_prompt,
@@ -854,8 +855,10 @@ def detect_video_aspect(
 
 
 def validate_english_visual_prompt(prompt: str) -> str | None:
-    """Return an error reason if `prompt` is non-English or conversational meta-prose."""
+    """Return an error reason if `prompt` is non-English, a refusal, or conversational meta-prose."""
     lowered = prompt.strip().lower()
+    if detect_llm_refusal(lowered):
+        return "LLM returned a policy refusal instead of a visual description."
     for opener in SPANISH_META_OPENERS:
         if lowered.startswith(opener):
             return f"Conversational or Spanish meta-opener detected ('{opener}')."

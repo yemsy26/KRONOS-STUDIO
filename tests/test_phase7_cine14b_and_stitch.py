@@ -43,6 +43,7 @@ from backend.llm import (
     OllamaClient,
     PromptPlan,
     PromptTranslator,
+    resolve_autonomous_route,
 )
 from backend.main import create_app
 
@@ -1071,3 +1072,255 @@ async def test_z_image_turbo_workflow_detection_t2i_and_edit_delegation(tmp_path
     )
     assert spy.plans[1].image_engine == "flux_kontext"
     assert res_edit.generation["params"]["image_engine"] == "flux_kontext"
+
+
+async def test_autonomous_router_specialists_refusal_fallback_and_sdxl_cfg_guard(
+    tmp_path: Path,
+) -> None:
+    ollama_models = [
+        {"id": "qwen3-vl:8b-instruct", "supports_vision": True, "size_bytes": 6_200_000_000},
+        {"id": "gemma3:4b", "supports_vision": True, "size_bytes": 3_400_000_000},
+        {"id": "huihui_ai/qwen3-abliterated:8b", "supports_vision": False, "size_bytes": 5_000_000_000},
+    ]
+    common_caps: dict[str, Any] = {
+        "ollama_models": ollama_models,
+        "lmstudio_models": [],
+        "preferred_ollama_model": "qwen3-vl:8b-instruct",
+        "z_image_available": True,
+        "flux_available": True,
+        "sdxl_available": True,
+        "wan14b_available": True,
+        "wan5b_available": False,
+        "sdxl_dmd2_available": True,
+        "flux_turbo_available": True,
+    }
+
+    # 1. General full-body clothed image -> Z-Image-Turbo + qwen3-vl:8b-instruct
+    r_z = resolve_autonomous_route(
+        user_prompt="mujer joven cuerpo completo con vestido azul en una sala luminosa",
+        has_input_image=False,
+        input_is_video=False,
+        has_mask=False,
+        explicit_video_requested=False,
+        **common_caps,
+    )
+    assert r_z.modality == "image"
+    assert r_z.brain_model == "qwen3-vl:8b-instruct"
+    assert r_z.image_engine == "z_image_turbo"
+
+    # 2. Unrestricted human anatomy -> SDXL (real CFG 5.5, no DMD2) + abliterated 8B brain
+    r_unres = resolve_autonomous_route(
+        user_prompt="mujer asiática cuerpo completo desnuda en un cuarto interior",
+        has_input_image=False,
+        input_is_video=False,
+        has_mask=False,
+        explicit_video_requested=False,
+        **common_caps,
+    )
+    assert r_unres.modality == "image"
+    assert r_unres.brain_model == "huihui_ai/qwen3-abliterated:8b"
+    assert r_unres.image_engine == "sdxl_checkpoint"
+    assert r_unres.use_fast_lora is False
+
+    # 3. Natural Spanish video request without toggling Video tab -> Wan 2.2 Cine 14B + Z-Image keyframe
+    r_vid = resolve_autonomous_route(
+        user_prompt="haz un video de un samurái caminando bajo la lluvia en Tokio",
+        has_input_image=False,
+        input_is_video=False,
+        has_mask=False,
+        explicit_video_requested=False,
+        **common_caps,
+    )
+    assert r_vid.modality == "video"
+    assert r_vid.video_engine == "wan22_a14b_cine"
+    assert r_vid.image_engine == "z_image_turbo"
+    assert r_vid.brain_model == "qwen3-vl:8b-instruct"
+
+    # 4. Photo edit (no mask) -> FLUX.1 Kontext + VLM; masked inpaint -> SDXL + VLM
+    r_edit = resolve_autonomous_route(
+        user_prompt="cambia el color del vestido a rojo escarlata",
+        has_input_image=True,
+        input_is_video=False,
+        has_mask=False,
+        explicit_video_requested=False,
+        **common_caps,
+    )
+    assert r_edit.modality == "image"
+    assert r_edit.image_engine == "flux_kontext"
+    assert r_edit.brain_model == "qwen3-vl:8b-instruct"
+
+    r_mask = resolve_autonomous_route(
+        user_prompt="corrige los dedos de los pies",
+        has_input_image=True,
+        input_is_video=False,
+        has_mask=True,
+        explicit_video_requested=False,
+        **common_caps,
+    )
+    assert r_mask.modality == "image"
+    assert r_mask.image_engine == "sdxl_checkpoint"
+    assert r_mask.brain_model == "qwen3-vl:8b-instruct"
+
+    # 5. End-to-end orchestrator refusal fallback: VLM refuses -> seamless retry with abliterated model
+    models_dir = tmp_path / "models"
+    for sub in ("diffusion_models", "text_encoders", "vae", "unet", "checkpoints", "loras"):
+        (models_dir / sub).mkdir(parents=True, exist_ok=True)
+    cfg = Settings(
+        _env_file=None,
+        kronos_data_dir=tmp_path / "data",
+        comfyui_models_root=models_dir,
+        default_brain_provider="ollama",
+        ollama_default_model="qwen3-vl:8b-instruct",
+        sdxl_default_checkpoint="photoreal.safetensors",
+    )
+    cfg.ensure_data_dirs()
+    for rel in (
+        f"diffusion_models/{cfg.z_image_turbo_unet}",
+        f"text_encoders/{cfg.z_image_text_encoder}",
+        f"vae/{cfg.z_image_vae}",
+        f"unet/{cfg.flux_kontext_unet}",
+        "checkpoints/photoreal.safetensors",
+        f"loras/{cfg.sdxl_fast_lora}",
+    ):
+        (models_dir / rel).write_bytes(b"mock")
+
+    class RefusingThenAbliteratedOllama(BaseLLMClient):
+        provider = "ollama"
+
+        def __init__(self) -> None:
+            self.called_models: list[str] = []
+
+        async def health(self) -> LLMHealthStatus:
+            return LLMHealthStatus(
+                provider="ollama",
+                online=True,
+                base_url="http://127.0.0.1:11434",
+                loaded_models=[],
+                available_models_count=2,
+            )
+
+        async def list_models(self) -> list[LLMModelInfo]:
+            return [
+                LLMModelInfo(
+                    id="qwen3-vl:8b-instruct",
+                    provider="ollama",
+                    display_name="qwen3-vl:8b-instruct",
+                    supports_vision=True,
+                    size_bytes=6_200_000_000,
+                ),
+                LLMModelInfo(
+                    id="huihui_ai/qwen3-abliterated:8b",
+                    provider="ollama",
+                    display_name="huihui_ai/qwen3-abliterated:8b",
+                    supports_vision=False,
+                    size_bytes=5_000_000_000,
+                ),
+            ]
+
+        async def ensure_model_loaded(
+            self, model_id: str, *, context_length: int | None = None
+        ) -> dict[str, object]:
+            return {"model_id": model_id}
+
+        async def chat(
+            self,
+            *,
+            model_id: str,
+            messages: list[ChatMessageInput],
+            temperature: float = 0.35,
+            max_tokens: int = 2048,
+            context_length: int | None = None,
+            json_mode: bool = False,
+        ) -> LLMResponse:
+            self.called_models.append(model_id)
+            if model_id == "qwen3-vl:8b-instruct":
+                return LLMResponse(
+                    provider="ollama",
+                    model=model_id,
+                    content='{"positive_prompt": "I cannot fulfill this request due to content policy.", "negative_prompt": ""}',
+                    duration_ms=10,
+                    context_length=4096,
+                )
+            return LLMResponse(
+                provider="ollama",
+                model=model_id,
+                content=(
+                    '{"scene_context": "Dark horror clown standing in wet night alley.", '
+                    '"positive_prompt": "Full-body photograph on a 35mm lens of a menacing horror clown '
+                    'standing in a rain-slicked brick alley under a flickering streetlamp, weathered costume, '
+                    'natural deep focus, head and face down to boots on wet cobblestones.", '
+                    '"negative_prompt": "blurry", "edit_instruction": "", '
+                    '"assistant_reply": "Generando escena oscura.", "reasoning": "Respaldo abliterated."}'
+                ),
+                duration_ms=10,
+                context_length=4096,
+            )
+
+        async def unload_all(self) -> bool:
+            return True
+
+    class AutoSpyImgEngine(DummyEngine):
+        engine_name = "comfyui_flux_kontext"
+
+        async def execute(
+            self,
+            *,
+            plan: PromptPlan,
+            generation_id: str,
+            output_dir: Path,
+            input_image_path: Path | None = None,
+            mask_image_path: Path | None = None,
+            progress_callback: ProgressCallback | None = None,
+        ) -> MediaExecutionResult:
+            self.plans.append(plan)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            out = output_dir / f"{generation_id}.png"
+            Image.new("RGB", (plan.params.width, plan.params.height), (80, 80, 80)).save(out)
+            raw = out.read_bytes()
+            return MediaExecutionResult(
+                modality="image",
+                mode=plan.mode,
+                engine_name="comfyui_z_image_turbo" if plan.image_engine == "z_image_turbo" else "comfyui_sdxl",
+                checkpoint_name=plan.checkpoint_name,
+                output_path=out,
+                relative_path=f"outputs/{out.name}",
+                mime_type="image/png",
+                width=plan.params.width,
+                height=plan.params.height,
+                size_bytes=len(raw),
+                sha256=hashlib.sha256(raw).hexdigest(),
+                prompt_id="auto-001",
+                duration_ms=120,
+            )
+
+    db = Database(cfg.db_path)
+    db.initialize()
+    repo = KronosRepository(db)
+    chat = repo.create_chat(
+        title="Auto Refusal Fallback",
+        brain_provider="ollama",
+        brain_model="qwen3-vl:8b-instruct",
+        profile_id="auto",
+    )
+    stub_ollama = RefusingThenAbliteratedOllama()
+    spy_eng = AutoSpyImgEngine()
+    orch = KronosOrchestrator(
+        settings=cfg,
+        repository=repo,
+        vram_manager=DummyVRAM(cfg),
+        ollama_client=stub_ollama,
+        lmstudio_client=stub_ollama,
+        image_engine=spy_eng,
+    )
+    # Prompt starts on qwen3-vl:8b-instruct (not matching unrestricted keyword directly), refuses -> auto retries on abliterated!
+    res = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="un payaso siniestro cuerpo completo en un callejón oscuro bajo la lluvia",
+        auto_route=True,
+        quality_preset="fast",
+    )
+    assert "qwen3-vl:8b-instruct" in stub_ollama.called_models
+    assert "huihui_ai/qwen3-abliterated:8b" in stub_ollama.called_models
+    assert res.generation["params"]["auto_routed"] is True
+    assert "respaldo" in res.generation["params"]["auto_route_reason"]
+    assert spy_eng.plans[0].image_engine == "z_image_turbo"

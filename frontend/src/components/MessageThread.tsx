@@ -319,6 +319,10 @@ function AssistantGenerationCard({
     typeof gen?.params?.scene_context === "string"
       ? gen.params.scene_context.trim()
       : "";
+  const autoRouteReason =
+    typeof gen?.params?.auto_route_reason === "string"
+      ? gen.params.auto_route_reason.trim()
+      : "";
   const denoise = typeof gen?.params?.denoise === "number" ? gen.params.denoise : null;
   const isVideo =
     gen?.modality === "video" ||
@@ -584,6 +588,12 @@ function AssistantGenerationCard({
         <div className="mt-3.5 space-y-3 rounded-xl border border-slate-800 bg-[#090b10] p-3.5 text-xs">
           {/* Prompts sent to ComfyUI */}
           <div className="space-y-2.5">
+            {autoRouteReason && (
+              <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] px-2.5 py-1.5 text-[11px] text-emerald-200">
+                <span className="font-semibold text-emerald-300">Ruta autónoma:</span>{" "}
+                {autoRouteReason}
+              </div>
+            )}
             {interpretedSpanish && (
               <div>
                 <div className="flex items-center justify-between">

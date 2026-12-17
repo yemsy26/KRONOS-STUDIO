@@ -3,12 +3,15 @@
 from backend.llm.agent_guard import (
     AUTO_PROFILE_ID,
     SINGLE_SUBJECT_NEGATIVE_GUARDS,
+    AutonomousRouteDecision,
     PromptIntentSpec,
     analyze_prompt_intent,
     audit_prompt_hallucinations,
     build_detailer_region_prompts,
+    detect_llm_refusal,
     normalize_user_prompt,
     resolve_auto_profile,
+    resolve_autonomous_route,
 )
 from backend.llm.base import (
     BaseLLMClient,
@@ -41,6 +44,7 @@ from backend.llm.prompt_translator import (
 __all__ = [
     "AUTO_PROFILE_ID",
     "SINGLE_SUBJECT_NEGATIVE_GUARDS",
+    "AutonomousRouteDecision",
     "BaseLLMClient",
     "ChatMessageInput",
     "DetailerMode",
@@ -63,11 +67,13 @@ __all__ = [
     "audit_prompt_hallucinations",
     "build_detailer_region_prompts",
     "detect_framing_intent",
+    "detect_llm_refusal",
     "detect_posture",
     "encode_image_for_vlm",
     "extract_json_object",
     "normalize_user_prompt",
     "resolve_auto_profile",
+    "resolve_autonomous_route",
     "strip_thinking_tags",
     "validate_english_visual_prompt",
 ]

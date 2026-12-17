@@ -83,6 +83,8 @@ class JobStreamManager:
         mask_asset_id: str | None = None,
         param_overrides: dict[str, Any] | None = None,
         quality_preset: str | None = None,
+        auto_route: bool = False,
+        lock_modality: bool = False,
     ) -> JobState:
         if self.active_job is not None:
             raise RuntimeError(
@@ -114,6 +116,8 @@ class JobStreamManager:
                     mask_asset_id=mask_asset_id,
                     param_overrides=param_overrides,
                     quality_preset=quality_preset,
+                    auto_route=auto_route,
+                    lock_modality=lock_modality,
                     progress_callback=on_progress,
                 )
                 job.status = "completed"

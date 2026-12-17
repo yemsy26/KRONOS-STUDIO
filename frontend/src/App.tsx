@@ -150,6 +150,7 @@ export function App() {
   const [prompt, setPrompt] = useState("");
   const [attachedAsset, setAttachedAsset] = useState<AssetRecord | null>(null);
   const [maskAsset, setMaskAsset] = useState<AssetRecord | null>(null);
+  const [animateLocked, setAnimateLocked] = useState(false);
   const [showMaskEditor, setShowMaskEditor] = useState(false);
   const [paramsOverride, setParamsOverride] = useState<GenerationParamsOverride>({});
 
@@ -568,53 +569,61 @@ export function App() {
     const currentMask = maskAsset;
 
     try {
+      const effectiveModality: ModalityId = autoMode
+        ? animateLocked || currentAsset?.asset_type === "video"
+          ? "video"
+          : "image"
+        : modality;
       const fastLoraReady =
-        modality === "image" &&
+        !autoMode &&
+        effectiveModality === "image" &&
         qualityPreset === "fast" &&
         !currentMask &&
         ((imageEngine === "flux_kontext" && accelerators.flux_turbo_available) ||
           (imageEngine === "sdxl_checkpoint" && accelerators.sdxl_dmd2_available));
-      const mergedParams: GenerationParamsOverride =
-        modality === "video"
-          ? autoMode
-            ? {}
-            : {
-                ...(paramsOverride.aspect_ratio && currentAsset?.asset_type !== "video"
-                  ? { aspect_ratio: paramsOverride.aspect_ratio }
-                  : {}),
-                ...(paramsOverride.frames ? { frames: paramsOverride.frames } : {}),
-                ...(paramsOverride.steps ? { steps: paramsOverride.steps } : {}),
-                ...(paramsOverride.guidance ? { guidance: paramsOverride.guidance } : {}),
-                ...(paramsOverride.seed ? { seed: paramsOverride.seed } : {}),
-              }
-          : autoMode
-            ? {
-                detailer_mode: "auto",
-                ...(fastLoraReady ? { use_fast_lora: true } : {}),
-              }
-            : {
-                ...paramsOverride,
-                ...(fastLoraReady && !paramsOverride.steps ? { use_fast_lora: true } : {}),
-                ...(detailerCaps?.available ? { detailer_mode: detailerMode } : {}),
-              };
+      const mergedParams: GenerationParamsOverride = autoMode
+        ? effectiveModality === "video"
+          ? {}
+          : { detailer_mode: "auto" }
+        : effectiveModality === "video"
+          ? {
+              ...(paramsOverride.aspect_ratio && currentAsset?.asset_type !== "video"
+                ? { aspect_ratio: paramsOverride.aspect_ratio }
+                : {}),
+              ...(paramsOverride.frames ? { frames: paramsOverride.frames } : {}),
+              ...(paramsOverride.steps ? { steps: paramsOverride.steps } : {}),
+              ...(paramsOverride.guidance ? { guidance: paramsOverride.guidance } : {}),
+              ...(paramsOverride.seed ? { seed: paramsOverride.seed } : {}),
+            }
+          : {
+              ...paramsOverride,
+              ...(fastLoraReady && !paramsOverride.steps ? { use_fast_lora: true } : {}),
+              ...(detailerCaps?.available ? { detailer_mode: detailerMode } : {}),
+            };
       const job = await api.startGeneration(activeChatId, {
         prompt: currentPrompt,
         brain_provider: provider,
         brain_model: modelId,
         profile_id: autoMode ? "auto" : manualProfileId,
-        modality,
+        modality: effectiveModality,
         image_engine: imageEngine,
         video_engine: videoEngine,
         checkpoint_name:
-          modality === "image" && imageEngine === "sdxl_checkpoint" ? checkpointName || null : null,
+          !autoMode && effectiveModality === "image" && imageEngine === "sdxl_checkpoint"
+            ? checkpointName || null
+            : null,
         quality_preset: qualityPreset,
         input_asset_id: currentAsset?.id ?? null,
-        mask_asset_id: modality === "image" && currentAsset && currentMask ? currentMask.id : null,
+        mask_asset_id:
+          effectiveModality === "image" && currentAsset && currentMask ? currentMask.id : null,
+        auto_route: autoMode,
+        lock_modality: autoMode && (animateLocked || currentAsset?.asset_type === "video"),
         params: Object.keys(mergedParams).length > 0 ? mergedParams : undefined,
       });
       setPrompt("");
       setAttachedAsset(null);
       setMaskAsset(null);
+      setAnimateLocked(false);
       attachJobStream(job);
       // Refresh thread quickly so user message appears right away
       window.setTimeout(() => {
@@ -694,6 +703,7 @@ export function App() {
         onSelectChat={(id) => {
           setAttachedAsset(null);
           setMaskAsset(null);
+          setAnimateLocked(false);
           void loadThread(id);
         }}
         onCreateChat={() => void handleCreateChat()}
@@ -749,21 +759,24 @@ export function App() {
           onCancelGeneration={() => void handleCancel()}
           onUseOutputAsReference={(asset) => {
             setModality("image");
+            setAnimateLocked(false);
             setAttachedAsset(asset);
             setMaskAsset(null);
             showNotice("info", "Imagen cargada como referencia. Puedes pintar máscara para editar solo una zona.");
           }}
           onAnimateOutputImage={(asset) => {
             setModality("video");
+            setAnimateLocked(true);
             setAttachedAsset(asset);
             setMaskAsset(null);
             showNotice(
               "info",
-              "Imagen cargada para animar con Wan 2.2 (I2V). Describe el movimiento y la cámara.",
+              "Imagen cargada para animar con Wan 2.2 Cine 14B (I2V). Describe el movimiento.",
             );
           }}
           onContinueVideoScene={(asset) => {
             setModality("video");
+            setAnimateLocked(true);
             setAttachedAsset(asset);
             setMaskAsset(null);
             showNotice(
@@ -794,7 +807,7 @@ export function App() {
           prompt={prompt}
           provider={provider}
           modelId={modelId}
-          modality={modality}
+          modality={autoMode ? (animateLocked || attachedAsset?.asset_type === "video" ? "video" : "image") : modality}
           autoMode={autoMode}
           profileId={profileId}
           imageEngine={imageEngine}
@@ -838,6 +851,8 @@ export function App() {
           onRemoveAttachment={() => {
             setAttachedAsset(null);
             setMaskAsset(null);
+            setAnimateLocked(false);
+            if (autoMode) setModality("image");
           }}
           onOpenMaskEditor={() => setShowMaskEditor(true)}
           onClearMask={() => setMaskAsset(null)}

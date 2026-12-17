@@ -179,18 +179,19 @@ export function Composer({
   const isVideoContinuation = isVideo && attachedAsset?.asset_type === "video";
   const activeVideoPreset = videoPresets.find((p) => p.id === qualityPreset);
   const activeVideoFps = activeVideoPreset?.fps ?? (videoEngine === "wan22_a14b_cine" ? 16 : 24);
+  const hasAnyBrainModel = ollamaModels.length > 0 || lmstudioModels.length > 0;
   const canSubmit =
     prompt.trim().length > 0 &&
     !isGenerating &&
     !isUploading &&
-    modelId.length > 0 &&
-    (!isVideo || videoAvailable);
+    (autoMode ? hasAnyBrainModel : modelId.length > 0 && (!isVideo || videoAvailable));
 
   return (
     <div className="border-t border-slate-800/80 bg-[#0d1017] px-4 py-3 sm:px-6">
       <div className="mx-auto max-w-4xl space-y-2.5">
-        {/* Brain + Model + Profile Control Strip */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        {/* Manual Brain + Modality + Engine Strip (hidden in autonomous Auto mode to prevent conflicts) */}
+        {!autoMode && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             {/* Brain Provider Segmented Switch */}
             <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]">
@@ -411,7 +412,7 @@ export function Composer({
               </>
             )}
 
-            {/* Speed / Quality Preset Selector */}
+            {/* Speed / Quality Preset Selector (manual mode) */}
             <div
               className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
               title={isVideo ? "Calidad y duración de video Wan 2.2" : "Velocidad y calidad de muestreo"}
@@ -439,22 +440,21 @@ export function Composer({
               })}
             </div>
 
-            {!autoMode && (
-              <button
-                type="button"
-                onClick={() => setShowAdvanced((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition ${
-                  showAdvanced
-                    ? "border-amber-500/50 bg-amber-500/10 text-amber-200"
-                    : "border-slate-800 bg-[#090b10] text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
-                Parámetros
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition ${
+                showAdvanced
+                  ? "border-amber-500/50 bg-amber-500/10 text-amber-200"
+                  : "border-slate-800 bg-[#090b10] text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              Parámetros
+            </button>
           </div>
         </div>
+        )}
 
         {/* Studio Mode Bar: Clean Auto vs Expandable Manual Controls */}
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -504,10 +504,10 @@ export function Composer({
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                 <span>
                   {isVideoContinuation
-                    ? `Continuación activa · último cuadro bloqueado · ${attachedAsset?.width && attachedAsset?.height ? `${attachedAsset.width}×${attachedAsset.height}` : "misma resolución"} · ${activeVideoFps} fps`
-                    : isVideo
-                      ? `Automático activo · ${activeVideoPreset?.description ?? `Wan 2.2 · ${activeVideoFps} fps · encuadre y movimiento automáticos`}`
-                      : "Automático activo · perfil, encuadre y refinado inteligente (rostro · manos · pies)"}
+                    ? `Continuación autónoma · último cuadro bloqueado · Wan 2.2 Cine 14B (${activeVideoFps} fps)`
+                    : isVideo && attachedAsset
+                      ? `Animación autónoma (I2V) · Wan 2.2 Cine 14B (${activeVideoFps} fps)`
+                      : "Modo autónomo · elige cerebro, motor e imagen/video según tu mandato"}
                 </span>
               </div>
             ) : isVideo ? (
@@ -629,6 +629,31 @@ export function Composer({
                   </button>
                 );
               })}
+            </div>
+          )}
+
+          {autoMode && (
+            <div
+              className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
+              title="Velocidad y calidad de muestreo"
+            >
+              <Gauge className="mx-1.5 h-3 w-3 text-slate-500" />
+              {QUALITY_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={isGenerating}
+                  title={opt.hint}
+                  onClick={() => onQualityPresetChange(opt.id)}
+                  className={`rounded-md px-2 py-0.5 font-medium transition ${
+                    qualityPreset === opt.id
+                      ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/35"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
           )}
         </div>
@@ -949,13 +974,13 @@ export function Composer({
                 ? isVideoContinuation
                   ? "Describe cómo continúa la acción desde el último cuadro del clip... (Enter para continuar)"
                   : attachedAsset
-                    ? "Describe el movimiento, expresión y recorrido de cámara para animar esta imagen... (Enter para animar)"
-                    : wan14bOption?.t2v_via_keyframe && videoEngine === "wan22_a14b_cine"
-                      ? "Describe tu video desde cero (creará fotograma clave rápido + animación Wan 2.2 Cine 14B)... (Enter para generar)"
-                      : "Describe la escena, acción continua y movimiento de cámara para tu video Wan 2.2... (Enter para generar)"
+                    ? "Describe el movimiento y la cámara para animar esta imagen... (Enter para animar)"
+                    : "Describe tu video desde cero... (Enter para generar)"
                 : attachedAsset
-                  ? "Describe exactamente qué corregir, cambiar o transformar en la imagen adjunta... (Enter para ejecutar)"
-                  : "Describe la imagen a crear o arrastra/pega una foto para editar... (Enter para generar)"
+                  ? "Describe qué corregir, editar, transformar o animar en esta imagen... (Enter para ejecutar)"
+                  : autoMode
+                    ? "Escribe qué quieres crear (imagen, persona cuerpo completo o video) o adjunta una foto... (Enter para generar)"
+                    : "Describe la imagen a crear o arrastra/pega una foto para editar... (Enter para generar)"
             }
             className="max-h-36 min-h-[42px] flex-1 resize-none bg-transparent px-1.5 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none"
           />

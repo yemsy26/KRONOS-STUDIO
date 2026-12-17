@@ -47,6 +47,8 @@ class GenerateRequest(BaseModel):
     quality_preset: Literal["fast", "balanced", "quality"] | None = "fast"
     input_asset_id: str | None = None
     mask_asset_id: str | None = None
+    auto_route: bool = False
+    lock_modality: bool = False
     params: GenerateParamsInput | None = None
 
 
@@ -149,9 +151,11 @@ async def start_generation(
             video_engine=payload.video_engine,
             checkpoint_name=payload.checkpoint_name,
             input_asset_id=payload.input_asset_id,
-            mask_asset_id=payload.mask_asset_id if payload.modality == "image" else None,
+            mask_asset_id=payload.mask_asset_id if (payload.modality == "image" or payload.auto_route) else None,
             param_overrides=overrides,
             quality_preset=payload.quality_preset,
+            auto_route=payload.auto_route,
+            lock_modality=payload.lock_modality,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

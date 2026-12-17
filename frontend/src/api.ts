@@ -161,6 +161,8 @@ export const api = {
       quality_preset?: QualityPresetId;
       input_asset_id?: string | null;
       mask_asset_id?: string | null;
+      auto_route?: boolean;
+      lock_modality?: boolean;
       params?: GenerationParamsOverride;
     },
   ) =>

@@ -27,13 +27,27 @@ from backend.image_engine.comfyui_client import ComfyUIClient
 from backend.image_engine.video_utils import extract_last_frame, stitch_video_clips
 from backend.llm.agent_guard import (
     AUTO_PROFILE_ID,
+    analyze_prompt_intent,
     resolve_auto_profile,
+    resolve_autonomous_route,
     resolve_recognizable_concept_hints,
 )
-from backend.llm.base import BaseLLMClient, ImageEngineId, ModalityId, PromptPlan, VideoEngineId
+from backend.llm.base import (
+    BaseLLMClient,
+    ImageEngineId,
+    LLMError,
+    ModalityId,
+    PromptPlan,
+    PromptTranslationError,
+    VideoEngineId,
+)
 from backend.llm.lmstudio_client import LMStudioClient
 from backend.llm.ollama_client import OllamaClient
-from backend.llm.prompt_translator import PromptTranslator, detect_video_aspect
+from backend.llm.prompt_translator import (
+    PromptTranslator,
+    detect_framing_intent,
+    detect_video_aspect,
+)
 
 FOLLOWUP_PREFIXES = (
     "ahora",
@@ -222,13 +236,22 @@ class KronosOrchestrator:
             if requested_profile in (AUTO_PROFILE_ID, "video_wan22")
             else requested_profile
         )
+        intent_kf = analyze_prompt_intent(user_prompt, mode="t2i", has_mask=False)
+        sdxl_ckpts = self.settings.list_local_sdxl_checkpoints()
+        if intent_kf.wants_nude_or_undress and sdxl_ckpts:
+            ckpt = (
+                preferred_checkpoint
+                if preferred_checkpoint and preferred_checkpoint in sdxl_ckpts
+                else sdxl_ckpts[0]
+            )
+            return ("sdxl_checkpoint", ckpt, False, kf_profile)
+
         z_image_ready = bool(self.settings.detect_local_z_image_assets().get("available"))
         if z_image_ready:
             return ("z_image_turbo", self.settings.z_image_turbo_unet, False, kf_profile)
 
         concept_hints = resolve_recognizable_concept_hints(user_prompt)
         fast_loras = self.settings.detect_local_fast_loras()
-        sdxl_ckpts = self.settings.list_local_sdxl_checkpoints()
         flux_ready = (
             self.settings.comfyui_models_root / "unet" / self.settings.flux_kontext_unet
         ).exists()
@@ -296,6 +319,8 @@ class KronosOrchestrator:
         mask_asset_id: str | None = None,
         param_overrides: dict[str, Any] | None = None,
         quality_preset: str | None = None,
+        auto_route: bool = False,
+        lock_modality: bool = False,
         progress_callback: ProgressCallback | None = None,
     ) -> OrchestrationResult:
         """Execute full mutually-exclusive pipeline with stage-by-stage timing & DB logging."""
@@ -303,20 +328,11 @@ class KronosOrchestrator:
         if not chat:
             raise ValueError(f"Chat '{chat_id}' not found.")
 
-        provider: Literal["lmstudio", "ollama"] = brain_provider or chat["brain_provider"]
-        model_id = (brain_model or chat["brain_model"] or "").strip()
-        if not model_id:
-            if provider == "lmstudio":
-                model_id = self.settings.lmstudio_default_model
-            else:
-                raise ValueError("Debes seleccionar un modelo de Ollama antes de generar.")
-        requested_profile = profile_id or chat["profile_id"] or self.settings.default_profile_id
-
         input_asset: dict[str, Any] | None = None
         input_image_path: Path | None = None
         source_scene_prompt: str | None = None
         origin_gen: dict[str, Any] | None = None
-        is_continuation = False
+        input_is_video = False
         if input_asset_id:
             input_asset = self.repo.get_asset(input_asset_id)
             if not input_asset or input_asset["chat_id"] != chat_id:
@@ -328,12 +344,78 @@ class KronosOrchestrator:
             origin_gen = lineage["origin_generation"]
             if lineage["combined_scene_prompt"]:
                 source_scene_prompt = str(lineage["combined_scene_prompt"])
-            if input_asset.get("asset_type") == "video":
-                if modality != "video":
-                    raise ValueError(
-                        "Un clip de video solo puede usarse en modo Video (Continuar escena)."
-                    )
-                is_continuation = True
+            input_is_video = input_asset.get("asset_type") == "video"
+
+        effective_overrides: dict[str, Any] = dict(param_overrides or {})
+        auto_route_reason = ""
+        fallback_brain_model: str | None = None
+        if auto_route:
+            async def _safe_list_models(client: BaseLLMClient) -> list[dict[str, object]]:
+                try:
+                    return [m.model_dump() for m in await client.list_models()]
+                except (LLMError, OSError, TimeoutError, ValueError):
+                    return []
+
+            ollama_models, lms_models = await asyncio.gather(
+                _safe_list_models(self.ollama),
+                _safe_list_models(self.lmstudio),
+            )
+            video_assets_probe = self.settings.detect_local_video_assets()
+            fast_loras_probe = self.settings.detect_local_fast_loras()
+            z_img_probe = self.settings.detect_local_z_image_assets()
+            flux_probe = (
+                self.settings.comfyui_models_root / "unet" / self.settings.flux_kontext_unet
+            ).exists()
+            sdxl_probe = bool(self.settings.list_local_sdxl_checkpoints())
+
+            route = resolve_autonomous_route(
+                user_prompt=user_prompt,
+                has_input_image=(input_image_path is not None and not input_is_video),
+                input_is_video=input_is_video,
+                has_mask=(mask_asset_id is not None),
+                explicit_video_requested=(lock_modality and modality == "video"),
+                ollama_models=ollama_models,
+                lmstudio_models=lms_models,
+                preferred_ollama_model=self.settings.ollama_default_model,
+                z_image_available=bool(z_img_probe.get("available")),
+                flux_available=flux_probe,
+                sdxl_available=sdxl_probe,
+                wan14b_available=bool(video_assets_probe.get("a14b_available")),
+                wan5b_available=bool(video_assets_probe.get("available")),
+                sdxl_dmd2_available=bool(fast_loras_probe.get("sdxl_dmd2_available")),
+                flux_turbo_available=bool(fast_loras_probe.get("flux_turbo_available")),
+                quality_preset=quality_preset or "fast",
+                default_provider=self.settings.default_brain_provider,
+            )
+            modality = route.modality
+            provider = route.brain_provider
+            model_id = route.brain_model or (brain_model or chat["brain_model"] or "").strip()
+            fallback_brain_model = route.fallback_brain_model
+            image_engine = route.image_engine
+            video_engine = route.video_engine
+            requested_profile = AUTO_PROFILE_ID
+            auto_route_reason = route.reason
+            if modality == "image":
+                effective_overrides["use_fast_lora"] = route.use_fast_lora
+                effective_overrides.setdefault("detailer_mode", "auto")
+        else:
+            provider = brain_provider or chat["brain_provider"]
+            model_id = (brain_model or chat["brain_model"] or "").strip()
+            requested_profile = profile_id or chat["profile_id"] or self.settings.default_profile_id
+
+        if not model_id:
+            if provider == "lmstudio":
+                model_id = self.settings.lmstudio_default_model
+            else:
+                raise ValueError("Debes seleccionar un modelo de Ollama antes de generar.")
+
+        is_continuation = False
+        if input_is_video:
+            if modality != "video":
+                raise ValueError(
+                    "Un clip de video solo puede usarse en modo Video (Continuar escena)."
+                )
+            is_continuation = True
 
         is_video = modality == "video"
         effective_video_engine: VideoEngineId = video_engine
@@ -373,7 +455,17 @@ class KronosOrchestrator:
             else:
                 effective_image_engine = "flux_kontext"
 
-        effective_overrides: dict[str, Any] = dict(param_overrides or {})
+        # Protect full-body & unrestricted SDXL anatomy: keep real CFG 5.5 instead of DMD2 CFG 1.2
+        if not is_video and effective_image_engine == "sdxl_checkpoint" and effective_overrides.get("use_fast_lora") is True:
+            _, sdxl_is_full_body = detect_framing_intent(user_prompt)
+            sdxl_intent = analyze_prompt_intent(
+                user_prompt,
+                mode="edit" if input_image_path is not None else "t2i",
+                has_mask=(mask_asset_id is not None),
+            )
+            if sdxl_is_full_body or sdxl_intent.wants_nude_or_undress:
+                effective_overrides["use_fast_lora"] = False
+
         if (
             not is_video
             and effective_overrides.get("use_fast_lora") is True
@@ -609,11 +701,42 @@ class KronosOrchestrator:
             try:
                 llm_client = self.get_llm_client(provider)
 
+                async def translate_with_fallback(**kwargs: Any) -> PromptPlan:
+                    nonlocal model_id, auto_route_reason
+                    try:
+                        return await self.translator.translate(
+                            client=llm_client,
+                            model_id=model_id,
+                            **kwargs,
+                        )
+                    except PromptTranslationError:
+                        if fallback_brain_model and fallback_brain_model != model_id:
+                            model_id = fallback_brain_model
+                            if auto_route_reason:
+                                auto_route_reason = f"{auto_route_reason} (respaldo → {fallback_brain_model})"
+                            return await self.translator.translate(
+                                client=llm_client,
+                                model_id=fallback_brain_model,
+                                **kwargs,
+                            )
+                        raise
+
                 # ── Stage 1: Prepare memory for LLM ───────────────────────
                 self._check_cancelled(gen_id)
-                st1 = await begin_stage("vram_prepare", "Preparando memoria VRAM/RAM para el cerebro LLM...")
+                st1 = await begin_stage(
+                    "vram_prepare",
+                    auto_route_reason or "Preparando memoria VRAM/RAM para el cerebro LLM...",
+                )
                 prep_llm = await self.vram.prepare_for_llm(provider)
-                await end_stage(st1, "vram_prepare", "Memoria lista para inferencia LLM.", details={"owner": prep_llm["owner"]})
+                await end_stage(
+                    st1,
+                    "vram_prepare",
+                    auto_route_reason or "Memoria lista para inferencia LLM.",
+                    details={
+                        "owner": prep_llm["owner"],
+                        **({"auto_route_reason": auto_route_reason} if auto_route_reason else {}),
+                    },
+                )
 
                 # ── Optional Stage 2a–5a: Auto Keyframe T2V -> Cine 14B I2V ─
                 if auto_keyframe_t2v:
@@ -649,9 +772,7 @@ class KronosOrchestrator:
                     }
                     if effective_overrides.get("seed"):
                         kf_overrides["seed"] = effective_overrides["seed"]
-                    keyframe_plan = await self.translator.translate(
-                        client=llm_client,
-                        model_id=model_id,
+                    keyframe_plan = await translate_with_fallback(
                         user_prompt=user_prompt,
                         profile_id=kf_profile,
                         modality="image",
@@ -772,9 +893,7 @@ class KronosOrchestrator:
                         effective_overrides.setdefault("width", ext_w)
                         effective_overrides.setdefault("height", ext_h)
 
-                plan = await self.translator.translate(
-                    client=llm_client,
-                    model_id=model_id,
+                plan = await translate_with_fallback(
                     user_prompt=user_prompt,
                     profile_id=requested_profile,
                     modality=modality,
@@ -1066,6 +1185,10 @@ class KronosOrchestrator:
                     final_params["interpreted_spanish"] = plan.interpreted_spanish
                 if plan.scene_context:
                     final_params["scene_context"] = plan.scene_context
+                if auto_route:
+                    final_params["auto_routed"] = True
+                    if auto_route_reason:
+                        final_params["auto_route_reason"] = auto_route_reason
                 final_params["comfy_prompt_id"] = exec_result.prompt_id
 
                 self.repo.update_generation(

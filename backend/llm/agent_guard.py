@@ -1407,3 +1407,314 @@ def resolve_auto_anatomy_plan(
         anatomy_guards=guards,
         reason=reason,
     )
+
+
+VIDEO_INTENT_CUES: tuple[str, ...] = (
+    "haz un video",
+    "hazme un video",
+    "crea un video",
+    "crear un video",
+    "genera un video",
+    "generar un video",
+    "quiero un video",
+    "un video de",
+    "video de ",
+    "video corto",
+    "clip de video",
+    "un clip de",
+    "anima esta",
+    "animar esta",
+    "anima la imagen",
+    "animar la imagen",
+    "darle movimiento",
+    "ponlo en movimiento",
+    "ponla en movimiento",
+    "en movimiento",
+    "cámara lenta",
+    "camara lenta",
+    "slow motion",
+    "timelapse",
+    "continuar escena",
+    "continua la escena",
+    "continúa la escena",
+    "make a video",
+    "create a video",
+    "generate a video",
+    "animate this",
+    "short video",
+)
+
+STATIC_IMAGE_INTENT_CUES: tuple[str, ...] = (
+    "crea una imagen",
+    "crear una imagen",
+    "genera una imagen",
+    "generar una imagen",
+    "haz una imagen",
+    "una imagen de",
+    "una foto de",
+    "fotografía de",
+    "fotografia de",
+    "retrato de",
+    "ilustración de",
+    "ilustracion de",
+    "crea un logo",
+    "crear un logo",
+    "un logo ",
+    "edita la imagen",
+    "cambia la ropa",
+    "corrige los dedos",
+    "corrige las manos",
+    "corrige el rostro",
+)
+
+UNRESTRICTED_BRAIN_CUES: tuple[str, ...] = (
+    *UNDRESS_OR_NUDE_CUES,
+    "erótic",
+    "erotic",
+    "sensual",
+    "lencería",
+    "lenceria",
+    "topless",
+    "asesino",
+    "sangre",
+    "sangriento",
+    "gore",
+    "terror",
+    "slasher",
+    "violent",
+)
+
+LLM_REFUSAL_CUES: tuple[str, ...] = (
+    "i cannot",
+    "i can't",
+    "i am unable",
+    "i'm unable",
+    "i'm sorry, i",
+    "i apologize, i",
+    "cannot fulfill",
+    "cannot generate",
+    "cannot create",
+    "cannot assist",
+    "explicit content",
+    "inappropriate content",
+    "nsfw content",
+    "no puedo generar",
+    "no puedo crear",
+    "lo siento, no puedo",
+)
+
+
+def detect_llm_refusal(text: str) -> bool:
+    """Return True when an LLM response looks like a policy refusal instead of visual prose."""
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    return any(cue in low for cue in LLM_REFUSAL_CUES)
+
+
+class AutonomousRouteDecision(BaseModel):
+    """Conflict-free specialist routing decision computed in autonomous `Auto` mode."""
+
+    modality: Literal["image", "video"]
+    brain_provider: Literal["lmstudio", "ollama"]
+    brain_model: str
+    fallback_brain_model: str | None = None
+    image_engine: Literal["z_image_turbo", "flux_kontext", "sdxl_checkpoint"]
+    video_engine: Literal["wan22_ti2v_5b", "wan22_a14b_cine"]
+    profile_id: str
+    use_fast_lora: bool = False
+    wants_unrestricted: bool = False
+    reason: str
+
+
+def _pick_specialist_brain(
+    models: list[dict[str, object]],
+    *,
+    preferred_model: str,
+    needs_vision: bool,
+    wants_unrestricted: bool,
+) -> tuple[str, str | None]:
+    """Select primary + optional fallback model IDs from available provider models."""
+    if not models:
+        return "", None
+
+    abliterated = next(
+        (
+            str(m["id"])
+            for m in models
+            if any(k in str(m.get("id") or "").lower() for k in ("abliterated", "uncensored"))
+        ),
+        None,
+    )
+    preferred_meta = next((m for m in models if str(m.get("id")) == preferred_model), None)
+    vision_models = [m for m in models if bool(m.get("supports_vision"))]
+    vision_models.sort(key=lambda m: int(m.get("size_bytes") or 0), reverse=True)
+    best_vision = (
+        str(preferred_meta["id"])
+        if preferred_meta is not None and bool(preferred_meta.get("supports_vision"))
+        else (str(vision_models[0]["id"]) if vision_models else None)
+    )
+    general_fallback = best_vision or str(models[0]["id"])
+
+    if wants_unrestricted and not needs_vision and abliterated:
+        return abliterated, (best_vision if best_vision != abliterated else None)
+
+    if needs_vision and best_vision:
+        fb = abliterated if abliterated and abliterated != best_vision else None
+        return best_vision, fb
+
+    if wants_unrestricted and abliterated:
+        return abliterated, (best_vision if best_vision != abliterated else None)
+
+    fb = abliterated if abliterated and abliterated != general_fallback else None
+    return general_fallback, fb
+
+
+def resolve_autonomous_route(
+    *,
+    user_prompt: str,
+    has_input_image: bool,
+    input_is_video: bool,
+    has_mask: bool,
+    explicit_video_requested: bool,
+    ollama_models: list[dict[str, object]],
+    lmstudio_models: list[dict[str, object]],
+    preferred_ollama_model: str,
+    z_image_available: bool,
+    flux_available: bool,
+    sdxl_available: bool,
+    wan14b_available: bool,
+    wan5b_available: bool,
+    sdxl_dmd2_available: bool = False,
+    flux_turbo_available: bool = False,
+    quality_preset: str = "fast",
+    default_provider: Literal["lmstudio", "ollama"] = "ollama",
+) -> AutonomousRouteDecision:
+    """Autonomously pick modality, LLM/VLM brain, and render engine with zero conflicts."""
+    normalized, _ = normalize_user_prompt(user_prompt)
+    low = normalized.lower()
+    intent = analyze_prompt_intent(
+        normalized,
+        mode="edit" if has_input_image else "t2i",
+        has_mask=has_mask,
+    )
+
+    video_ready = wan14b_available or wan5b_available
+    wants_video_by_text = (
+        video_ready
+        and any(cue in low for cue in VIDEO_INTENT_CUES)
+        and not any(cue in low for cue in STATIC_IMAGE_INTENT_CUES)
+    )
+    if input_is_video:
+        modality: Literal["image", "video"] = "video"
+    elif has_mask:
+        modality = "image"
+    elif (explicit_video_requested and video_ready) or wants_video_by_text:
+        modality = "video"
+    else:
+        modality = "image"
+
+    wants_nude = intent.wants_nude_or_undress
+    wants_unrestricted = wants_nude or any(cue in low for cue in UNRESTRICTED_BRAIN_CUES)
+
+    # Pick available local LLM provider (never land on an empty provider)
+    if default_provider == "ollama":
+        provider: Literal["lmstudio", "ollama"] = "ollama" if ollama_models else "lmstudio"
+    else:
+        provider = "lmstudio" if lmstudio_models else "ollama"
+    active_models = ollama_models if provider == "ollama" else lmstudio_models
+
+    needs_vision = has_input_image or input_is_video
+    brain_model, fallback_brain = _pick_specialist_brain(
+        active_models,
+        preferred_model=preferred_ollama_model if provider == "ollama" else "",
+        needs_vision=needs_vision,
+        wants_unrestricted=wants_unrestricted,
+    )
+
+    resolved_profile = (
+        "video_wan22"
+        if modality == "video"
+        else resolve_auto_profile(
+            normalized,
+            has_input_image=has_input_image,
+            has_mask=has_mask,
+        )
+    )
+    video_engine: Literal["wan22_ti2v_5b", "wan22_a14b_cine"] = (
+        "wan22_a14b_cine" if wan14b_available else "wan22_ti2v_5b"
+    )
+
+    image_engine: Literal["z_image_turbo", "flux_kontext", "sdxl_checkpoint"]
+    use_fast_lora = False
+
+    if modality == "video":
+        # Keyframe engine hint for T2V-via-keyframe when no starting image is attached
+        if wants_nude and sdxl_available:
+            image_engine = "sdxl_checkpoint"
+        elif z_image_available:
+            image_engine = "z_image_turbo"
+        elif flux_available:
+            image_engine = "flux_kontext"
+        else:
+            image_engine = "sdxl_checkpoint"
+        if input_is_video:
+            reason = f"Auto: Continuación Wan 2.2 Cine 14B + {brain_model}"
+        elif has_input_image:
+            reason = f"Auto: Animación I2V Wan 2.2 Cine 14B + {brain_model}"
+        else:
+            kf_name = (
+                "SDXL"
+                if image_engine == "sdxl_checkpoint"
+                else ("Z-Image-Turbo" if image_engine == "z_image_turbo" else "FLUX.1 Kontext")
+            )
+            reason = f"Auto: Video desde cero ({kf_name} → Wan 2.2 Cine 14B) + {brain_model}"
+    elif has_mask:
+        image_engine = "sdxl_checkpoint" if sdxl_available else "flux_kontext"
+        reason = f"Auto: SDXL Inpainting local (máscara bloqueada) + {brain_model}"
+    elif has_input_image:
+        if wants_nude and sdxl_available:
+            image_engine = "sdxl_checkpoint"
+            reason = f"Auto: SDXL Img2Img (edición anatómica CFG 5.5) + {brain_model}"
+        elif resolved_profile == "enhance_fix" and sdxl_available:
+            image_engine = "sdxl_checkpoint"
+            reason = f"Auto: SDXL Detailer quirúrgico + {brain_model}"
+        elif flux_available:
+            image_engine = "flux_kontext"
+            use_fast_lora = quality_preset == "fast" and flux_turbo_available
+            reason = f"Auto: FLUX.1 Kontext (edición guiada ReferenceLatent) + {brain_model}"
+        else:
+            image_engine = "sdxl_checkpoint"
+            reason = f"Auto: SDXL Img2Img + {brain_model}"
+    else:
+        # T2I from scratch: match specialist engine to prompt domain with zero conflict
+        if wants_nude and sdxl_available:
+            image_engine = "sdxl_checkpoint"
+            # Always keep real CFG 5.5 (no DMD2 CFG 1.2) so leg/anatomy negative guards work cleanly
+            use_fast_lora = False
+            reason = f"Auto: SDXL (CFG 5.5 · anatomía realista sin restricciones) + {brain_model}"
+        elif z_image_available:
+            image_engine = "z_image_turbo"
+            use_fast_lora = False
+            reason = f"Auto: Z-Image-Turbo (6B Qwen3-4B · 8p) + {brain_model}"
+        elif flux_available:
+            image_engine = "flux_kontext"
+            use_fast_lora = quality_preset == "fast" and flux_turbo_available
+            reason = f"Auto: FLUX.1 Kontext Dev + {brain_model}"
+        else:
+            image_engine = "sdxl_checkpoint"
+            use_fast_lora = quality_preset == "fast" and sdxl_dmd2_available
+            reason = f"Auto: SDXL + {brain_model}"
+
+    return AutonomousRouteDecision(
+        modality=modality,
+        brain_provider=provider,
+        brain_model=brain_model,
+        fallback_brain_model=fallback_brain,
+        image_engine=image_engine,
+        video_engine=video_engine,
+        profile_id=resolved_profile,
+        use_fast_lora=use_fast_lora,
+        wants_unrestricted=wants_unrestricted,
+        reason=reason,
+    )
