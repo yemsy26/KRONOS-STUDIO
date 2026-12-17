@@ -17,6 +17,7 @@ export interface VideoEngineOption {
   missing_files: string[];
   supports_t2v: boolean;
   supports_i2v: boolean;
+  t2v_via_keyframe?: boolean;
 }
 
 export interface VideoPreset {
@@ -156,6 +157,7 @@ export interface ModelsResponse {
   defaults: {
     brain_provider: BrainProvider;
     lmstudio_model: string;
+    ollama_model?: string;
     profile_id: string;
     context_length: number;
   };

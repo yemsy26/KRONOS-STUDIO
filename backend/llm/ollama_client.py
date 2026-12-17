@@ -130,6 +130,14 @@ class OllamaClient(BaseLLMClient):
         except httpx.HTTPError as exc:
             raise LLMError(f"Unable to query Ollama at {self.base_url}: {exc}") from exc
 
+    def _effective_context_limit(self, context_length: int | None = None) -> int:
+        configured_cap = (
+            self.settings.ollama_context_length
+            if self.settings.ollama_context_length is not None
+            else self.settings.lmstudio_context_length
+        )
+        return min(context_length or configured_cap, configured_cap)
+
     async def ensure_model_loaded(
         self, model_id: str, *, context_length: int | None = None
     ) -> dict[str, Any]:
@@ -140,10 +148,7 @@ class OllamaClient(BaseLLMClient):
             raise LLMError(
                 f"Ollama model '{model_id}' is not installed. Available models: {available}"
             )
-        target_ctx = min(
-            context_length or self.settings.lmstudio_context_length,
-            self.settings.lmstudio_context_length,
-        )
+        target_ctx = self._effective_context_limit(context_length)
         return {"model_id": model_id, "context_length": target_ctx}
 
     async def chat(
@@ -186,6 +191,7 @@ class OllamaClient(BaseLLMClient):
         }
         if json_mode:
             payload["format"] = "json"
+            payload["think"] = False
 
         timeout = httpx.Timeout(
             connect=10.0,
@@ -230,10 +236,7 @@ class OllamaClient(BaseLLMClient):
         """Run a ~0.6s dedicated Spanish spell-check keeping the model warm for `chat()`."""
         t0 = time.perf_counter()
         # Match chat()'s exact num_ctx so Ollama reuses the warm loaded model with zero reload!
-        target_ctx = min(
-            context_length or self.settings.lmstudio_context_length,
-            self.settings.lmstudio_context_length,
-        )
+        target_ctx = self._effective_context_limit(context_length)
         payload: dict[str, Any] = {
             "model": model_id,
             "messages": [

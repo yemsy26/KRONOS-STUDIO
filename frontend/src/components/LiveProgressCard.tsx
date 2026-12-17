@@ -3,12 +3,21 @@ import { useEffect, useState } from "react";
 import { formatChrono, formatDuration } from "../api";
 import type { PipelineProgressEvent } from "../types";
 
-const STAGE_ORDER: Array<{ id: string; label: string }> = [
+const BASE_STAGE_ORDER: Array<{ id: string; label: string }> = [
   { id: "vram_prepare", label: "Preparar memoria" },
   { id: "llm_plan", label: "Cerebro LLM / VLM" },
   { id: "vram_release_llm", label: "Descargar LLM" },
   { id: "comfy_boot", label: "Motor ComfyUI" },
   { id: "comfy_execute", label: "Render GPU" },
+  { id: "post_cleanup", label: "Liberar GPU" },
+];
+
+const KEYFRAME_STAGE_ORDER: Array<{ id: string; label: string }> = [
+  { id: "vram_prepare", label: "Preparar memoria" },
+  { id: "keyframe_plan", label: "Plan fotograma" },
+  { id: "keyframe_execute", label: "Fotograma clave" },
+  { id: "llm_plan", label: "VLM Movimiento" },
+  { id: "comfy_execute", label: "Wan Cine 14B" },
   { id: "post_cleanup", label: "Liberar GPU" },
 ];
 
@@ -47,6 +56,11 @@ export function LiveProgressCard({
       durationMs: ev.status === "completed" || ev.status === "skipped" ? ev.stage_elapsed_ms : null,
     });
   }
+
+  const hasKeyframeStage = events.some(
+    (e) => e.stage === "keyframe_plan" || e.stage === "keyframe_execute",
+  );
+  const stageOrder = hasKeyframeStage ? KEYFRAME_STAGE_ORDER : BASE_STAGE_ORDER;
 
   // Latest KSampler step progress if present
   const stepEvent = [...events].reverse().find((e) => e.step !== null && e.total_steps !== null);
@@ -114,7 +128,7 @@ export function LiveProgressCard({
 
       {/* 6-Stage Stepper */}
       <div className="mt-3.5 grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-6">
-        {STAGE_ORDER.map((st) => {
+        {stageOrder.map((st) => {
           const info = stageState.get(st.id);
           const status = info?.status ?? "pending";
           return (

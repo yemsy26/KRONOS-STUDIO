@@ -276,7 +276,9 @@ async def test_ollama_chat_forces_keep_alive_zero_and_ctx_limit(
 
     monkeypatch.setattr(httpx, "AsyncClient", patched_client)
 
-    client = OllamaClient(Settings(ollama_base_url="http://mock-ollama", lmstudio_context_length=8192))
+    client = OllamaClient(
+        Settings(_env_file=None, ollama_base_url="http://mock-ollama", lmstudio_context_length=8192)
+    )
     resp = await client.chat(
         model_id="qwen2.5vl:7b",
         messages=[ChatMessageInput(role="user", content="Hola")],

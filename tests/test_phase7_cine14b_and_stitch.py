@@ -7,11 +7,14 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
 from backend.api.deps import AppContainer
 from backend.config import Settings
+from backend.core.orchestrator import KronosOrchestrator
 from backend.core.profiles import get_video_recipe, list_video_presets
 from backend.core.vram_manager import (
     GpuTelemetry,
@@ -37,6 +40,7 @@ from backend.llm import (
     LLMHealthStatus,
     LLMModelInfo,
     LLMResponse,
+    OllamaClient,
     PromptPlan,
     PromptTranslator,
 )
@@ -452,3 +456,371 @@ def test_stitch_video_clips_and_api_endpoint(tmp_path: Path) -> None:
         # Single-clip (no parent video) returns 422
         bad = tc.post(f"/api/chats/{chat['id']}/videos/{a1['id']}/stitch")
         assert bad.status_code == 422
+
+
+async def test_auto_keyframe_t2v_cine14b_pipeline_and_vlm_grounding(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    for sub in ("diffusion_models", "loras", "text_encoders", "vae", "checkpoints", "unet"):
+        (models_dir / sub).mkdir(parents=True, exist_ok=True)
+    settings = Settings(
+        kronos_data_dir=tmp_path / "data",
+        comfyui_models_root=models_dir,
+        sdxl_default_checkpoint="photoreal.safetensors",
+    )
+    settings.ensure_data_dirs()
+    # Install Wan 2.2 Cine 14B I2V (no 5B, no native T2V-14B) + SDXL+DMD2 + FLUX+Turbo
+    for rel in (
+        f"diffusion_models/{settings.wan_a14b_i2v_high}",
+        f"diffusion_models/{settings.wan_a14b_i2v_low}",
+        f"loras/{settings.wan_a14b_i2v_lora_high}",
+        f"loras/{settings.wan_a14b_i2v_lora_low}",
+        f"text_encoders/{settings.wan_text_encoder}",
+        f"vae/{settings.wan_21_vae}",
+        "checkpoints/photoreal.safetensors",
+        f"loras/{settings.sdxl_fast_lora}",
+        f"unet/{settings.flux_kontext_unet}",
+        f"loras/{settings.flux_turbo_lora}",
+    ):
+        (models_dir / rel).write_bytes(b"mock")
+
+    db = Database(settings.db_path)
+    db.initialize()
+    repo = KronosRepository(db)
+    chat = repo.create_chat(
+        title="Auto Keyframe T2V",
+        brain_provider="ollama",
+        brain_model="qwen3-vl:8b",
+        profile_id="auto",
+    )
+
+    class SequenceVLM(BaseLLMClient):
+        provider = "ollama"
+
+        def __init__(self, responses: list[str]) -> None:
+            self._responses = list(responses)
+            self.seen_images: list[Path | None] = []
+
+        async def health(self) -> LLMHealthStatus:
+            return LLMHealthStatus(
+                provider="ollama",
+                online=True,
+                base_url="http://127.0.0.1:11434",
+                loaded_models=[],
+                available_models_count=1,
+            )
+
+        async def list_models(self) -> list[LLMModelInfo]:
+            return [
+                LLMModelInfo(
+                    id="qwen3-vl:8b",
+                    provider="ollama",
+                    display_name="qwen3-vl:8b",
+                    supports_vision=True,
+                )
+            ]
+
+        async def ensure_model_loaded(
+            self, model_id: str, *, context_length: int | None = None
+        ) -> dict[str, object]:
+            return {"model_id": model_id}
+
+        async def chat(
+            self,
+            *,
+            model_id: str,
+            messages: list[ChatMessageInput],
+            temperature: float = 0.35,
+            max_tokens: int = 2048,
+            context_length: int | None = None,
+            json_mode: bool = False,
+        ) -> LLMResponse:
+            self.seen_images.append(messages[-1].image_path)
+            return LLMResponse(
+                provider="ollama",
+                model=model_id,
+                content=self._responses.pop(0),
+                duration_ms=15,
+                context_length=4096,
+            )
+
+        async def unload_all(self) -> bool:
+            return True
+
+    class HybridSpyEngine(DummyEngine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[tuple[PromptPlan, Path | None]] = []
+
+        async def execute(
+            self,
+            *,
+            plan: PromptPlan,
+            generation_id: str,
+            output_dir: Path,
+            input_image_path: Path | None = None,
+            mask_image_path: Path | None = None,
+            progress_callback: ProgressCallback | None = None,
+        ) -> MediaExecutionResult:
+            self.calls.append((plan, input_image_path))
+            output_dir.mkdir(parents=True, exist_ok=True)
+            if plan.modality == "image":
+                out_png = output_dir / f"{generation_id}.png"
+                Image.new("RGB", (plan.params.width, plan.params.height), (120, 95, 70)).save(out_png)
+                raw = out_png.read_bytes()
+                return MediaExecutionResult(
+                    modality="image",
+                    mode="t2i",
+                    engine_name="comfyui_sdxl" if plan.image_engine == "sdxl_checkpoint" else "comfyui_flux_kontext",
+                    checkpoint_name=plan.checkpoint_name,
+                    output_path=out_png,
+                    relative_path=f"outputs/{out_png.name}",
+                    mime_type="image/png",
+                    width=plan.params.width,
+                    height=plan.params.height,
+                    size_bytes=len(raw),
+                    sha256=hashlib.sha256(raw).hexdigest(),
+                    prompt_id="kf-001",
+                    duration_ms=200,
+                )
+            return await super().execute(
+                plan=plan,
+                generation_id=generation_id,
+                output_dir=output_dir,
+                input_image_path=input_image_path,
+                mask_image_path=mask_image_path,
+                progress_callback=progress_callback,
+            )
+
+    class TrackingVRAM(DummyVRAM):
+        def __init__(self, cfg: Settings) -> None:
+            super().__init__(cfg)
+            self.comfy_releases: list[bool] = []
+
+        async def release_comfyui(self, *, free_memory: bool = True) -> MemoryReleaseResult:
+            self.comfy_releases.append(free_memory)
+            return await super().release_comfyui(free_memory=free_memory)
+
+    vlm = SequenceVLM(
+        [
+            # 1a. Keyframe T2I plan for realistic workshop portrait -> chooses SDXL DMD2
+            (
+                '{"positive_prompt": "Candid editorial DSLR photograph of an older craftsman sitting at a wooden workbench illuminated by warm golden window light.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Generando fotograma clave.", "reasoning": "Realismo cálido."}'
+            ),
+            # 1b. Wan 2.2 Cine 14B I2V motion plan grounded on generated keyframe (with vision!)
+            (
+                '{"scene_context": "Older craftsman seated at wooden workbench in warm golden light.", '
+                '"positive_prompt": "The craftsman gently turns his head toward the window while warm dust motes drift slowly across the golden sunlight beam.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Subtle head turn and drifting dust.", '
+                '"assistant_reply": "Video generado desde cero con Wan 2.2 Cine 14B.", "reasoning": "Keyframe + I2V."}'
+            ),
+            # 2a. Keyframe T2I plan for Hulk (recognizable concept -> FLUX Turbo!)
+            (
+                '{"positive_prompt": "Massive towering green-skinned muscular Hulk standing in heavy night rain on a neon city street, torn purple shorts, cinematic live-action lighting.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Generando fotograma clave.", "reasoning": "Concepto Hulk."}'
+            ),
+            # 2b. Wan 2.2 Cine 14B I2V motion plan
+            (
+                '{"scene_context": "Massive green Hulk standing in night rain on a city street.", '
+                '"positive_prompt": "Heavy rain streams down the massive green Hulk shoulders as he inhales deeply and clenches his fists under flickering street lamps.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Rain streams and breathing motion.", '
+                '"assistant_reply": "Video Cine 14B listo.", "reasoning": "Auto-upgrade 5B->14B."}'
+            ),
+        ]
+    )
+    vram = TrackingVRAM(settings)
+    engine = HybridSpyEngine()
+    orch = KronosOrchestrator(
+        settings=settings,
+        repository=repo,
+        vram_manager=vram,
+        ollama_client=vlm,
+        lmstudio_client=vlm,
+        image_engine=engine,
+    )
+
+    # 1. Realistic T2V on Wan 2.2 Cine 14B -> SDXL DMD2 fast keyframe -> VLM vision -> Cine 14B I2V
+    res1 = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="retrato fotográfico de un hombre mayor en un taller con luz cálida",
+        brain_provider="ollama",
+        brain_model="qwen3-vl:8b",
+        profile_id="auto",
+        modality="video",
+        video_engine="wan22_a14b_cine",
+        quality_preset="fast",
+    )
+    assert len(engine.calls) == 2
+    kf_plan, kf_in = engine.calls[0]
+    vid_plan, vid_in = engine.calls[1]
+    assert kf_plan.modality == "image"
+    assert kf_plan.image_engine == "sdxl_checkpoint"
+    assert kf_plan.params.use_fast_lora is True
+    assert kf_plan.params.steps == 6
+    assert kf_in is None
+    assert vid_plan.modality == "video"
+    assert vid_plan.video_engine == "wan22_a14b_cine"
+    assert vid_plan.video_mode == "i2v"
+    assert vid_in is not None and vid_in.exists()
+    # VLM saw None on keyframe T2I planning, then SAW the real keyframe PNG on motion planning!
+    assert vlm.seen_images[0] is None
+    assert vlm.seen_images[1] == vid_in
+    # ComfyUI VRAM+RAM was explicitly flushed (free_memory=True) both after keyframe and after video!
+    assert vram.comfy_releases == [True, True]
+    assert res1.generation["params"]["auto_keyframe_t2v"] is True
+    assert res1.generation["params"]["video_mode"] == "t2v_keyframe"
+    assert res1.generation["params"]["keyframe_engine"] == "sdxl_checkpoint"
+    assert res1.generation["params"]["keyframe_asset_id"]
+
+    # 2. Recognizable superhero concept (Hulk) on Cine 14B T2V chooses FLUX Turbo keyframe (8p)
+    res2 = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="Hulk el hombre increíble bajo la lluvia nocturna",
+        brain_provider="ollama",
+        brain_model="qwen3-vl:8b",
+        profile_id="auto",
+        modality="video",
+        video_engine="wan22_a14b_cine",
+        quality_preset="fast",
+    )
+    assert len(engine.calls) == 4
+    kf_plan2, _ = engine.calls[2]
+    vid_plan2, vid_in2 = engine.calls[3]
+    assert kf_plan2.image_engine == "flux_kontext"
+    assert kf_plan2.params.use_fast_lora is True
+    assert kf_plan2.params.steps == 8
+    assert vid_plan2.video_engine == "wan22_a14b_cine"
+    assert vid_in2 is not None and vid_in2.exists()
+    assert res2.generation["params"]["video_engine"] == "wan22_a14b_cine"
+    assert res2.generation["params"]["video_mode"] == "t2v_keyframe"
+
+
+async def test_ollama_context_cap_think_false_and_smart_system_defaults(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json as _json
+
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "qwen3-vl:8b",
+                            "size": 5_000_000_000,
+                            "digest": "vlm1",
+                            "details": {"family": "qwen3vl", "parameter_size": "8B"},
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": []})
+        if request.url.path == "/api/show":
+            return httpx.Response(200, json={"capabilities": ["completion", "vision", "thinking"]})
+        if request.url.path == "/api/chat":
+            captured_payloads.append(_json.loads(request.content.decode("utf-8")))
+            return httpx.Response(
+                200,
+                json={"message": {"role": "assistant", "content": '{"positive_prompt": "ok"}'}},
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = transport
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", patched_client)
+
+    ollama_client = OllamaClient(
+        Settings(
+            ollama_base_url="http://mock-ollama",
+            lmstudio_context_length=8192,
+            ollama_context_length=4096,
+        )
+    )
+    await ollama_client.chat(
+        model_id="qwen3-vl:8b",
+        messages=[ChatMessageInput(role="user", content="Hola")],
+        context_length=8192,
+        json_mode=True,
+    )
+    assert captured_payloads[0]["options"]["num_ctx"] == 4096
+    assert captured_payloads[0]["think"] is False
+    assert captured_payloads[0]["keep_alive"] == 0
+
+    # Verify /api/system/models falls back to ollama + qwen3-vl:8b when LM Studio has 0 models,
+    # and /api/system/profiles exposes supports_t2v=True + t2v_via_keyframe=True on Cine 14B.
+    models_dir = tmp_path / "models"
+    for sub in ("diffusion_models", "loras", "text_encoders", "vae", "unet"):
+        (models_dir / sub).mkdir(parents=True, exist_ok=True)
+    cfg = Settings(
+        kronos_data_dir=tmp_path / "data",
+        comfyui_models_root=models_dir,
+        default_brain_provider="lmstudio",
+        ollama_default_model="qwen3-vl:8b",
+    )
+    cfg.ensure_data_dirs()
+    for rel in (
+        f"diffusion_models/{cfg.wan_a14b_i2v_high}",
+        f"diffusion_models/{cfg.wan_a14b_i2v_low}",
+        f"loras/{cfg.wan_a14b_i2v_lora_high}",
+        f"loras/{cfg.wan_a14b_i2v_lora_low}",
+        f"text_encoders/{cfg.wan_text_encoder}",
+        f"vae/{cfg.wan_21_vae}",
+        f"unet/{cfg.flux_kontext_unet}",
+    ):
+        (models_dir / rel).write_bytes(b"m")
+
+    class EmptyLMS(DummyLLM):
+        provider = "lmstudio"
+
+        async def list_models(self) -> list[LLMModelInfo]:
+            return []
+
+    class ReadyOllama(DummyLLM):
+        async def list_models(self) -> list[LLMModelInfo]:
+            return [
+                LLMModelInfo(
+                    id="qwen3-vl:8b",
+                    provider="ollama",
+                    display_name="qwen3-vl:8b",
+                    supports_vision=True,
+                )
+            ]
+
+    db = Database(cfg.db_path)
+    db.initialize()
+    container = AppContainer(
+        settings=cfg,
+        db=db,
+        repo=KronosRepository(db),
+        vram=DummyVRAM(cfg),
+        ollama=ReadyOllama("{}"),
+        lmstudio=EmptyLMS("{}"),
+        image_engine=DummyEngine(),
+    )
+    app = create_app(container=container)
+    with TestClient(app) as tc:
+        m_resp = tc.get("/api/system/models")
+        assert m_resp.status_code == 200
+        defaults = m_resp.json()["defaults"]
+        assert defaults["brain_provider"] == "ollama"
+        assert defaults["ollama_model"] == "qwen3-vl:8b"
+
+        p_resp = tc.get("/api/system/profiles")
+        assert p_resp.status_code == 200
+        cine = next(e for e in p_resp.json()["video_engines"] if e["id"] == "wan22_a14b_cine")
+        assert cine["available"] is True
+        assert cine["supports_i2v"] is True
+        assert cine["supports_t2v"] is True
+        assert cine["t2v_via_keyframe"] is True

@@ -28,10 +28,12 @@ import { LiveProgressCard } from "./LiveProgressCard";
 
 const STAGE_LABELS: Record<string, string> = {
   vram_prepare: "Preparar VRAM",
+  keyframe_plan: "Plan Fotograma",
+  keyframe_execute: "Fotograma Clave",
   llm_plan: "Cerebro LLM/VLM",
   vram_release_llm: "Descarga LLM",
   comfy_boot: "ComfyUI Boot",
-  comfy_execute: "FLUX.1 Kontext",
+  comfy_execute: "Render GPU",
   post_cleanup: "Limpieza GPU",
 };
 
@@ -335,9 +337,11 @@ function AssistantGenerationCard({
     ? `Escena Unida${stitchedClipCount ? ` (${stitchedClipCount} clips)` : ""}`
     : isContinuation
       ? "Continuación"
-      : gen?.params?.video_mode === "i2v"
-        ? "I2V"
-        : "T2V";
+      : gen?.params?.video_mode === "t2v_keyframe" || gen?.params?.auto_keyframe_t2v
+        ? "T2V · Keyframe"
+        : gen?.params?.video_mode === "i2v"
+          ? "I2V"
+          : "T2V";
   const videoFrames = typeof gen?.params?.frames === "number" ? gen.params.frames : null;
   const videoFps = typeof gen?.params?.fps === "number" ? gen.params.fps : null;
   const videoShift = typeof gen?.params?.shift === "number" ? gen.params.shift : null;

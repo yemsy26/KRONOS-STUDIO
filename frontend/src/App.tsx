@@ -133,7 +133,7 @@ export function App() {
   const [detailerCaps, setDetailerCaps] = useState<DetailerCapabilities | null>(null);
 
   // Composer state synced to active chat + persisted studio preferences
-  const [provider, setProvider] = useState<BrainProvider>("lmstudio");
+  const [provider, setProvider] = useState<BrainProvider>("ollama");
   const [modelId, setModelId] = useState("");
   const [modality, setModality] = useState<ModalityId>(readStoredModality);
   const [autoMode, setAutoMode] = useState<boolean>(readStoredAutoMode);
@@ -200,10 +200,13 @@ export function App() {
     setDetailerCaps(profData.detailer);
     const anyVideoAvailable = profData.videoEngines.some((e) => e.available);
     const cineInfo = profData.videoEngines.find((e) => e.id === "wan22_a14b_cine");
+    const wan5bInfo = profData.videoEngines.find((e) => e.id === "wan22_ti2v_5b");
     if (!anyVideoAvailable) {
       setModality("image");
     } else if (cineInfo && !cineInfo.available) {
       setVideoEngine("wan22_ti2v_5b");
+    } else if (wan5bInfo && !wan5bInfo.available && cineInfo?.available) {
+      setVideoEngine("wan22_a14b_cine");
     }
     const sdxlInfo = profData.imageEngines.find((e) => e.id === "sdxl_checkpoint");
     if (sdxlInfo && !sdxlInfo.available) {
@@ -300,11 +303,14 @@ export function App() {
         if (existingChats.length > 0) {
           await loadThread(existingChats[0].id);
         } else {
+          const defaultProvider = models.defaults.brain_provider;
           const defaultModel =
-            models.lmstudio[0]?.id ?? models.defaults.lmstudio_model ?? "";
+            defaultProvider === "ollama"
+              ? models.defaults.ollama_model || models.ollama[0]?.id || ""
+              : models.lmstudio[0]?.id || models.defaults.lmstudio_model || "";
           const created = await api.createChat({
             title: "Estudio principal",
-            brain_provider: models.defaults.brain_provider,
+            brain_provider: defaultProvider,
             brain_model: defaultModel,
             profile_id: "auto",
           });
@@ -367,11 +373,55 @@ export function App() {
     return () => window.clearTimeout(id);
   }, [loadChats, searchQuery]);
 
+  // Auto-heal stale/deleted provider or model (e.g. after removing LM Studio or old Ollama models)
+  useEffect(() => {
+    if (!modelsData) return;
+    const currentList = provider === "lmstudio" ? modelsData.lmstudio : modelsData.ollama;
+    const fallbackProvider: BrainProvider = provider === "lmstudio" ? "ollama" : "lmstudio";
+    const fallbackList = fallbackProvider === "lmstudio" ? modelsData.lmstudio : modelsData.ollama;
+
+    if (currentList.length === 0 && fallbackList.length > 0) {
+      const nextModel =
+        fallbackProvider === "ollama"
+          ? (fallbackList.find((m) => m.id === modelsData.defaults.ollama_model)?.id ??
+            fallbackList.find((m) => m.supports_vision)?.id ??
+            fallbackList[0].id)
+          : fallbackList[0].id;
+      setProvider(fallbackProvider);
+      setModelId(nextModel);
+      if (activeChatId) {
+        void api
+          .updateChat(activeChatId, { brain_provider: fallbackProvider, brain_model: nextModel })
+          .catch(() => undefined);
+      }
+      return;
+    }
+
+    if (currentList.length > 0 && (!modelId || !currentList.some((m) => m.id === modelId))) {
+      const nextModel =
+        provider === "ollama"
+          ? (currentList.find((m) => m.id === modelsData.defaults.ollama_model)?.id ??
+            currentList.find((m) => m.supports_vision)?.id ??
+            currentList[0].id)
+          : currentList[0].id;
+      setModelId(nextModel);
+      if (activeChatId) {
+        void api.updateChat(activeChatId, { brain_model: nextModel }).catch(() => undefined);
+      }
+    }
+  }, [modelsData, provider, modelId, activeChatId]);
+
   // Ensure selected model stays valid when switching provider
   const handleProviderChange = async (nextProvider: BrainProvider) => {
     setProvider(nextProvider);
     const list = nextProvider === "lmstudio" ? modelsData?.lmstudio ?? [] : modelsData?.ollama ?? [];
-    const nextModel = list[0]?.id ?? "";
+    const nextModel =
+      nextProvider === "ollama"
+        ? (list.find((m) => m.id === modelsData?.defaults.ollama_model)?.id ??
+          list.find((m) => m.supports_vision)?.id ??
+          list[0]?.id ??
+          "")
+        : list[0]?.id ?? "";
     setModelId(nextModel);
     if (activeChatId) {
       await api.updateChat(activeChatId, {
@@ -414,7 +464,13 @@ export function App() {
   const handleCreateChat = async () => {
     try {
       const list = provider === "lmstudio" ? modelsData?.lmstudio ?? [] : modelsData?.ollama ?? [];
-      const chosenModel = modelId || list[0]?.id || modelsData?.defaults.lmstudio_model || "";
+      const chosenModel =
+        (modelId && list.some((m) => m.id === modelId) ? modelId : "") ||
+        (provider === "ollama"
+          ? modelsData?.defaults.ollama_model || list.find((m) => m.supports_vision)?.id
+          : modelsData?.defaults.lmstudio_model) ||
+        list[0]?.id ||
+        "";
       const created = await api.createChat({
         title: `Estudio ${chats.length + 1}`,
         brain_provider: provider,

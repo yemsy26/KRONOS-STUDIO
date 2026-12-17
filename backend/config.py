@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     # Ollama
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_request_timeout_sec: int = 180
+    ollama_default_model: str = "qwen3-vl:8b"
+    ollama_context_length: int | None = Field(default=None, ge=1024, le=16384)
 
     # ComfyUI runtime (external installation, never copied into repository)
     comfyui_base_url: str = "http://127.0.0.1:8188"

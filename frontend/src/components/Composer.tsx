@@ -318,19 +318,21 @@ export function Composer({
                 >
                   Cine 14B (4p)
                 </button>
-                <button
-                  type="button"
-                  disabled={isGenerating || !wan5bOption?.available}
-                  onClick={() => onVideoEngineChange("wan22_ti2v_5b")}
-                  title={wan5bOption?.description ?? "Wan 2.2 TI2V 5B compacto (24 fps)"}
-                  className={`rounded-md px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                    videoEngine === "wan22_ti2v_5b" || !wan14bAvailable
-                      ? "bg-fuchsia-500/20 text-fuchsia-200 ring-1 ring-fuchsia-500/40"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  5B Compacto
-                </button>
+                {wan5bOption?.available && (
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => onVideoEngineChange("wan22_ti2v_5b")}
+                    title={wan5bOption.description ?? "Wan 2.2 TI2V 5B compacto (24 fps)"}
+                    className={`rounded-md px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                      videoEngine === "wan22_ti2v_5b" || !wan14bAvailable
+                        ? "bg-fuchsia-500/20 text-fuchsia-200 ring-1 ring-fuchsia-500/40"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    5B Compacto
+                  </button>
+                )}
               </div>
             ) : (
               <>
@@ -866,7 +868,7 @@ export function Composer({
                     ? "usará el último cuadro del clip, la memoria de escena y tu descripción para continuar la acción sin cortes."
                     : isVideo
                       ? "usará memoria de escena del estudio y tu descripción de movimiento para animar la imagen."
-                      : "aplicará edición conservadora guiada solo por tu texto. Para analizar visualmente defectos/ropa de la foto, cambia a un modelo VLM en LM Studio."}
+                      : "aplicará edición conservadora guiada solo por tu texto. Para analizar visualmente defectos/ropa de la foto, selecciona un modelo VLM con visión (ej. qwen3-vl:8b en Ollama)."}
                 </span>
               </div>
             )}
@@ -927,7 +929,9 @@ export function Composer({
                   ? "Describe cómo continúa la acción desde el último cuadro del clip... (Enter para continuar)"
                   : attachedAsset
                     ? "Describe el movimiento, expresión y recorrido de cámara para animar esta imagen... (Enter para animar)"
-                    : "Describe la escena, acción continua y movimiento de cámara para tu video Wan 2.2... (Enter para generar)"
+                    : wan14bOption?.t2v_via_keyframe && videoEngine === "wan22_a14b_cine"
+                      ? "Describe tu video desde cero (creará fotograma clave rápido + animación Wan 2.2 Cine 14B)... (Enter para generar)"
+                      : "Describe la escena, acción continua y movimiento de cámara para tu video Wan 2.2... (Enter para generar)"
                 : attachedAsset
                   ? "Describe exactamente qué corregir, cambiar o transformar en la imagen adjunta... (Enter para ejecutar)"
                   : "Describe la imagen a crear o arrastra/pega una foto para editar... (Enter para generar)"

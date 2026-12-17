@@ -84,6 +84,23 @@ async def list_available_models(container: ContainerDep) -> dict[str, Any]:
         _safe_list("lmstudio"),
         _safe_list("ollama"),
     )
+    default_provider = container.settings.default_brain_provider
+    if default_provider == "lmstudio" and not lms_models and ollama_models:
+        default_provider = "ollama"
+    elif default_provider == "ollama" and not ollama_models and lms_models:
+        default_provider = "lmstudio"
+
+    preferred_ollama = container.settings.ollama_default_model
+    ollama_ids = [str(m.get("id") or "") for m in ollama_models]
+    if preferred_ollama in ollama_ids:
+        default_ollama_model = preferred_ollama
+    else:
+        vision_ollama = next(
+            (str(m.get("id") or "") for m in ollama_models if m.get("supports_vision")),
+            "",
+        )
+        default_ollama_model = vision_ollama or (ollama_ids[0] if ollama_ids else preferred_ollama)
+
     return {
         "lmstudio": lms_models,
         "ollama": ollama_models,
@@ -92,10 +109,15 @@ async def list_available_models(container: ContainerDep) -> dict[str, Any]:
             "ollama": ollama_err,
         },
         "defaults": {
-            "brain_provider": container.settings.default_brain_provider,
+            "brain_provider": default_provider,
             "lmstudio_model": container.settings.lmstudio_default_model,
+            "ollama_model": default_ollama_model,
             "profile_id": container.settings.default_profile_id,
-            "context_length": container.settings.lmstudio_context_length,
+            "context_length": (
+                container.settings.ollama_context_length
+                if default_provider == "ollama" and container.settings.ollama_context_length
+                else container.settings.lmstudio_context_length
+            ),
         },
     }
 
@@ -131,6 +153,10 @@ async def get_profiles(container: ContainerDep) -> dict[str, Any]:
     ]
     video_info = container.settings.detect_local_video_assets()
     fast_loras = container.settings.detect_local_fast_loras()
+    has_any_image_engine = len(sdxl_ckpts) > 0 or flux_ready
+    a14b_i2v_ok = bool(video_info.get("a14b_i2v_available"))
+    a14b_t2v_native = bool(video_info.get("a14b_t2v_available"))
+    a14b_t2v_via_keyframe = (not a14b_t2v_native) and a14b_i2v_ok and has_any_image_engine
     video_engines = [
         {
             "id": "wan22_ti2v_5b",
@@ -144,19 +170,25 @@ async def get_profiles(container: ContainerDep) -> dict[str, Any]:
             "missing_files": list(video_info["missing_files"]),  # type: ignore[arg-type]
             "supports_t2v": True,
             "supports_i2v": True,
+            "t2v_via_keyframe": False,
         },
         {
             "id": "wan22_a14b_cine",
             "label": "Wan 2.2 Cine 14B (4p)",
-            "description": "MoE High/Low 14B GGUF + LightX2V 4 pasos (16 fps · física cinematográfica · offload RAM)",
+            "description": (
+                "MoE High/Low 14B GGUF + LightX2V 4 pasos (16 fps · T2V vía fotograma clave rápido + I2V directo)"
+                if a14b_t2v_via_keyframe
+                else "MoE High/Low 14B GGUF + LightX2V 4 pasos (16 fps · física cinematográfica · offload RAM)"
+            ),
             "unet_name": container.settings.wan_a14b_i2v_high,
             "text_encoder": str(video_info["text_encoder"]),
             "vae_name": container.settings.wan_21_vae,
             "available": bool(video_info.get("a14b_available")),
             "vhs_installed": bool(video_info["vhs_installed"]),
             "missing_files": list(video_info.get("a14b_missing_i2v") or []),  # type: ignore[arg-type]
-            "supports_t2v": bool(video_info.get("a14b_t2v_available")),
-            "supports_i2v": bool(video_info.get("a14b_i2v_available")),
+            "supports_t2v": a14b_t2v_native or a14b_t2v_via_keyframe,
+            "supports_i2v": a14b_i2v_ok,
+            "t2v_via_keyframe": a14b_t2v_via_keyframe,
         },
     ]
     return {

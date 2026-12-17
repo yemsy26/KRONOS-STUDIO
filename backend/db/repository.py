@@ -233,14 +233,17 @@ class KronosRepository:
         # Prefer the earliest unmasked visual scene (t2i / t2v / unmasked edit) as the foundational anchor
         base_prompt: str | None = None
         for ancestor in reversed(chain):
-            pos = str(ancestor.get("positive_prompt") or "").strip()
-            if not pos:
-                continue
             params = ancestor.get("params") or {}
             if params.get("masked_inpaint"):
                 continue
-            base_prompt = pos
-            break
+            kf_prompt = str(params.get("keyframe_prompt") or "").strip()
+            pos = str(ancestor.get("positive_prompt") or "").strip()
+            if kf_prompt:
+                base_prompt = kf_prompt
+                break
+            if pos:
+                base_prompt = pos
+                break
         if base_prompt is None:
             base_prompt = recent_prompt
 

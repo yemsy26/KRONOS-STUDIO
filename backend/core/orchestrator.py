@@ -25,11 +25,15 @@ from backend.image_engine.base import (
 )
 from backend.image_engine.comfyui_client import ComfyUIClient
 from backend.image_engine.video_utils import extract_last_frame, stitch_video_clips
-from backend.llm.agent_guard import AUTO_PROFILE_ID, resolve_auto_profile
-from backend.llm.base import BaseLLMClient, ImageEngineId, ModalityId, VideoEngineId
+from backend.llm.agent_guard import (
+    AUTO_PROFILE_ID,
+    resolve_auto_profile,
+    resolve_recognizable_concept_hints,
+)
+from backend.llm.base import BaseLLMClient, ImageEngineId, ModalityId, PromptPlan, VideoEngineId
 from backend.llm.lmstudio_client import LMStudioClient
 from backend.llm.ollama_client import OllamaClient
-from backend.llm.prompt_translator import PromptTranslator
+from backend.llm.prompt_translator import PromptTranslator, detect_video_aspect
 
 FOLLOWUP_PREFIXES = (
     "ahora",
@@ -204,6 +208,74 @@ class KronosOrchestrator:
         if generation_id in self._cancel_requested_for:
             raise MediaGenerationCancelledError(f"Generation {generation_id} cancelled by user.")
 
+    def _select_keyframe_engine(
+        self,
+        *,
+        user_prompt: str,
+        requested_profile: str,
+        preferred_image_engine: ImageEngineId,
+        preferred_checkpoint: str | None,
+    ) -> tuple[ImageEngineId, str, bool, str]:
+        """Choose the fastest high-fidelity local image engine for T2V opening keyframe synthesis."""
+        kf_profile = (
+            resolve_auto_profile(user_prompt, has_input_image=False, has_mask=False)
+            if requested_profile in (AUTO_PROFILE_ID, "video_wan22")
+            else requested_profile
+        )
+        concept_hints = resolve_recognizable_concept_hints(user_prompt)
+        fast_loras = self.settings.detect_local_fast_loras()
+        sdxl_ckpts = self.settings.list_local_sdxl_checkpoints()
+        flux_ready = (
+            self.settings.comfyui_models_root / "unet" / self.settings.flux_kontext_unet
+        ).exists()
+
+        # SDXL + DMD2 (6 steps, ~18s) excels on photorealistic/cinematic scenes;
+        # FLUX.1 Kontext + Turbo (8 steps, ~56s) excels on anime, recognizable characters & products.
+        if (
+            sdxl_ckpts
+            and fast_loras.get("sdxl_dmd2_available")
+            and kf_profile in ("realism", "cinematic")
+            and not concept_hints
+        ):
+            ckpt = (
+                preferred_checkpoint
+                if preferred_checkpoint and preferred_checkpoint in sdxl_ckpts
+                else sdxl_ckpts[0]
+            )
+            return ("sdxl_checkpoint", ckpt, True, kf_profile)
+        if flux_ready:
+            return (
+                "flux_kontext",
+                self.settings.flux_kontext_unet,
+                bool(fast_loras.get("flux_turbo_available")),
+                kf_profile,
+            )
+        if sdxl_ckpts:
+            ckpt = (
+                preferred_checkpoint
+                if preferred_checkpoint and preferred_checkpoint in sdxl_ckpts
+                else sdxl_ckpts[0]
+            )
+            return (
+                "sdxl_checkpoint",
+                ckpt,
+                bool(fast_loras.get("sdxl_dmd2_available")),
+                kf_profile,
+            )
+        if preferred_image_engine == "sdxl_checkpoint":
+            return (
+                "sdxl_checkpoint",
+                preferred_checkpoint or self.settings.sdxl_default_checkpoint,
+                bool(fast_loras.get("sdxl_dmd2_available")),
+                kf_profile,
+            )
+        return (
+            "flux_kontext",
+            self.settings.flux_kontext_unet,
+            bool(fast_loras.get("flux_turbo_available")),
+            kf_profile,
+        )
+
     async def run_generation(
         self,
         *,
@@ -261,16 +333,33 @@ class KronosOrchestrator:
 
         is_video = modality == "video"
         effective_video_engine: VideoEngineId = video_engine
-        if is_video and video_engine == "wan22_a14b_cine":
+        auto_keyframe_t2v = False
+        if is_video:
             video_assets = self.settings.detect_local_video_assets()
             needs_i2v = input_image_path is not None
-            a14b_ready = bool(
-                video_assets.get("a14b_i2v_available")
-                if needs_i2v
-                else video_assets.get("a14b_t2v_available")
-            )
-            if not a14b_ready:
-                effective_video_engine = "wan22_ti2v_5b"
+            five_b_ready = bool(video_assets.get("available"))
+            a14b_i2v_ready = bool(video_assets.get("a14b_i2v_available"))
+            a14b_t2v_ready = bool(video_assets.get("a14b_t2v_available"))
+
+            if effective_video_engine == "wan22_a14b_cine":
+                if needs_i2v:
+                    if not a14b_i2v_ready and five_b_ready:
+                        effective_video_engine = "wan22_ti2v_5b"
+                elif not a14b_t2v_ready:
+                    if a14b_i2v_ready:
+                        auto_keyframe_t2v = True
+                    elif five_b_ready:
+                        effective_video_engine = "wan22_ti2v_5b"
+            elif (
+                effective_video_engine == "wan22_ti2v_5b"
+                and not five_b_ready
+                and a14b_i2v_ready
+                and isinstance(self.image_engine, ComfyUIClient)
+            ):
+                # Seamless upgrade in live ComfyUI when compact 5B was removed and Cine 14B I2V is installed
+                effective_video_engine = "wan22_a14b_cine"
+                if not needs_i2v:
+                    auto_keyframe_t2v = True
 
         effective_overrides: dict[str, Any] = dict(param_overrides or {})
         if (
@@ -375,7 +464,7 @@ class KronosOrchestrator:
                 resolved_engine_name = "comfyui_wan22_a14b"
                 resolved_checkpoint = (
                     self.settings.wan_a14b_i2v_high
-                    if input_image_path is not None
+                    if (input_image_path is not None or auto_keyframe_t2v)
                     else self.settings.wan_a14b_t2v_high
                 )
             else:
@@ -483,13 +572,159 @@ class KronosOrchestrator:
             self.repo.update_generation(gen_id, status="running")
             temp_last_frame_path: Path | None = None
             effective_input_image_path: Path | None = input_image_path
+            keyframe_asset: dict[str, Any] | None = None
+            keyframe_plan: PromptPlan | None = None
+            keyframe_engine_used: ImageEngineId | None = None
+            comfy_booted = False
+
+            async def forward_comfy_progress(ev: PipelineProgressEvent) -> None:
+                ev.elapsed_ms = int((time.perf_counter() - pipeline_t0) * 1000)
+                await _emit(progress_callback, ev)
+
+            async def release_llm_with_recycle() -> dict[str, Any]:
+                try:
+                    return await self.vram.prepare_for_comfyui(enforce_thresholds=True)
+                except InsufficientMemoryError:
+                    if isinstance(self.image_engine, ComfyUIClient):
+                        recycled = await self.image_engine.recycle_if_ram_high(ram_used_mb=999_999)
+                        if recycled:
+                            return await self.vram.prepare_for_comfyui(enforce_thresholds=True)
+                    raise
 
             try:
+                llm_client = self.get_llm_client(provider)
+
                 # ── Stage 1: Prepare memory for LLM ───────────────────────
                 self._check_cancelled(gen_id)
                 st1 = await begin_stage("vram_prepare", "Preparando memoria VRAM/RAM para el cerebro LLM...")
                 prep_llm = await self.vram.prepare_for_llm(provider)
                 await end_stage(st1, "vram_prepare", "Memoria lista para inferencia LLM.", details={"owner": prep_llm["owner"]})
+
+                # ── Optional Stage 2a–5a: Auto Keyframe T2V -> Cine 14B I2V ─
+                if auto_keyframe_t2v:
+                    self._check_cancelled(gen_id)
+                    kf_engine, kf_ckpt, kf_fast_lora, kf_profile = self._select_keyframe_engine(
+                        user_prompt=user_prompt,
+                        requested_profile=requested_profile,
+                        preferred_image_engine=image_engine,
+                        preferred_checkpoint=checkpoint_name,
+                    )
+                    keyframe_engine_used = kf_engine
+                    kf_aspect_kind = detect_video_aspect(
+                        user_prompt,
+                        override_aspect=str(effective_overrides.get("aspect_ratio") or "") or None,
+                    )
+                    kf_aspect_ratio = {"portrait": "9:16", "square": "1:1"}.get(
+                        kf_aspect_kind, "16:9"
+                    )
+                    kf_label = "SDXL DMD2 (6p)" if kf_engine == "sdxl_checkpoint" else "FLUX Turbo (8p)"
+
+                    st_kfp = await begin_stage(
+                        "keyframe_plan",
+                        f"Planificando fotograma clave ({kf_aspect_ratio} · {kf_label}) con {provider} ({model_id})...",
+                    )
+                    kf_overrides: dict[str, Any] = {
+                        "aspect_ratio": kf_aspect_ratio,
+                        "use_fast_lora": kf_fast_lora,
+                        "detailer_mode": "off",
+                    }
+                    if effective_overrides.get("seed"):
+                        kf_overrides["seed"] = effective_overrides["seed"]
+                    keyframe_plan = await self.translator.translate(
+                        client=llm_client,
+                        model_id=model_id,
+                        user_prompt=user_prompt,
+                        profile_id=kf_profile,
+                        modality="image",
+                        image_engine=kf_engine,
+                        checkpoint_name=kf_ckpt,
+                        quality_preset="fast",
+                        param_overrides=kf_overrides,
+                        context_length=self.settings.lmstudio_context_length,
+                    )
+                    await end_stage(
+                        st_kfp,
+                        "keyframe_plan",
+                        f"Fotograma clave planificado ({keyframe_plan.params.width}x{keyframe_plan.params.height} · {kf_label}).",
+                        details={
+                            "keyframe_engine": kf_engine,
+                            "keyframe_profile": keyframe_plan.profile_id,
+                            "aspect_ratio": kf_aspect_ratio,
+                            "use_fast_lora": keyframe_plan.params.use_fast_lora,
+                        },
+                    )
+
+                    self._check_cancelled(gen_id)
+                    st_kf_rel = await begin_stage(
+                        "vram_release_llm",
+                        "Liberando LLM antes de renderizar el fotograma clave...",
+                    )
+                    kf_prep = await release_llm_with_recycle()
+                    kf_snap = kf_prep["snapshot"]
+                    await end_stage(
+                        st_kf_rel,
+                        "vram_release_llm",
+                        f"VRAM libre para fotograma clave ({kf_snap['gpu']['vram_free_mb']} MiB).",
+                        details={
+                            "vram_free_mb": kf_snap["gpu"]["vram_free_mb"],
+                            "ram_available_mb": kf_snap["ram"]["ram_available_mb"],
+                        },
+                    )
+
+                    self._check_cancelled(gen_id)
+                    st4 = await begin_stage("comfy_boot", "Verificando motor ComfyUI (--lowvram)...")
+                    boot_info = await self.image_engine.ensure_running()
+                    comfy_booted = True
+                    await end_stage(
+                        st4,
+                        "comfy_boot",
+                        "ComfyUI iniciado." if boot_info.get("started") else "ComfyUI activo y listo.",
+                        details=boot_info,
+                    )
+
+                    self._check_cancelled(gen_id)
+                    st_kf_exec = await begin_stage(
+                        "keyframe_execute",
+                        f"Generando fotograma clave inicial ({kf_label}) para Wan 2.2 Cine 14B...",
+                    )
+                    self.settings.ensure_data_dirs()
+                    kf_exec = await self.image_engine.execute(
+                        plan=keyframe_plan,
+                        generation_id=f"{gen_id}_kf",
+                        output_dir=self.settings.outputs_dir,
+                        progress_callback=forward_comfy_progress,
+                    )
+                    keyframe_asset = self.repo.create_asset(
+                        chat_id=chat_id,
+                        role="reference",
+                        asset_type="image",
+                        file_path=kf_exec.relative_path,
+                        original_filename=kf_exec.output_path.name,
+                        mime_type=kf_exec.mime_type,
+                        width=kf_exec.width,
+                        height=kf_exec.height,
+                        size_bytes=kf_exec.size_bytes,
+                        sha256=kf_exec.sha256,
+                    )
+                    effective_input_image_path = kf_exec.output_path
+                    source_scene_prompt = keyframe_plan.positive_prompt
+                    # Purge SDXL/FLUX completely from VRAM+RAM before VLM inspection + Wan 14B
+                    await self.vram.release_comfyui(free_memory=True)
+                    await end_stage(
+                        st_kf_exec,
+                        "keyframe_execute",
+                        f"Fotograma clave generado ({kf_exec.width}x{kf_exec.height}); liberando memoria para Wan 2.2 Cine 14B.",
+                        details={
+                            "keyframe_asset_id": keyframe_asset["id"],
+                            "keyframe_engine": kf_engine,
+                            "width": kf_exec.width,
+                            "height": kf_exec.height,
+                        },
+                    )
+
+                    # Re-prepare VRAM for VLM motion planning grounded on the freshly generated keyframe
+                    self._check_cancelled(gen_id)
+                    await self.vram.prepare_for_llm(provider)
 
                 # ── Stage 2: Translate prompt with LLM / VLM ──────────────
                 self._check_cancelled(gen_id)
@@ -498,7 +733,11 @@ class KronosOrchestrator:
                     (
                         f"Extrayendo último cuadro del clip y planificando continuación con {provider} ({model_id})..."
                         if is_continuation
-                        else f"Analizando solicitud con {provider} ({model_id})..."
+                        else (
+                            f"Analizando fotograma clave y planificando movimiento Cine 14B con {provider} ({model_id})..."
+                            if auto_keyframe_t2v
+                            else f"Analizando solicitud con {provider} ({model_id})..."
+                        )
                     ),
                 )
                 if is_continuation and input_image_path is not None:
@@ -514,7 +753,6 @@ class KronosOrchestrator:
                         effective_overrides.setdefault("width", ext_w)
                         effective_overrides.setdefault("height", ext_h)
 
-                llm_client = self.get_llm_client(provider)
                 plan = await self.translator.translate(
                     client=llm_client,
                     model_id=model_id,
@@ -536,7 +774,16 @@ class KronosOrchestrator:
                 initial_params = plan.params.model_dump()
                 initial_params["modality"] = modality
                 if plan.video_mode:
-                    initial_params["video_mode"] = plan.video_mode
+                    initial_params["video_mode"] = (
+                        "t2v_keyframe" if auto_keyframe_t2v else plan.video_mode
+                    )
+                if auto_keyframe_t2v and keyframe_asset is not None:
+                    initial_params["auto_keyframe_t2v"] = True
+                    initial_params["keyframe_asset_id"] = keyframe_asset["id"]
+                    if keyframe_engine_used:
+                        initial_params["keyframe_engine"] = keyframe_engine_used
+                    if keyframe_plan is not None:
+                        initial_params["keyframe_prompt"] = keyframe_plan.positive_prompt
                 if is_continuation:
                     initial_params["is_continuation"] = True
                     initial_params["source_video_asset_id"] = input_asset_id
@@ -565,7 +812,11 @@ class KronosOrchestrator:
                         (
                             "Prompt de continuación optimizado desde el último cuadro (Wan 2.2 I2V)."
                             if is_continuation
-                            else f"Prompt temporal optimizado para Wan 2.2 ({(plan.video_mode or 't2v').upper()})."
+                            else (
+                                "Movimiento Cine 14B planificado sobre el fotograma clave generado."
+                                if auto_keyframe_t2v
+                                else f"Prompt temporal optimizado para Wan 2.2 ({(plan.video_mode or 't2v').upper()})."
+                            )
                         )
                         if is_video
                         else (
@@ -576,7 +827,8 @@ class KronosOrchestrator:
                     ),
                     details={
                         "modality": modality,
-                        "video_mode": plan.video_mode,
+                        "video_mode": "t2v_keyframe" if auto_keyframe_t2v else plan.video_mode,
+                        "auto_keyframe_t2v": auto_keyframe_t2v,
                         "is_continuation": is_continuation,
                         "used_vision": plan.used_vision,
                         "context_length": plan.context_length,
@@ -594,18 +846,7 @@ class KronosOrchestrator:
                     "vram_release_llm",
                     "Liberando modelo LLM de VRAM/RAM antes de ComfyUI...",
                 )
-                try:
-                    comfy_prep = await self.vram.prepare_for_comfyui(enforce_thresholds=True)
-                except InsufficientMemoryError:
-                    # Auto-recover from pinned PyTorch/Windows RAM by recycling managed ComfyUI once
-                    if isinstance(self.image_engine, ComfyUIClient):
-                        recycled = await self.image_engine.recycle_if_ram_high(ram_used_mb=999_999)
-                        if recycled:
-                            comfy_prep = await self.vram.prepare_for_comfyui(enforce_thresholds=True)
-                        else:
-                            raise
-                    else:
-                        raise
+                comfy_prep = await release_llm_with_recycle()
                 snap_after_llm = comfy_prep["snapshot"]
                 await end_stage(
                     st3,
@@ -622,14 +863,17 @@ class KronosOrchestrator:
 
                 # ── Stage 4: Ensure ComfyUI is running ────────────────────
                 self._check_cancelled(gen_id)
-                st4 = await begin_stage("comfy_boot", "Verificando motor ComfyUI (--lowvram)...")
-                boot_info = await self.image_engine.ensure_running()
-                await end_stage(
-                    st4,
-                    "comfy_boot",
-                    "ComfyUI iniciado." if boot_info.get("started") else "ComfyUI activo y listo.",
-                    details=boot_info,
-                )
+                if not comfy_booted:
+                    st4 = await begin_stage("comfy_boot", "Verificando motor ComfyUI (--lowvram)...")
+                    boot_info = await self.image_engine.ensure_running()
+                    await end_stage(
+                        st4,
+                        "comfy_boot",
+                        "ComfyUI iniciado." if boot_info.get("started") else "ComfyUI activo y listo.",
+                        details=boot_info,
+                    )
+                else:
+                    await self.image_engine.ensure_running()
 
                 # ── Stage 5: Execute ComfyUI Workflow ─────────────────────
                 self._check_cancelled(gen_id)
@@ -641,7 +885,11 @@ class KronosOrchestrator:
                 st5 = await begin_stage(
                     "comfy_execute",
                     (
-                        f"Ejecutando {video_title} ({(plan.video_mode or 't2v').upper()}) en ComfyUI..."
+                        (
+                            f"Animando fotograma clave con {video_title} en ComfyUI..."
+                            if auto_keyframe_t2v
+                            else f"Ejecutando {video_title} ({(plan.video_mode or 't2v').upper()}) en ComfyUI..."
+                        )
                         if is_video
                         else (
                             f"Ejecutando SDXL ({resolved_checkpoint}) en ComfyUI..."
@@ -650,10 +898,6 @@ class KronosOrchestrator:
                         )
                     ),
                 )
-
-                async def forward_comfy_progress(ev: PipelineProgressEvent) -> None:
-                    ev.elapsed_ms = int((time.perf_counter() - pipeline_t0) * 1000)
-                    await _emit(progress_callback, ev)
 
                 self.settings.ensure_data_dirs()
                 exec_result = await self.image_engine.execute(
@@ -752,7 +996,18 @@ class KronosOrchestrator:
                 final_params["quality_preset"] = quality_preset or "fast"
                 if is_video:
                     final_params["video_engine"] = effective_video_engine
-                    final_params["video_mode"] = plan.video_mode or ("i2v" if effective_input_image_path else "t2v")
+                    final_params["video_mode"] = (
+                        "t2v_keyframe"
+                        if auto_keyframe_t2v
+                        else (plan.video_mode or ("i2v" if effective_input_image_path else "t2v"))
+                    )
+                    if auto_keyframe_t2v and keyframe_asset is not None:
+                        final_params["auto_keyframe_t2v"] = True
+                        final_params["keyframe_asset_id"] = keyframe_asset["id"]
+                        if keyframe_engine_used:
+                            final_params["keyframe_engine"] = keyframe_engine_used
+                        if keyframe_plan is not None:
+                            final_params["keyframe_prompt"] = keyframe_plan.positive_prompt
                     if is_continuation:
                         final_params["is_continuation"] = True
                         final_params["source_video_asset_id"] = input_asset_id
