@@ -33,6 +33,7 @@ class FluxKontextWorkflowBuilder:
         self._sdxl_hires_path = self.settings.workflows_dir / "image" / "sdxl_t2i_hires.json"
         self._sdxl_edit_path = self.settings.workflows_dir / "image" / "sdxl_img2img.json"
         self._sdxl_inpaint_path = self.settings.workflows_dir / "image" / "sdxl_inpaint_masked.json"
+        self._z_image_t2i_path = self.settings.workflows_dir / "image" / "z_image_turbo_t2i.json"
         self._wan22_t2v_path = self.settings.workflows_dir / "video" / "wan22_ti2v_5b_t2v.json"
         self._wan22_i2v_path = self.settings.workflows_dir / "video" / "wan22_ti2v_5b_i2v.json"
 
@@ -577,6 +578,46 @@ class FluxKontextWorkflowBuilder:
             )
             required.update({"UltralyticsDetectorProvider", "FaceDetailer"})
 
+        self.validate_graph(wf, required_classes=required)
+        return wf
+
+    def build_z_image_t2i(
+        self,
+        *,
+        plan: PromptPlan,
+        filename_prefix: str = "kronos_zimage",
+    ) -> dict[str, Any]:
+        """Build a deterministic Z-Image-Turbo 6B GGUF + Qwen3-4B (lumina2) + ae.safetensors graph."""
+        wf = self._load_template(self._z_image_t2i_path)
+        wf["1"]["inputs"]["unet_name"] = self.settings.z_image_turbo_unet
+        wf["2"]["inputs"]["shift"] = float(plan.params.shift if plan.params.shift is not None else 3.0)
+        wf["3"]["inputs"]["clip_name"] = self.settings.z_image_text_encoder
+        wf["3"]["inputs"]["type"] = "lumina2"
+        wf["4"]["inputs"]["vae_name"] = self.settings.z_image_vae
+        wf["5"]["inputs"]["text"] = plan.positive_prompt
+        wf["7"]["inputs"]["width"] = int(plan.params.width)
+        wf["7"]["inputs"]["height"] = int(plan.params.height)
+        wf["7"]["inputs"]["batch_size"] = 1
+        wf["8"]["inputs"]["seed"] = int(plan.params.seed)
+        wf["8"]["inputs"]["steps"] = int(plan.params.steps)
+        wf["8"]["inputs"]["cfg"] = float(plan.params.guidance)
+        wf["8"]["inputs"]["sampler_name"] = plan.params.sampler_name or "res_multistep"
+        wf["8"]["inputs"]["scheduler"] = plan.params.scheduler or "simple"
+        wf["8"]["inputs"]["denoise"] = 1.0
+        wf["10"]["inputs"]["filename_prefix"] = filename_prefix
+
+        required = {
+            "UnetLoaderGGUF",
+            "ModelSamplingAuraFlow",
+            "CLIPLoaderGGUF",
+            "VAELoader",
+            "CLIPTextEncode",
+            "ConditioningZeroOut",
+            "EmptySD3LatentImage",
+            "KSampler",
+            "VAEDecode",
+            "SaveImage",
+        }
         self.validate_graph(wf, required_classes=required)
         return wf
 

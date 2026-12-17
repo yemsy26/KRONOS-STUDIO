@@ -78,9 +78,12 @@ function readStoredDetailer(): DetailerMode {
 function readStoredEngine(): ImageEngineId {
   try {
     const val = window.localStorage.getItem(STORAGE_KEY_ENGINE);
-    return val === "sdxl_checkpoint" ? "sdxl_checkpoint" : "flux_kontext";
+    if (val === "sdxl_checkpoint" || val === "flux_kontext" || val === "z_image_turbo") {
+      return val;
+    }
+    return "z_image_turbo";
   } catch {
-    return "flux_kontext";
+    return "z_image_turbo";
   }
 }
 
@@ -208,9 +211,13 @@ export function App() {
     } else if (wan5bInfo && !wan5bInfo.available && cineInfo?.available) {
       setVideoEngine("wan22_a14b_cine");
     }
+    const zImageInfo = profData.imageEngines.find((e) => e.id === "z_image_turbo");
     const sdxlInfo = profData.imageEngines.find((e) => e.id === "sdxl_checkpoint");
+    if (zImageInfo && !zImageInfo.available) {
+      setImageEngine((prev) => (prev === "z_image_turbo" ? "flux_kontext" : prev));
+    }
     if (sdxlInfo && !sdxlInfo.available) {
-      setImageEngine("flux_kontext");
+      setImageEngine((prev) => (prev === "sdxl_checkpoint" ? "flux_kontext" : prev));
     } else if (sdxlInfo?.default_checkpoint) {
       setCheckpointName((prev) =>
         prev && sdxlInfo.checkpoints.includes(prev) ? prev : sdxlInfo.default_checkpoint,

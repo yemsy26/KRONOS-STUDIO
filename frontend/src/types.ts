@@ -1,6 +1,6 @@
 export type BrainProvider = "lmstudio" | "ollama";
 export type ModalityId = "image" | "video";
-export type ImageEngineId = "flux_kontext" | "sdxl_checkpoint";
+export type ImageEngineId = "z_image_turbo" | "flux_kontext" | "sdxl_checkpoint";
 export type VideoEngineId = "wan22_ti2v_5b" | "wan22_a14b_cine";
 export type VideoAspectKind = "landscape" | "portrait" | "square";
 export type QualityPresetId = "fast" | "balanced" | "quality";

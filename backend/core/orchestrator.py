@@ -222,6 +222,10 @@ class KronosOrchestrator:
             if requested_profile in (AUTO_PROFILE_ID, "video_wan22")
             else requested_profile
         )
+        z_image_ready = bool(self.settings.detect_local_z_image_assets().get("available"))
+        if z_image_ready:
+            return ("z_image_turbo", self.settings.z_image_turbo_unet, False, kf_profile)
+
         concept_hints = resolve_recognizable_concept_hints(user_prompt)
         fast_loras = self.settings.detect_local_fast_loras()
         sdxl_ckpts = self.settings.list_local_sdxl_checkpoints()
@@ -361,6 +365,14 @@ class KronosOrchestrator:
                 if not needs_i2v:
                     auto_keyframe_t2v = True
 
+        effective_image_engine: ImageEngineId = image_engine
+        if not is_video and image_engine == "z_image_turbo" and input_image_path is not None:
+            # Z-Image-Turbo is T2I-only; seamlessly delegate photo editing / masked inpainting
+            if mask_asset_id is not None and self.settings.list_local_sdxl_checkpoints():
+                effective_image_engine = "sdxl_checkpoint"
+            else:
+                effective_image_engine = "flux_kontext"
+
         effective_overrides: dict[str, Any] = dict(param_overrides or {})
         if (
             not is_video
@@ -370,8 +382,8 @@ class KronosOrchestrator:
         ):
             fast_loras = self.settings.detect_local_fast_loras()
             lora_ready = (
-                (image_engine == "sdxl_checkpoint" and fast_loras["sdxl_dmd2_available"])
-                or (image_engine == "flux_kontext" and fast_loras["flux_turbo_available"])
+                (effective_image_engine == "sdxl_checkpoint" and fast_loras["sdxl_dmd2_available"])
+                or (effective_image_engine == "flux_kontext" and fast_loras["flux_turbo_available"])
             )
             if not lora_ready:
                 effective_overrides["use_fast_lora"] = False
@@ -470,7 +482,10 @@ class KronosOrchestrator:
             else:
                 resolved_engine_name = "comfyui_wan22"
                 resolved_checkpoint = self.settings.wan_video_unet
-        elif image_engine == "sdxl_checkpoint":
+        elif effective_image_engine == "z_image_turbo":
+            resolved_engine_name = "comfyui_z_image_turbo"
+            resolved_checkpoint = self.settings.z_image_turbo_unet
+        elif effective_image_engine == "sdxl_checkpoint":
             resolved_engine_name = "comfyui_sdxl"
             available_ckpts = self.settings.list_local_sdxl_checkpoints()
             resolved_checkpoint = (
@@ -617,7 +632,11 @@ class KronosOrchestrator:
                     kf_aspect_ratio = {"portrait": "9:16", "square": "1:1"}.get(
                         kf_aspect_kind, "16:9"
                     )
-                    kf_label = "SDXL DMD2 (6p)" if kf_engine == "sdxl_checkpoint" else "FLUX Turbo (8p)"
+                    kf_label = (
+                        "Z-Image-Turbo (8p)"
+                        if kf_engine == "z_image_turbo"
+                        else ("SDXL DMD2 (6p)" if kf_engine == "sdxl_checkpoint" else "FLUX Turbo (8p)")
+                    )
 
                     st_kfp = await begin_stage(
                         "keyframe_plan",
@@ -759,7 +778,7 @@ class KronosOrchestrator:
                     user_prompt=user_prompt,
                     profile_id=requested_profile,
                     modality=modality,
-                    image_engine=image_engine,
+                    image_engine=effective_image_engine,
                     video_engine=effective_video_engine,
                     checkpoint_name=resolved_checkpoint,
                     input_image_path=effective_input_image_path,
@@ -820,9 +839,13 @@ class KronosOrchestrator:
                         )
                         if is_video
                         else (
-                            "Prompt optimizado para SDXL."
-                            if image_engine == "sdxl_checkpoint"
-                            else "Prompt optimizado para FLUX.1 Kontext Dev."
+                            "Prompt optimizado para Z-Image-Turbo (Qwen3-4B · 8p)."
+                            if effective_image_engine == "z_image_turbo"
+                            else (
+                                "Prompt optimizado para SDXL."
+                                if effective_image_engine == "sdxl_checkpoint"
+                                else "Prompt optimizado para FLUX.1 Kontext Dev."
+                            )
                         )
                     ),
                     details={
@@ -892,9 +915,13 @@ class KronosOrchestrator:
                         )
                         if is_video
                         else (
-                            f"Ejecutando SDXL ({resolved_checkpoint}) en ComfyUI..."
-                            if image_engine == "sdxl_checkpoint"
-                            else "Ejecutando FLUX.1 Kontext Dev en ComfyUI..."
+                            "Ejecutando Z-Image-Turbo (6B · 8p) en ComfyUI..."
+                            if effective_image_engine == "z_image_turbo"
+                            else (
+                                f"Ejecutando SDXL ({resolved_checkpoint}) en ComfyUI..."
+                                if effective_image_engine == "sdxl_checkpoint"
+                                else "Ejecutando FLUX.1 Kontext Dev en ComfyUI..."
+                            )
                         )
                     ),
                 )
@@ -1020,7 +1047,13 @@ class KronosOrchestrator:
                     )
                 else:
                     final_params["image_engine"] = (
-                        "sdxl_checkpoint" if exec_result.engine_name == "comfyui_sdxl" else image_engine
+                        "z_image_turbo"
+                        if exec_result.engine_name == "comfyui_z_image_turbo"
+                        else (
+                            "sdxl_checkpoint"
+                            if exec_result.engine_name == "comfyui_sdxl"
+                            else effective_image_engine
+                        )
                     )
                     final_params["masked_inpaint"] = mask_image_path is not None
                     final_params["requested_profile"] = requested_profile

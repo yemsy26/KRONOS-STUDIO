@@ -72,7 +72,7 @@ class LLMResponse(BaseModel):
 
 
 ModalityId = Literal["image", "video"]
-ImageEngineId = Literal["flux_kontext", "sdxl_checkpoint"]
+ImageEngineId = Literal["flux_kontext", "sdxl_checkpoint", "z_image_turbo"]
 VideoEngineId = Literal["wan22_ti2v_5b", "wan22_a14b_cine"]
 DetailerMode = Literal["off", "face", "face_hands"]
 DetailerPreference = Literal["auto", "off", "face", "face_hands"]

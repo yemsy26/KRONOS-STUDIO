@@ -351,8 +351,12 @@ function AssistantGenerationCard({
       : gen?.output_asset?.duration_ms
         ? Number((gen.output_asset.duration_ms / 1000).toFixed(1))
         : null;
+  const isZImage =
+    !isVideo &&
+    (gen?.engine_name === "comfyui_z_image_turbo" || gen?.params?.image_engine === "z_image_turbo");
   const isSdxl =
     !isVideo &&
+    !isZImage &&
     (gen?.engine_name === "comfyui_sdxl" || gen?.params?.image_engine === "sdxl_checkpoint");
   const engineShortName = isStitched
     ? "FFmpeg Concat"
@@ -360,9 +364,11 @@ function AssistantGenerationCard({
       ? "Wan 2.2 Cine 14B"
       : isVideo
         ? "Wan 2.2 TI2V 5B"
-        : isSdxl
-          ? "SDXL"
-          : "FLUX.1 Kontext";
+        : isZImage
+          ? "Z-Image-Turbo"
+          : isSdxl
+            ? "SDXL"
+            : "FLUX.1 Kontext";
   const totalStageMs =
     gen?.stages?.reduce((acc, s) => acc + Math.max(0, s.duration_ms ?? 0), 0) ||
     gen?.total_duration_ms ||

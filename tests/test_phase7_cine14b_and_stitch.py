@@ -824,3 +824,250 @@ async def test_ollama_context_cap_think_false_and_smart_system_defaults(
         assert cine["supports_i2v"] is True
         assert cine["supports_t2v"] is True
         assert cine["t2v_via_keyframe"] is True
+
+
+async def test_full_body_framing_lens_sanitization_typos_and_room_fidelity() -> None:
+    translator = PromptTranslator()
+
+    class SeqLLM(DummyLLM):
+        def __init__(self, responses: list[str]) -> None:
+            super().__init__("")
+            self._responses = list(responses)
+            self.calls = 0
+
+        async def chat(
+            self,
+            *,
+            model_id: str,
+            messages: list[ChatMessageInput],
+            temperature: float = 0.35,
+            max_tokens: int = 2048,
+            context_length: int | None = None,
+            json_mode: bool = False,
+        ) -> LLMResponse:
+            self.calls += 1
+            return LLMResponse(
+                provider="ollama",
+                model=model_id,
+                content=self._responses.pop(0),
+                duration_ms=10,
+                context_length=4096,
+            )
+
+    # 1. Typo 'cuermpo entero' + '85mm' & 'shallow depth of field' sanitized to 28mm wide-angle + deep focus
+    llm1 = SeqLLM(
+        [
+            (
+                '{"positive_prompt": "Distant wide full-body photograph of a standing woman inside a minimalist bedroom, '
+                'bare feet on wooden floor, shot on 85mm lens with shallow depth of field.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Generando.", "reasoning": "Cuerpo completo."}'
+            )
+        ]
+    )
+    plan1 = await translator.translate(
+        client=llm1,
+        model_id="dummy-llm",
+        user_prompt="mujer asiatica cuermpo entero en un cuarto",
+        profile_id="auto",
+        modality="image",
+        image_engine="sdxl_checkpoint",
+        quality_preset="quality",
+    )
+    assert (plan1.params.width, plan1.params.height) == (768, 1344)
+    pos_low = plan1.positive_prompt.lower()
+    assert "85mm" not in pos_low
+    assert "shallow depth of field" not in pos_low
+    assert "28mm wide-angle lens" in pos_low
+    assert "natural deep focus" in pos_low
+    neg_low = plan1.negative_prompt.lower()
+    for g in ("cut-off legs", "missing legs", "waist-up", "severed limbs"):
+        assert g in neg_low
+
+    # 2. 'composición completa del cuerpo' triggers full_body AND blank white backdrop hallucination is rejected & repaired
+    llm2 = SeqLLM(
+        [
+            (
+                '{"positive_prompt": "Woman standing upright facing camera against a neutral white background with studio light.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Bad.", "reasoning": "Dropped room."}'
+            ),
+            (
+                '{"positive_prompt": "Distant wide full-body photograph of a standing woman from head to bare feet on wooden floor '
+                'inside a sunlit minimalist bedroom with window light, 28mm wide-angle lens, natural deep focus.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Generando cuerpo completo en cuarto interior.", "reasoning": "Escenario fiel."}'
+            ),
+        ]
+    )
+    plan2 = await translator.translate(
+        client=llm2,
+        model_id="dummy-llm",
+        user_prompt="imagen fotográfica realista de una mujer en un cuarto interior con composición completa del cuerpo",
+        profile_id="auto",
+        modality="image",
+        image_engine="sdxl_checkpoint",
+        quality_preset="fast",
+    )
+    assert llm2.calls == 2  # Hallucinated 'neutral white background' triggered repair!
+    assert (plan2.params.width, plan2.params.height) == (768, 1344)
+    assert "neutral white background" not in plan2.positive_prompt.lower()
+    assert "bedroom" in plan2.positive_prompt.lower()
+
+
+async def test_z_image_turbo_workflow_detection_t2i_and_edit_delegation(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    for sub in ("diffusion_models", "text_encoders", "vae", "unet", "checkpoints", "loras"):
+        (models_dir / sub).mkdir(parents=True, exist_ok=True)
+    settings = Settings(
+        _env_file=None,
+        kronos_data_dir=tmp_path / "data",
+        comfyui_models_root=models_dir,
+        sdxl_default_checkpoint="photoreal.safetensors",
+    )
+    settings.ensure_data_dirs()
+    assert settings.detect_local_z_image_assets()["available"] is False
+
+    for rel in (
+        f"diffusion_models/{settings.z_image_turbo_unet}",
+        f"text_encoders/{settings.z_image_text_encoder}",
+        f"vae/{settings.z_image_vae}",
+        f"unet/{settings.flux_kontext_unet}",
+        "checkpoints/photoreal.safetensors",
+    ):
+        (models_dir / rel).write_bytes(b"mock")
+    assert settings.detect_local_z_image_assets()["available"] is True
+
+    translator = PromptTranslator()
+    llm = DummyLLM(
+        '{"scene_context": "Standing woman full-body inside sunlit bedroom.", '
+        '"positive_prompt": "Distant wide full-body photograph of an Asian woman standing inside a sunlit minimalist bedroom, '
+        'head and face down to bare feet on warm oak floor completely visible, 28mm wide-angle lens, natural deep focus.", '
+        '"negative_prompt": "blurry", "edit_instruction": "", '
+        '"assistant_reply": "Generando con Z-Image-Turbo.", "reasoning": "8 pasos Qwen3-4B."}'
+    )
+    plan = await translator.translate(
+        client=llm,
+        model_id="dummy-llm",
+        user_prompt="mujer asiatica cuerpo completo en un cuarto iluminado",
+        profile_id="auto",
+        modality="image",
+        image_engine="z_image_turbo",
+        quality_preset="fast",
+    )
+    assert plan.image_engine == "z_image_turbo"
+    assert (plan.params.width, plan.params.height) == (768, 1344)
+    assert plan.params.steps == 8
+    assert plan.params.guidance == 1.0
+    assert plan.params.shift == 3.0
+    assert plan.params.sampler_name == "res_multistep"
+    assert plan.params.scheduler == "simple"
+    assert plan.params.detailer_mode == "off"
+
+    builder = FluxKontextWorkflowBuilder(settings)
+    wf = builder.build_z_image_t2i(plan=plan)
+    assert wf["1"]["class_type"] == "UnetLoaderGGUF"
+    assert wf["1"]["inputs"]["unet_name"] == settings.z_image_turbo_unet
+    assert wf["2"]["class_type"] == "ModelSamplingAuraFlow"
+    assert wf["2"]["inputs"]["shift"] == 3.0
+    assert wf["3"]["class_type"] == "CLIPLoaderGGUF"
+    assert wf["3"]["inputs"]["clip_name"] == settings.z_image_text_encoder
+    assert wf["3"]["inputs"]["type"] == "lumina2"
+    assert wf["4"]["inputs"]["vae_name"] == "ae.safetensors"
+    assert wf["6"]["class_type"] == "ConditioningZeroOut"
+    assert wf["7"]["class_type"] == "EmptySD3LatentImage"
+    assert (wf["7"]["inputs"]["width"], wf["7"]["inputs"]["height"]) == (768, 1344)
+    assert wf["8"]["inputs"]["steps"] == 8
+    assert wf["8"]["inputs"]["cfg"] == 1.0
+    assert wf["8"]["inputs"]["sampler_name"] == "res_multistep"
+
+    # Orchestrator delegates attached-image edit on z_image_turbo seamlessly to flux_kontext
+    db = Database(settings.db_path)
+    db.initialize()
+    repo = KronosRepository(db)
+    chat = repo.create_chat(
+        title="Z-Image Delegation",
+        brain_provider="ollama",
+        brain_model="dummy-llm",
+        profile_id="auto",
+    )
+    src_path = settings.uploads_dir / "ref.png"
+    Image.new("RGB", (768, 1344), (90, 90, 90)).save(src_path)
+    src_asset = repo.create_asset(
+        chat_id=chat["id"],
+        role="upload",
+        asset_type="image",
+        file_path="uploads/ref.png",
+        original_filename="ref.png",
+        mime_type="image/png",
+        width=768,
+        height=1344,
+        size_bytes=src_path.stat().st_size,
+        sha256="abc",
+    )
+
+    class ImageSpyEngine(DummyEngine):
+        engine_name = "comfyui_flux_kontext"
+
+        async def execute(
+            self,
+            *,
+            plan: PromptPlan,
+            generation_id: str,
+            output_dir: Path,
+            input_image_path: Path | None = None,
+            mask_image_path: Path | None = None,
+            progress_callback: ProgressCallback | None = None,
+        ) -> MediaExecutionResult:
+            self.plans.append(plan)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            out_png = output_dir / f"{generation_id}.png"
+            Image.new("RGB", (plan.params.width, plan.params.height), (120, 120, 120)).save(out_png)
+            raw = out_png.read_bytes()
+            return MediaExecutionResult(
+                modality="image",
+                mode=plan.mode,
+                engine_name="comfyui_z_image_turbo" if plan.image_engine == "z_image_turbo" else "comfyui_flux_kontext",
+                checkpoint_name=plan.checkpoint_name,
+                output_path=out_png,
+                relative_path=f"outputs/{out_png.name}",
+                mime_type="image/png",
+                width=plan.params.width,
+                height=plan.params.height,
+                size_bytes=len(raw),
+                sha256=hashlib.sha256(raw).hexdigest(),
+                prompt_id="zi-001",
+                duration_ms=150,
+            )
+
+    spy = ImageSpyEngine()
+    orch = KronosOrchestrator(
+        settings=settings,
+        repository=repo,
+        vram_manager=DummyVRAM(settings),
+        ollama_client=llm,
+        lmstudio_client=llm,
+        image_engine=spy,
+    )
+    res_t2i = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="mujer asiatica cuerpo completo en un cuarto iluminado",
+        brain_provider="ollama",
+        brain_model="dummy-llm",
+        modality="image",
+        image_engine="z_image_turbo",
+    )
+    assert spy.plans[0].image_engine == "z_image_turbo"
+    assert res_t2i.generation["params"]["image_engine"] == "z_image_turbo"
+
+    res_edit = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="cambia la luz a atardecer cálido",
+        brain_provider="ollama",
+        brain_model="dummy-llm",
+        modality="image",
+        image_engine="z_image_turbo",
+        input_asset_id=src_asset["id"],
+    )
+    assert spy.plans[1].image_engine == "flux_kontext"
+    assert res_edit.generation["params"]["image_engine"] == "flux_kontext"

@@ -166,6 +166,8 @@ export function Composer({
 
   const modelsForProvider = provider === "lmstudio" ? lmstudioModels : ollamaModels;
   const selectedModelMeta = modelsForProvider.find((m) => m.id === modelId);
+  const zImageOption = imageEngines.find((e) => e.id === "z_image_turbo");
+  const zImageAvailable = Boolean(zImageOption?.available);
   const sdxlOption = imageEngines.find((e) => e.id === "sdxl_checkpoint");
   const sdxlCheckpoints = sdxlOption?.checkpoints ?? [];
   const sdxlAvailable = Boolean(sdxlOption?.available);
@@ -336,7 +338,7 @@ export function Composer({
               </div>
             ) : (
               <>
-                {/* Image Engine Compact Switch: FLUX.1 Kontext (default) | SDXL */}
+                {/* Image Engine Compact Switch: Z-Image-Turbo | FLUX.1 Kontext | SDXL */}
                 <div
                   className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
                   title="Motor de generación de imagen en ComfyUI"
@@ -344,14 +346,31 @@ export function Composer({
                   <Cpu className="mx-1.5 h-3 w-3 text-slate-500" />
                   <button
                     type="button"
+                    disabled={isGenerating || !zImageAvailable}
+                    onClick={() => onImageEngineChange("z_image_turbo")}
+                    className={`rounded-md px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                      imageEngine === "z_image_turbo" && zImageAvailable
+                        ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                    title={
+                      zImageAvailable
+                        ? zImageOption?.description ?? "Z-Image-Turbo 6B (8 pasos · fotorrealismo y cuerpo completo superior)"
+                        : "Z-Image-Turbo no instalado todavía"
+                    }
+                  >
+                    Z-Image
+                  </button>
+                  <button
+                    type="button"
                     disabled={isGenerating}
                     onClick={() => onImageEngineChange("flux_kontext")}
                     className={`rounded-md px-2 py-0.5 font-medium transition ${
-                      imageEngine === "flux_kontext"
+                      imageEngine === "flux_kontext" || (imageEngine === "z_image_turbo" && !zImageAvailable)
                         ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/35"
                         : "text-slate-400 hover:text-slate-200"
                     }`}
-                    title="FLUX.1 Kontext Dev Q4_K_M (por defecto · T2I y edición guiada)"
+                    title="FLUX.1 Kontext Dev Q4_K_M (T2I y edición guiada con ReferenceLatent)"
                   >
                     FLUX.1 Kontext
                   </button>
@@ -807,7 +826,9 @@ export function Composer({
                             ? "DifferentialDiffusion · Fondo 100% bloqueado"
                             : imageEngine === "sdxl_checkpoint"
                               ? "SDXL Img2Img"
-                              : "ReferenceLatent"}
+                              : imageEngine === "z_image_turbo"
+                                ? "ReferenceLatent (FLUX auto)"
+                                : "ReferenceLatent"}
                     </span>
                   </div>
                   <p className="mt-0.5 text-[11px] text-slate-400">

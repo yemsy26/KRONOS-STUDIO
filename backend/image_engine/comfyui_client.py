@@ -41,9 +41,11 @@ NODE_STAGE_LABELS: dict[str, str] = {
     "LoraLoaderModelOnly": "Aplicando LoRA aceleradora",
     "LoraLoader": "Aplicando LoRA aceleradora",
     "ModelSamplingFlux": "Ajustando desplazamiento FLUX a resolución",
+    "ModelSamplingAuraFlow": "Ajustando muestreo AuraFlow (Z-Image-Turbo)",
     "ModelSamplingSD3": "Configurando desplazamiento temporal Wan 2.2",
     "DualCLIPLoaderGGUF": "Cargando codificadores CLIP-L + T5-XXL",
-    "CLIPLoaderGGUF": "Cargando codificador de texto UMT5-XXL (Wan)",
+    "CLIPLoaderGGUF": "Cargando codificador de texto GGUF",
+    "ConditioningZeroOut": "Preparando condicionamiento Turbo (CFG 1.0)",
     "CheckpointLoaderSimple": "Cargando checkpoint SDXL",
     "PerturbedAttentionGuidance": "Activando Perturbed Attention Guidance (PAG)",
     "VAELoader": "Cargando VAE",
@@ -474,6 +476,7 @@ class ComfyUIClient(BaseMediaEngine):
         is_masked: bool = False,
         is_video: bool = False,
         is_a14b: bool = False,
+        is_z_image: bool = False,
     ) -> str:
         if is_video:
             if is_a14b:
@@ -491,6 +494,8 @@ class ComfyUIClient(BaseMediaEngine):
             if node_id == "9":
                 return "Decodificando VAE"
             return "Generando video Wan 2.2"
+        if is_z_image:
+            return "Z-Image-Turbo"
         if node_id == "21":
             return "Refinando rostro"
         if node_id == "23":
@@ -536,7 +541,8 @@ class ComfyUIClient(BaseMediaEngine):
                 plan.params.detailer_mode = "off"
 
         is_masked = (not is_video) and mask_image_path is not None and plan.mode == "edit"
-        is_sdxl = (not is_video) and (
+        is_z_image = (not is_video) and plan.image_engine == "z_image_turbo" and plan.mode == "t2i"
+        is_sdxl = (not is_video) and (not is_z_image) and (
             plan.image_engine == "sdxl_checkpoint"
             or (is_masked and bool(self.settings.list_local_sdxl_checkpoints()))
         )
@@ -572,6 +578,14 @@ class ComfyUIClient(BaseMediaEngine):
                     use_vhs=use_vhs,
                 )
                 sampler_node_ids = {"8"}
+        elif is_z_image:
+            active_engine_name = "comfyui_z_image_turbo"
+            active_checkpoint = self.settings.z_image_turbo_unet
+            workflow = self.workflow_builder.build_z_image_t2i(
+                plan=plan,
+                filename_prefix=f"kronos_zimage_{short_id}",
+            )
+            sampler_node_ids = {"8"}
         elif is_sdxl:
             active_engine_name = "comfyui_sdxl"
             sdxl_list = self.settings.list_local_sdxl_checkpoints()
@@ -714,6 +728,7 @@ class ComfyUIClient(BaseMediaEngine):
                                 is_masked=is_masked,
                                 is_video=is_video,
                                 is_a14b=is_a14b,
+                                is_z_image=is_z_image,
                             )
                             await _emit_progress(
                                 progress_callback,
@@ -750,7 +765,12 @@ class ComfyUIClient(BaseMediaEngine):
                                     detailer_steps_seen[nid] += 1
                                 pct = round(min(100.0, (step_val / step_max) * 100.0), 1)
                                 label_prefix = self._step_label_prefix(
-                                    nid, is_sdxl=is_sdxl, is_masked=is_masked, is_video=is_video
+                                    nid,
+                                    is_sdxl=is_sdxl,
+                                    is_masked=is_masked,
+                                    is_video=is_video,
+                                    is_a14b=is_a14b,
+                                    is_z_image=is_z_image,
                                 )
                                 await _emit_progress(
                                     progress_callback,

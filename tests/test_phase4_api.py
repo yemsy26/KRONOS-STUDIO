@@ -100,7 +100,7 @@ async def test_system_status_telemetry_models_profiles_and_vram_free(tmp_path: P
         prof_body = profiles.json()
         assert len(prof_body["profiles"]) == 6
         engine_ids = [e["id"] for e in prof_body["image_engines"]]
-        assert engine_ids == ["flux_kontext", "sdxl_checkpoint"]
+        assert engine_ids == ["z_image_turbo", "flux_kontext", "sdxl_checkpoint"]
         sdxl_meta = next(e for e in prof_body["image_engines"] if e["id"] == "sdxl_checkpoint")
         assert sdxl_meta["available"] is True
         assert "demo_sdxl_photoreal.safetensors" in sdxl_meta["checkpoints"]

@@ -55,6 +55,15 @@ TYPO_CORRECTIONS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"\bcorrije\b", re.IGNORECASE), "corrige", "corrije -> corrige"),
     (re.compile(r"\bslen\b", re.IGNORECASE), "salen", "slen -> salen"),
     (re.compile(r"\bjven\b", re.IGNORECASE), "joven", "jven -> joven"),
+    (re.compile(r"\bcuermpo\b", re.IGNORECASE), "cuerpo", "cuermpo -> cuerpo"),
+    (re.compile(r"\bcuerop\b", re.IGNORECASE), "cuerpo", "cuerop -> cuerpo"),
+    (re.compile(r"\benetero\b", re.IGNORECASE), "entero", "enetero -> entero"),
+    (re.compile(r"\bcompelto\b", re.IGNORECASE), "completo", "compelto -> completo"),
+    (re.compile(r"\bconpleto\b", re.IGNORECASE), "completo", "conpleto -> completo"),
+    (re.compile(r"\bpierta\b", re.IGNORECASE), "pierna", "pierta -> pierna"),
+    (re.compile(r"\bpiertas\b", re.IGNORECASE), "piernas", "piertas -> piernas"),
+    (re.compile(r"\biamgen\b", re.IGNORECASE), "imagen", "iamgen -> imagen"),
+    (re.compile(r"\bpallaso\b", re.IGNORECASE), "payaso", "pallaso -> payaso"),
 )
 
 # High-frequency Spanish visual vocabulary for conservative fuzzy typo correction (1-edit / transposition)
@@ -87,6 +96,7 @@ SPANISH_VISUAL_VOCAB: frozenset[str] = frozenset(
         "informática", "informatica", "oficina", "estudio", "cafetería", "cafeteria",
         "parque", "bosque", "ciudad", "calle", "ventana", "balcón", "balcon", "terraza",
         "baño", "cocina", "sala", "gimnasio", "atardecer", "amanecer", "noche", "soleado",
+        "interior", "composición", "composicion", "payaso", "taller", "jardín", "jardin",
         "lluvia", "nieve", "madera", "metal", "cristal", "agua", "arena", "iluminación",
         "iluminacion", "luminoso", "luminosa", "sombra", "sombras", "fondo", "escena", "detalle", "detalles",
         "fuego", "llamas", "ardiendo", "furia", "chispas", "humo", "niebla", "rayos", "hielo",
@@ -1056,6 +1066,59 @@ def audit_prompt_hallucinations(
                 f"User explicitly requested a '{effect.effect_id}' effect, but `positive_prompt` omitted it. "
                 "Describe the effect anchored directly onto the subject/scene and its realistic light interaction."
             )
+
+    # 6. Hallucinated blank white/studio backdrop when the user asked for a real room or setting
+    explicit_setting_cues = (
+        "cuarto",
+        "habitación",
+        "habitacion",
+        "dormitorio",
+        "sala",
+        "cocina",
+        "baño",
+        "bano",
+        "oficina",
+        "taller",
+        "playa",
+        "calle",
+        "jardín",
+        "jardin",
+        "parque",
+        "bosque",
+        "cafetería",
+        "cafeteria",
+        "bedroom",
+        "room",
+        "kitchen",
+        "beach",
+        "street",
+        "garden",
+    )
+    white_backdrop_request_cues = (
+        "fondo blanco",
+        "estudio blanco",
+        "fondo neutro",
+        "white background",
+        "plain white",
+        "neutral white",
+    )
+    white_backdrop_outputs = (
+        "neutral white background",
+        "plain white background",
+        "solid white background",
+        "white studio background",
+        "seamless white backdrop",
+    )
+    if (
+        mode == "t2i"
+        and any(s in user_low for s in explicit_setting_cues)
+        and not any(w in user_low for w in white_backdrop_request_cues)
+        and any(wb in pos_low for wb in white_backdrop_outputs)
+    ):
+        issues.append(
+            "User requested a concrete room/environment, but `positive_prompt` replaced it with a "
+            "blank white studio background. Depict the exact real setting the user requested."
+        )
 
     return issues
 

@@ -63,6 +63,11 @@ class Settings(BaseSettings):
     sdxl_extra_checkpoints_dir: Path | None = None
     sdxl_fast_lora: str = "dmd2_sdxl_4step_lora_fp16.safetensors"
 
+    # Next-gen fast photorealistic T2I engine: Z-Image-Turbo (6B S3-DiT GGUF + Qwen3-4B + ae.safetensors)
+    z_image_turbo_unet: str = "z-image-turbo-Q5_K_M.gguf"
+    z_image_text_encoder: str = "Qwen_3_4b-Q6_K.gguf"
+    z_image_vae: str = "ae.safetensors"
+
     # Optional Impact Pack Face/Hand Detailer models (external ComfyUI runtime)
     detailer_face_model: str = "bbox/face_yolov8m.pt"
     detailer_hand_model: str = "bbox/hand_yolov8s.pt"
@@ -224,6 +229,26 @@ class Settings(BaseSettings):
         return {
             "flux_turbo_available": self._has_model_file(("loras",), self.flux_turbo_lora),
             "sdxl_dmd2_available": self._has_model_file(("loras",), self.sdxl_fast_lora),
+        }
+
+    def detect_local_z_image_assets(self) -> dict[str, object]:
+        """Detect local Z-Image-Turbo 6B GGUF + Qwen3-4B text encoder + shared ae.safetensors VAE."""
+        unet_ok = self._has_model_file(("diffusion_models", "unet"), self.z_image_turbo_unet)
+        enc_ok = self._has_model_file(("text_encoders", "clip"), self.z_image_text_encoder)
+        vae_ok = self._has_model_file(("vae",), self.z_image_vae)
+        missing: list[str] = []
+        if not unet_ok:
+            missing.append(self.z_image_turbo_unet)
+        if not enc_ok:
+            missing.append(self.z_image_text_encoder)
+        if not vae_ok:
+            missing.append(self.z_image_vae)
+        return {
+            "available": unet_ok and enc_ok and vae_ok,
+            "unet_name": self.z_image_turbo_unet,
+            "text_encoder": self.z_image_text_encoder,
+            "vae_name": self.z_image_vae,
+            "missing_files": missing,
         }
 
     def detect_local_video_assets(self) -> dict[str, object]:

@@ -25,6 +25,7 @@ from backend.core.profiles import (
     get_quality_preset,
     get_sdxl_recipe,
     get_video_recipe,
+    get_z_image_recipe,
     resolve_preset_resolution,
     snap_video_dimension,
     snap_video_frames,
@@ -471,7 +472,18 @@ SDXL_FULL_BODY_NEGATIVE_GUARDS = (
     "headless",
     "out of frame",
     "close-up",
+    "cut-off legs",
     "cut-off feet",
+    "cropped legs",
+    "missing legs",
+    "waist-up",
+    "thigh-up",
+    "knee-up",
+    "half body",
+    "upper body",
+    "severed limbs",
+    "disconnected limbs",
+    "floating limbs",
     "extra toes",
     "polydactyly",
     "deformed foot",
@@ -508,15 +520,36 @@ TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 FULL_BODY_PATTERNS = (
     "cuerpo completo",
     "cuerpo entero",
+    "composición completa del cuerpo",
+    "composicion completa del cuerpo",
+    "cuerpo en su totalidad",
+    "todo el cuerpo",
+    "toda la figura",
+    "figura completa",
+    "plano entero",
+    "plano general",
     "de pies a cabeza",
     "pies a cabeza",
+    "de la cabeza a los pies",
+    "cabeza a los pies",
+    "cabeza a pies",
     "full body",
     "full-body",
     "full length",
     "full-length",
     "head to toe",
     "head-to-toe",
+    "head to feet",
     "standing full",
+    "entire body",
+)
+FULL_BODY_PORTRAIT_LENS_RE = re.compile(
+    r"\b(?:85|105|135|200)\s*mm(?:\s+(?:portrait\s+)?lens)?\b",
+    flags=re.IGNORECASE,
+)
+FULL_BODY_SHALLOW_DOF_RE = re.compile(
+    r"\b(?:very\s+)?shallow\s+depth\s+of\s+field\b|\b(?:heavy|creamy)\s+bokeh\b",
+    flags=re.IGNORECASE,
 )
 
 SPANISH_META_OPENERS = (
@@ -919,7 +952,11 @@ class PromptTranslator:
         engine_label = (
             "SDXL photorealistic checkpoint (real CFG + active negative_prompt)"
             if image_engine == "sdxl_checkpoint"
-            else "FLUX.1 Kontext Dev"
+            else (
+                "Z-Image-Turbo 6B (Qwen3-4B encoder · 8-step photorealistic S3-DiT)"
+                if image_engine == "z_image_turbo"
+                else "FLUX.1 Kontext Dev"
+            )
         )
         if mode == "edit" and has_mask:
             mode_instructions = (
@@ -983,11 +1020,18 @@ class PromptTranslator:
                 "  6. Setting & Environment (grounded, concrete location matching the subject and mood).\n"
                 "- Write `positive_prompt` as a concrete, vivid, direct ENGLISH visual description of the scene.\n"
                 + (
-                    "- SDXL CLIP OPTIMIZATION: Front-load the most critical visual tokens (subject, traits, "
-                    "posture, framing, materials, lighting, lens) concisely inside the first 65 words, and craft "
-                    "a rich profile-aligned `negative_prompt` (SDXL actively uses it via CFG).\n"
+                    "- SDXL CLIP OPTIMIZATION: Keep `positive_prompt` ultra-concise (45-65 words MAX) "
+                    "front-loading the critical tokens (shot distance, subject, posture, feet/floor, "
+                    "setting, 28mm-35mm lens, lighting) inside CLIP's 75-token window, and craft a rich "
+                    "profile-aligned `negative_prompt` (SDXL actively uses it via CFG).\n"
                     if image_engine == "sdxl_checkpoint"
-                    else ""
+                    else (
+                        "- Z-IMAGE-TURBO Qwen3-4B OPTIMIZATION: Describe concrete natural textures, "
+                        "exact room/environment geometry, framing distance, natural lighting, and clear "
+                        "anatomical posture in fluent natural English prose (60-110 words).\n"
+                        if image_engine == "z_image_turbo"
+                        else ""
+                    )
                 )
                 + "- NEVER start with 'I will generate...', 'Generaré una imagen...', or any Spanish words.\n"
                 "- Leave `edit_instruction` as an empty string `\"\"`.\n"
@@ -1048,13 +1092,15 @@ class PromptTranslator:
         elif is_full_body:
             full_body_rule = (
                 "\nMANDATORY FULL-BODY STANDING FRAMING REQUIREMENT:\n"
-                "- The user explicitly requested FULL BODY ('cuerpo completo') standing.\n"
+                "- The user explicitly requested FULL BODY ('cuerpo completo / cuerpo entero') standing.\n"
                 "- START `positive_prompt` immediately with a distant wide full-body framing showing the "
-                "subject's FULL HEAD, FACE, and FEET completely visible inside the frame with ample headroom "
-                "(e.g. 'Distant wide full-body photograph showing the entire standing figure from full head "
-                "and face down to the feet completely visible inside the frame, ample headroom...').\n"
-                "- Always describe both the person's face/hair/head clearly AND their feet/ground contact so "
-                "neither the head nor the feet are ever cropped.\n"
+                "subject's FULL HEAD, FACE, LEGS, and FEET completely visible inside the frame with ample "
+                "headroom and floor space below the feet (e.g. 'Distant wide full-body shot on a 28mm "
+                "wide-angle lens showing the entire standing figure from head and face down to bare feet "
+                "on the floor, ample headroom...').\n"
+                "- NEVER write `85mm`, `105mm`, `shallow depth of field`, `close-up`, `waist-up`, or "
+                "`neutral white background` when a room/location was requested — ALWAYS use a wide-angle "
+                "24mm-35mm lens with natural deep focus so both head and feet stay 100% inside the frame.\n"
             )
         else:
             full_body_rule = ""
@@ -1964,6 +2010,10 @@ class PromptTranslator:
                 )
 
         # Posture-coherent reinforcement for full-body framing (front-loaded for CLIP-L)
+        if is_full_body:
+            # Telephoto portrait lenses (85mm+) and shallow DoF fight full-body framing in SDXL/DiT
+            positive = FULL_BODY_PORTRAIT_LENS_RE.sub("28mm wide-angle lens", positive)
+            positive = FULL_BODY_SHALLOW_DOF_RE.sub("natural deep focus", positive)
         lowered_pos = positive.lower()
         effective_posture = posture if posture != "standing" else detect_posture(positive)
         first_chunk = " ".join(lowered_pos.split()[:22])
@@ -2089,12 +2139,21 @@ class PromptTranslator:
             edit_instruction = ""
 
         is_sdxl = image_engine == "sdxl_checkpoint"
+        is_z_image = image_engine == "z_image_turbo"
         resolved_ckpt = checkpoint_name or (
             "unrealvisionXLPhotoreal_cinematicEdition.safetensors"
             if is_sdxl
-            else "flux1-kontext-dev-Q4_K_M.gguf"
+            else (
+                "z-image-turbo-Q5_K_M.gguf"
+                if is_z_image
+                else "flux1-kontext-dev-Q4_K_M.gguf"
+            )
         )
-        engine_display = "SDXL" if is_sdxl else "FLUX.1 Kontext Dev"
+        engine_display = (
+            "SDXL"
+            if is_sdxl
+            else ("Z-Image-Turbo" if is_z_image else "FLUX.1 Kontext Dev")
+        )
 
         assistant_reply = str(raw_obj.get("assistant_reply") or "").strip()
         if not assistant_reply:
@@ -2119,8 +2178,24 @@ class PromptTranslator:
             except (TypeError, ValueError):
                 seed = _generate_seed()
 
-        use_fast_lora = bool(param_overrides.get("use_fast_lora")) and preset_id == "fast" and not has_mask
-        if is_sdxl:
+        use_fast_lora = (
+            bool(param_overrides.get("use_fast_lora"))
+            and preset_id == "fast"
+            and not has_mask
+            and not is_z_image
+        )
+        default_shift: float | None = None
+        if is_z_image:
+            z_recipe = get_z_image_recipe(preset_id)
+            default_guidance = z_recipe.cfg
+            default_steps = z_recipe.steps
+            default_sampler = z_recipe.sampler_name
+            default_scheduler = z_recipe.scheduler
+            default_denoise = 1.0
+            default_pag_scale = 0.0
+            default_hires_polish = False
+            default_shift = z_recipe.shift
+        elif is_sdxl:
             sdxl_recipe = get_sdxl_recipe(preset_id, use_fast_lora=use_fast_lora)
             default_guidance = sdxl_recipe.cfg
             default_steps = sdxl_recipe.steps
@@ -2163,7 +2238,10 @@ class PromptTranslator:
         # - Intelligent 'auto' mode delegates to `anatomy_plan.detailer_mode` (context-aware).
         # - Omitted (legacy/direct API): 'off' by default except surgical SDXL enhance_fix edits.
         resolved_detailer: DetailerMode = "off"
-        if raw_detailer in ("face", "face_hands"):
+        if is_z_image:
+            # Z-Image-Turbo uses AuraFlow cfg=1.0 (not SDXL/FLUX FaceDetailer) and renders faces/hands natively
+            resolved_detailer = "off"
+        elif raw_detailer in ("face", "face_hands"):
             resolved_detailer = raw_detailer  # type: ignore[assignment]
         elif raw_detailer == "off":
             resolved_detailer = "off"
@@ -2197,6 +2275,7 @@ class PromptTranslator:
             hires_polish=bool(param_overrides.get("hires_polish", default_hires_polish)),
             use_fast_lora=use_fast_lora and ("steps" not in param_overrides or param_overrides.get("steps") is None),
             detailer_mode=resolved_detailer,
+            shift=default_shift,
         )
 
         interpreted_spanish = "" if looks_like_english_only(user_prompt) else user_prompt

@@ -62,22 +62,62 @@ SDXL_PRESET_RESOLUTIONS: dict[QualityPresetId, dict[AspectKind, tuple[int, int]]
     "fast": {
         "square": (1024, 1024),
         "portrait": (832, 1216),
-        "full_body": (832, 1216),
+        "full_body": (768, 1344),
         "landscape": (1216, 832),
     },
     "balanced": {
         "square": (1024, 1024),
         "portrait": (832, 1216),
-        "full_body": (832, 1216),
+        "full_body": (768, 1344),
         "landscape": (1216, 832),
     },
     "quality": {
         "square": (1024, 1024),
         "portrait": (896, 1280),
-        "full_body": (896, 1280),
+        "full_body": (768, 1344),
         "landscape": (1280, 896),
     },
 }
+
+Z_IMAGE_PRESET_RESOLUTIONS: dict[QualityPresetId, dict[AspectKind, tuple[int, int]]] = {
+    "fast": {
+        "square": (1024, 1024),
+        "portrait": (832, 1216),
+        "full_body": (768, 1344),
+        "landscape": (1216, 832),
+    },
+    "balanced": {
+        "square": (1024, 1024),
+        "portrait": (832, 1216),
+        "full_body": (768, 1344),
+        "landscape": (1216, 832),
+    },
+    "quality": {
+        "square": (1024, 1024),
+        "portrait": (896, 1280),
+        "full_body": (768, 1344),
+        "landscape": (1280, 896),
+    },
+}
+
+
+class ZImageRecipe(BaseModel):
+    steps: int
+    cfg: float = 1.0
+    shift: float = 3.0
+    sampler_name: str = "res_multistep"
+    scheduler: str = "simple"
+
+
+Z_IMAGE_PRESET_RECIPES: dict[QualityPresetId, ZImageRecipe] = {
+    "fast": ZImageRecipe(steps=8, cfg=1.0, shift=3.0),
+    "balanced": ZImageRecipe(steps=9, cfg=1.0, shift=3.0),
+    "quality": ZImageRecipe(steps=10, cfg=1.0, shift=3.0),
+}
+
+
+def get_z_image_recipe(preset_id: QualityPresetId) -> ZImageRecipe:
+    return Z_IMAGE_PRESET_RECIPES.get(preset_id, Z_IMAGE_PRESET_RECIPES["fast"])
 
 
 class SDXLRecipe(BaseModel):
@@ -296,6 +336,8 @@ def resolve_preset_resolution(
     """Return optimal native resolution for `(preset, aspect_kind, image_engine)`."""
     if image_engine == "sdxl_checkpoint":
         return SDXL_PRESET_RESOLUTIONS[preset.id][aspect_kind]
+    if image_engine == "z_image_turbo":
+        return Z_IMAGE_PRESET_RESOLUTIONS[preset.id][aspect_kind]
     return preset.resolutions[aspect_kind]
 
 
@@ -358,8 +400,9 @@ PROFILES: dict[str, GenerationProfile] = {
             "Never invent unrelated people, props, accessories, or locations, and never override a lying or "
             "seated pose into standing.\n"
             "2. REAL PEOPLE (only when the user asks for a person): Describe an unretouched candid/editorial "
-            "DSLR photograph (35mm or 85mm lens, natural skin texture, stray hairs, authentic lighting, true "
-            "shadows). NEVER produce anime, digital painting, CGI gloss, or porcelain doll faces.\n"
+            "DSLR photograph (28mm or 35mm wide-angle lens for full-body/rooms, or 50mm-85mm ONLY for "
+            "close-up headshots, natural skin texture, stray hairs, authentic lighting, true shadows). "
+            "NEVER produce anime, digital painting, CGI gloss, or porcelain doll faces.\n"
             "3. OBJECTS, PRODUCTS & SCENES (when the user asks for objects/places): Focus strictly on the "
             "requested object's physical geometry, authentic materials (metal, glass, leather, wood, ceramic, "
             "fabric), directional lighting, shadows, and natural camera depth of field.\n"

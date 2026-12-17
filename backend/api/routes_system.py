@@ -129,11 +129,25 @@ async def get_profiles(container: ContainerDep) -> dict[str, Any]:
     flux_ready = (
         container.settings.comfyui_models_root / "unet" / container.settings.flux_kontext_unet
     ).exists()
+    z_image_info = container.settings.detect_local_z_image_assets()
+    z_image_ready = bool(z_image_info["available"])
     image_engines = [
+        {
+            "id": "z_image_turbo",
+            "label": "Z-Image-Turbo",
+            "description": (
+                "Motor T2I 2026 (6B GGUF + Qwen3-4B · 8 pasos · ~12s · fotorrealismo y cuerpo completo superior; "
+                "al adjuntar foto delega edición a FLUX.1 Kontext)"
+            ),
+            "default_checkpoint": str(z_image_info["unet_name"]),
+            "checkpoints": [str(z_image_info["unet_name"])] if z_image_ready else [],
+            "available": z_image_ready,
+            "supports_negative_cfg": False,
+        },
         {
             "id": "flux_kontext",
             "label": "FLUX.1 Kontext",
-            "description": "Motor por defecto · T2I y edición guiada con ReferenceLatent",
+            "description": "T2I y edición guiada con ReferenceLatent (12B Q4_K_M)",
             "default_checkpoint": container.settings.flux_kontext_unet,
             "checkpoints": [container.settings.flux_kontext_unet] if flux_ready else [],
             "available": flux_ready,
@@ -142,7 +156,7 @@ async def get_profiles(container: ContainerDep) -> dict[str, Any]:
         {
             "id": "sdxl_checkpoint",
             "label": "SDXL",
-            "description": "Checkpoints SDXL locales · CFG + prompt negativo real, muestreo ágil",
+            "description": "Checkpoints SDXL locales · CFG + prompt negativo real e inpainting local",
             "default_checkpoint": (
                 sdxl_ckpts[0] if sdxl_ckpts else container.settings.sdxl_default_checkpoint
             ),
@@ -153,7 +167,7 @@ async def get_profiles(container: ContainerDep) -> dict[str, Any]:
     ]
     video_info = container.settings.detect_local_video_assets()
     fast_loras = container.settings.detect_local_fast_loras()
-    has_any_image_engine = len(sdxl_ckpts) > 0 or flux_ready
+    has_any_image_engine = z_image_ready or len(sdxl_ckpts) > 0 or flux_ready
     a14b_i2v_ok = bool(video_info.get("a14b_i2v_available"))
     a14b_t2v_native = bool(video_info.get("a14b_t2v_available"))
     a14b_t2v_via_keyframe = (not a14b_t2v_native) and a14b_i2v_ok and has_any_image_engine

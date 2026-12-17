@@ -476,18 +476,18 @@ async def test_full_body_posture_coherence_for_lying_and_seated() -> None:
     assert (plan_vb.params.width, plan_vb.params.height) == (704, 1280)
     assert "standing" not in plan_vb.positive_prompt.lower()
 
-    # SDXL full_body uses 832x1216 (fast/balanced) & 896x1280 (quality) + anti-cropped-head negative guards
+    # SDXL full_body uses native 9:16 bucket 768x1344 (1.03 MP, preventing >1.05 MP limb-splitting)
     fake_sdxl = FakeLLMClient(
         responses=[
             (
                 '{"positive_prompt": "Candid outdoor photograph of an Asian woman standing in a sunlit garden.", '
                 '"negative_prompt": "anime, blurry", "edit_instruction": "", '
-                '"assistant_reply": "Generando retrato SDXL cuerpo completo.", "reasoning": "832x1216 SDXL."}'
+                '"assistant_reply": "Generando retrato SDXL cuerpo completo.", "reasoning": "768x1344 SDXL."}'
             ),
             (
                 '{"positive_prompt": "Candid outdoor photograph of an Asian woman standing in a sunlit garden.", '
                 '"negative_prompt": "anime, blurry", "edit_instruction": "", '
-                '"assistant_reply": "Generando retrato SDXL máxima.", "reasoning": "896x1280 SDXL."}'
+                '"assistant_reply": "Generando retrato SDXL máxima.", "reasoning": "768x1344 SDXL."}'
             ),
         ]
     )
@@ -499,10 +499,10 @@ async def test_full_body_posture_coherence_for_lying_and_seated() -> None:
         image_engine="sdxl_checkpoint",
         quality_preset="fast",
     )
-    assert (plan_sdxl_fast.params.width, plan_sdxl_fast.params.height) == (832, 1216)
+    assert (plan_sdxl_fast.params.width, plan_sdxl_fast.params.height) == (768, 1344)
     assert "full head, face and feet" in plan_sdxl_fast.positive_prompt.lower()
     assert "ample headroom" in plan_sdxl_fast.positive_prompt.lower()
-    for guard in ("cropped head", "headless", "out of frame", "close-up"):
+    for guard in ("cropped head", "headless", "out of frame", "close-up", "cut-off legs", "waist-up"):
         assert guard in plan_sdxl_fast.negative_prompt.lower()
 
     plan_sdxl_qual = await translator.translate(
@@ -513,7 +513,7 @@ async def test_full_body_posture_coherence_for_lying_and_seated() -> None:
         image_engine="sdxl_checkpoint",
         quality_preset="quality",
     )
-    assert (plan_sdxl_qual.params.width, plan_sdxl_qual.params.height) == (896, 1280)
+    assert (plan_sdxl_qual.params.width, plan_sdxl_qual.params.height) == (768, 1344)
     assert plan_sdxl_qual.params.steps == 30
     assert plan_sdxl_qual.params.sampler_name == "dpmpp_2m_sde_gpu"
     assert plan_sdxl_qual.params.pag_scale == 2.5
