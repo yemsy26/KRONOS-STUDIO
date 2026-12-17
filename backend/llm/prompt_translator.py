@@ -1090,18 +1090,30 @@ class PromptTranslator:
                 "- NEVER convert the seated pose into a standing pose.\n"
             )
         elif is_full_body:
-            full_body_rule = (
-                "\nMANDATORY FULL-BODY STANDING FRAMING REQUIREMENT:\n"
-                "- The user explicitly requested FULL BODY ('cuerpo completo / cuerpo entero') standing.\n"
-                "- START `positive_prompt` immediately with a distant wide full-body framing showing the "
-                "subject's FULL HEAD, FACE, LEGS, and FEET completely visible inside the frame with ample "
-                "headroom and floor space below the feet (e.g. 'Distant wide full-body shot on a 28mm "
-                "wide-angle lens showing the entire standing figure from head and face down to bare feet "
-                "on the floor, ample headroom...').\n"
-                "- NEVER write `85mm`, `105mm`, `shallow depth of field`, `close-up`, `waist-up`, or "
-                "`neutral white background` when a room/location was requested — ALWAYS use a wide-angle "
-                "24mm-35mm lens with natural deep focus so both head and feet stay 100% inside the frame.\n"
-            )
+            if image_engine == "z_image_turbo":
+                full_body_rule = (
+                    "\nMANDATORY FULL-BODY STANDING FRAMING REQUIREMENT:\n"
+                    "- The user explicitly requested FULL BODY ('cuerpo completo / cuerpo entero') standing.\n"
+                    "- START `positive_prompt` immediately with a balanced full-body composition on a 35mm lens "
+                    "framing the entire standing figure cleanly from head and face down to feet/footwear "
+                    "filling ~75% of the vertical frame height, with comfortable headroom and visible floor "
+                    "underneath (never distant/tiny in the frame, and never cropped at knees/ankles).\n"
+                    "- NEVER write `85mm`, `105mm`, `shallow depth of field`, `close-up`, `waist-up`, or "
+                    "`neutral white background` when a room/location was requested.\n"
+                )
+            else:
+                full_body_rule = (
+                    "\nMANDATORY FULL-BODY STANDING FRAMING REQUIREMENT:\n"
+                    "- The user explicitly requested FULL BODY ('cuerpo completo / cuerpo entero') standing.\n"
+                    "- START `positive_prompt` immediately with a distant wide full-body framing showing the "
+                    "subject's FULL HEAD, FACE, LEGS, and FEET completely visible inside the frame with ample "
+                    "headroom and floor space below the feet (e.g. 'Distant wide full-body shot on a 28mm "
+                    "wide-angle lens showing the entire standing figure from head and face down to feet/footwear "
+                    "on the floor, ample headroom...').\n"
+                    "- NEVER write `85mm`, `105mm`, `shallow depth of field`, `close-up`, `waist-up`, or "
+                    "`neutral white background` when a room/location was requested — ALWAYS use a wide-angle "
+                    "24mm-35mm lens with natural deep focus so both head and feet stay 100% inside the frame.\n"
+                )
         else:
             full_body_rule = ""
 
@@ -2034,15 +2046,26 @@ class PromptTranslator:
                     )
             else:
                 has_head_face = any(cue in lowered_pos for cue in HEAD_FACE_CUES)
-                if not has_front_wide or not has_head_face:
+                if image_engine == "z_image_turbo":
+                    if not has_front_wide:
+                        positive = (
+                            "Full-body photograph on a 35mm lens showing the entire standing figure from "
+                            f"head and face down to feet completely visible inside the frame, {positive}"
+                        )
+                    elif not has_floor_feet:
+                        positive = (
+                            f"{positive.rstrip('.')}. Full head, face, and feet grounded on the floor "
+                            "completely visible inside the frame."
+                        )
+                elif not has_front_wide:
                     positive = (
                         "Distant wide full-body shot, full head, face and feet completely visible "
                         f"inside the frame, ample headroom, {positive}"
                     )
-                elif not has_floor_feet:
+                elif not has_head_face or not has_floor_feet:
                     positive = (
-                        f"{positive.rstrip('.')}. Distant wide full-body framing with full head, face, "
-                        "and feet completely visible inside the frame and ample headroom."
+                        f"{positive.rstrip('.')}. Full head, face and feet completely visible "
+                        "inside the frame with ample headroom."
                     )
             lowered_pos = positive.lower()
 
