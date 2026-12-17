@@ -47,7 +47,13 @@ export const api = {
     imageEngines: ImageEngineOption[];
     videoEngines: VideoEngineOption[];
     videoPresets: VideoPreset[];
+    videoPresetsByEngine: Record<string, VideoPreset[]>;
     detailer: DetailerCapabilities | null;
+    accelerators: {
+      sage_attention: boolean;
+      flux_turbo_available: boolean;
+      sdxl_dmd2_available: boolean;
+    };
   }> => {
     const data = await requestJson<{
       profiles: GenerationProfile[];
@@ -55,7 +61,13 @@ export const api = {
       image_engines?: ImageEngineOption[];
       video_engines?: VideoEngineOption[];
       video_presets?: VideoPreset[];
+      video_presets_by_engine?: Record<string, VideoPreset[]>;
       detailer?: DetailerCapabilities;
+      accelerators?: {
+        sage_attention?: boolean;
+        flux_turbo_available?: boolean;
+        sdxl_dmd2_available?: boolean;
+      };
     }>("/api/system/profiles");
     return {
       profiles: data.profiles,
@@ -63,7 +75,13 @@ export const api = {
       imageEngines: data.image_engines ?? [],
       videoEngines: data.video_engines ?? [],
       videoPresets: data.video_presets ?? [],
+      videoPresetsByEngine: data.video_presets_by_engine ?? {},
       detailer: data.detailer ?? null,
+      accelerators: {
+        sage_attention: Boolean(data.accelerators?.sage_attention),
+        flux_turbo_available: Boolean(data.accelerators?.flux_turbo_available),
+        sdxl_dmd2_available: Boolean(data.accelerators?.sdxl_dmd2_available),
+      },
     };
   },
   freeVram: () =>
@@ -158,6 +176,16 @@ export const api = {
   },
   cancelJob: (jobId: string) =>
     requestJson<{ job_id: string; cancel_requested: boolean }>(`/api/jobs/${jobId}/cancel`, {
+      method: "POST",
+    }),
+
+  stitchSceneVideo: (chatId: string, assetId: string) =>
+    requestJson<{
+      asset: AssetRecord;
+      clip_count: number;
+      duration_s: number;
+      generation_id: string;
+    }>(`/api/chats/${chatId}/videos/${assetId}/stitch`, {
       method: "POST",
     }),
 };

@@ -29,6 +29,7 @@ import type {
   ModalityId,
   QualityPresetId,
   VideoAspectKind,
+  VideoEngineId,
   VideoEngineOption,
   VideoPreset,
 } from "../types";
@@ -83,6 +84,7 @@ interface ComposerProps {
   autoMode: boolean;
   profileId: string;
   imageEngine: ImageEngineId;
+  videoEngine: VideoEngineId;
   checkpointName: string;
   imageEngines: ImageEngineOption[];
   videoEngines: VideoEngineOption[];
@@ -105,6 +107,7 @@ interface ComposerProps {
   onAutoModeChange: (auto: boolean) => void;
   onProfileChange: (p: string) => void;
   onImageEngineChange: (engine: ImageEngineId) => void;
+  onVideoEngineChange: (engine: VideoEngineId) => void;
   onCheckpointChange: (ckpt: string) => void;
   onQualityPresetChange: (q: QualityPresetId) => void;
   onDetailerModeChange: (m: DetailerMode) => void;
@@ -124,6 +127,7 @@ export function Composer({
   autoMode,
   profileId,
   imageEngine,
+  videoEngine,
   checkpointName,
   imageEngines,
   videoEngines,
@@ -146,6 +150,7 @@ export function Composer({
   onAutoModeChange,
   onProfileChange,
   onImageEngineChange,
+  onVideoEngineChange,
   onCheckpointChange,
   onQualityPresetChange,
   onDetailerModeChange,
@@ -164,11 +169,14 @@ export function Composer({
   const sdxlOption = imageEngines.find((e) => e.id === "sdxl_checkpoint");
   const sdxlCheckpoints = sdxlOption?.checkpoints ?? [];
   const sdxlAvailable = Boolean(sdxlOption?.available);
-  const wanOption = videoEngines.find((e) => e.id === "wan22_ti2v_5b");
-  const videoAvailable = Boolean(wanOption?.available);
+  const wan5bOption = videoEngines.find((e) => e.id === "wan22_ti2v_5b");
+  const wan14bOption = videoEngines.find((e) => e.id === "wan22_a14b_cine");
+  const videoAvailable = Boolean(wan5bOption?.available || wan14bOption?.available);
+  const wan14bAvailable = Boolean(wan14bOption?.available);
   const isVideo = modality === "video";
   const isVideoContinuation = isVideo && attachedAsset?.asset_type === "video";
   const activeVideoPreset = videoPresets.find((p) => p.id === qualityPreset);
+  const activeVideoFps = activeVideoPreset?.fps ?? (videoEngine === "wan22_a14b_cine" ? 16 : 24);
   const canSubmit =
     prompt.trim().length > 0 &&
     !isGenerating &&
@@ -273,8 +281,8 @@ export function Composer({
                 onClick={() => onModalityChange("video")}
                 title={
                   videoAvailable
-                    ? "Wan 2.2 TI2V 5B (Texto-a-Video e Imagen-a-Video en 8 GB VRAM)"
-                    : `Modelos Wan 2.2 faltantes: ${(wanOption?.missing_files ?? []).join(", ")}`
+                    ? "Wan 2.2 (Cine 14B LightX2V 4p y Compacto 5B en 8 GB VRAM)"
+                    : `Modelos Wan 2.2 faltantes: ${(wan5bOption?.missing_files ?? []).join(", ")}`
                 }
                 className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                   isVideo
@@ -289,11 +297,40 @@ export function Composer({
 
             {isVideo ? (
               <div
-                className="inline-flex items-center gap-1.5 rounded-lg border border-fuchsia-500/30 bg-fuchsia-500/10 px-2.5 py-1 text-[11px] font-medium text-fuchsia-200"
-                title={wanOption?.description ?? "Wan 2.2 TI2V 5B (GGUF Q5_K_M · 24 fps)"}
+                className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5 text-[11px]"
+                title="Motor de video Wan 2.2 en ComfyUI"
               >
-                <Cpu className="h-3 w-3 text-fuchsia-300" />
-                <span>Wan 2.2 TI2V 5B</span>
+                <Cpu className="mx-1.5 h-3 w-3 text-fuchsia-400/80" />
+                <button
+                  type="button"
+                  disabled={isGenerating || !wan14bAvailable}
+                  onClick={() => onVideoEngineChange("wan22_a14b_cine")}
+                  title={
+                    wan14bAvailable
+                      ? wan14bOption?.description ?? "Wan 2.2 A14B MoE + LightX2V 4 pasos (16 fps)"
+                      : `Wan 2.2 Cine 14B faltante: ${(wan14bOption?.missing_files ?? []).join(", ")}`
+                  }
+                  className={`rounded-md px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                    videoEngine === "wan22_a14b_cine" && wan14bAvailable
+                      ? "bg-fuchsia-500/20 text-fuchsia-200 ring-1 ring-fuchsia-500/40"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Cine 14B (4p)
+                </button>
+                <button
+                  type="button"
+                  disabled={isGenerating || !wan5bOption?.available}
+                  onClick={() => onVideoEngineChange("wan22_ti2v_5b")}
+                  title={wan5bOption?.description ?? "Wan 2.2 TI2V 5B compacto (24 fps)"}
+                  className={`rounded-md px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                    videoEngine === "wan22_ti2v_5b" || !wan14bAvailable
+                      ? "bg-fuchsia-500/20 text-fuchsia-200 ring-1 ring-fuchsia-500/40"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  5B Compacto
+                </button>
               </div>
             ) : (
               <>
@@ -446,9 +483,9 @@ export function Composer({
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                 <span>
                   {isVideoContinuation
-                    ? `Continuación activa · último cuadro bloqueado · ${attachedAsset?.width && attachedAsset?.height ? `${attachedAsset.width}×${attachedAsset.height}` : "misma resolución"} · 24 fps`
+                    ? `Continuación activa · último cuadro bloqueado · ${attachedAsset?.width && attachedAsset?.height ? `${attachedAsset.width}×${attachedAsset.height}` : "misma resolución"} · ${activeVideoFps} fps`
                     : isVideo
-                      ? `Automático activo · ${activeVideoPreset?.description ?? "Wan 2.2 · 24 fps · encuadre y movimiento automáticos"}`
+                      ? `Automático activo · ${activeVideoPreset?.description ?? `Wan 2.2 · ${activeVideoFps} fps · encuadre y movimiento automáticos`}`
                       : "Automático activo · perfil, encuadre y refinado inteligente (rostro · manos · pies)"}
                 </span>
               </div>
@@ -620,7 +657,7 @@ export function Composer({
               <div className="mt-1.5 flex items-center gap-2">
                 <input
                   type="number"
-                  min={8}
+                  min={4}
                   max={40}
                   placeholder={
                     isVideo
@@ -758,10 +795,12 @@ export function Composer({
                     >
                       {isVideoContinuation
                         ? attachedAsset.width && attachedAsset.height
-                          ? `Misma resolución (${attachedAsset.width}×${attachedAsset.height} · 24 fps)`
-                          : "Wan 2.2 Continuación · 24 fps"
+                          ? `Misma resolución (${attachedAsset.width}×${attachedAsset.height} · ${activeVideoFps} fps)`
+                          : `Wan 2.2 Continuación · ${activeVideoFps} fps`
                         : isVideo
-                          ? "Wan 2.2 TI2V 5B · 24 fps"
+                          ? videoEngine === "wan22_a14b_cine" && wan14bAvailable
+                            ? `Wan 2.2 Cine 14B · ${activeVideoFps} fps`
+                            : `Wan 2.2 TI2V 5B · ${activeVideoFps} fps`
                           : maskAsset
                             ? "DifferentialDiffusion · Fondo 100% bloqueado"
                             : imageEngine === "sdxl_checkpoint"

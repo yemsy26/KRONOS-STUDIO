@@ -24,12 +24,14 @@ import type {
   QualityPresetId,
   SystemStatus,
   TelemetryPayload,
+  VideoEngineId,
   VideoEngineOption,
   VideoPreset,
 } from "./types";
 
 const STORAGE_KEY_MODALITY = "kronos_modality";
 const STORAGE_KEY_ENGINE = "kronos_image_engine";
+const STORAGE_KEY_VIDEO_ENGINE = "kronos_video_engine";
 const STORAGE_KEY_CHECKPOINT = "kronos_sdxl_checkpoint";
 const STORAGE_KEY_PRESET = "kronos_quality_preset";
 const STORAGE_KEY_DETAILER = "kronos_detailer_mode";
@@ -82,6 +84,15 @@ function readStoredEngine(): ImageEngineId {
   }
 }
 
+function readStoredVideoEngine(): VideoEngineId {
+  try {
+    const val = window.localStorage.getItem(STORAGE_KEY_VIDEO_ENGINE);
+    return val === "wan22_ti2v_5b" ? "wan22_ti2v_5b" : "wan22_a14b_cine";
+  } catch {
+    return "wan22_a14b_cine";
+  }
+}
+
 function readStoredPreset(): QualityPresetId {
   try {
     const val = window.localStorage.getItem(STORAGE_KEY_PRESET);
@@ -113,6 +124,12 @@ export function App() {
   const [imageEngines, setImageEngines] = useState<ImageEngineOption[]>([]);
   const [videoEngines, setVideoEngines] = useState<VideoEngineOption[]>([]);
   const [videoPresets, setVideoPresets] = useState<VideoPreset[]>([]);
+  const [videoPresetsByEngine, setVideoPresetsByEngine] = useState<Record<string, VideoPreset[]>>({});
+  const [accelerators, setAccelerators] = useState({
+    sage_attention: false,
+    flux_turbo_available: false,
+    sdxl_dmd2_available: false,
+  });
   const [detailerCaps, setDetailerCaps] = useState<DetailerCapabilities | null>(null);
 
   // Composer state synced to active chat + persisted studio preferences
@@ -122,6 +139,7 @@ export function App() {
   const [autoMode, setAutoMode] = useState<boolean>(readStoredAutoMode);
   const [manualProfileId, setManualProfileId] = useState<string>(readStoredManualProfile);
   const [imageEngine, setImageEngine] = useState<ImageEngineId>(readStoredEngine);
+  const [videoEngine, setVideoEngine] = useState<VideoEngineId>(readStoredVideoEngine);
   const [checkpointName, setCheckpointName] = useState<string>(readStoredCheckpoint);
   const [qualityPreset, setQualityPreset] = useState<QualityPresetId>(readStoredPreset);
   const [detailerMode, setDetailerMode] = useState<DetailerMode>(readStoredDetailer);
@@ -177,10 +195,15 @@ export function App() {
     setImageEngines(profData.imageEngines);
     setVideoEngines(profData.videoEngines);
     setVideoPresets(profData.videoPresets);
+    setVideoPresetsByEngine(profData.videoPresetsByEngine);
+    setAccelerators(profData.accelerators);
     setDetailerCaps(profData.detailer);
-    const wanInfo = profData.videoEngines.find((e) => e.id === "wan22_ti2v_5b");
-    if (wanInfo && !wanInfo.available) {
+    const anyVideoAvailable = profData.videoEngines.some((e) => e.available);
+    const cineInfo = profData.videoEngines.find((e) => e.id === "wan22_a14b_cine");
+    if (!anyVideoAvailable) {
       setModality("image");
+    } else if (cineInfo && !cineInfo.available) {
+      setVideoEngine("wan22_ti2v_5b");
     }
     const sdxlInfo = profData.imageEngines.find((e) => e.id === "sdxl_checkpoint");
     if (sdxlInfo && !sdxlInfo.available) {
@@ -315,6 +338,7 @@ export function App() {
       window.localStorage.setItem(STORAGE_KEY_AUTO_MODE, String(autoMode));
       window.localStorage.setItem(STORAGE_KEY_MANUAL_PROFILE, manualProfileId);
       window.localStorage.setItem(STORAGE_KEY_ENGINE, imageEngine);
+      window.localStorage.setItem(STORAGE_KEY_VIDEO_ENGINE, videoEngine);
       window.localStorage.setItem(STORAGE_KEY_PRESET, qualityPreset);
       window.localStorage.setItem(STORAGE_KEY_DETAILER, detailerMode);
       if (checkpointName) {
@@ -323,7 +347,7 @@ export function App() {
     } catch {
       // ignore storage quota / private mode failures
     }
-  }, [modality, autoMode, manualProfileId, imageEngine, qualityPreset, checkpointName, detailerMode]);
+  }, [modality, autoMode, manualProfileId, imageEngine, videoEngine, qualityPreset, checkpointName, detailerMode]);
 
   // Live hardware telemetry polling (every 3s)
   useEffect(() => {
@@ -481,6 +505,12 @@ export function App() {
     const currentMask = maskAsset;
 
     try {
+      const fastLoraReady =
+        modality === "image" &&
+        qualityPreset === "fast" &&
+        !currentMask &&
+        ((imageEngine === "flux_kontext" && accelerators.flux_turbo_available) ||
+          (imageEngine === "sdxl_checkpoint" && accelerators.sdxl_dmd2_available));
       const mergedParams: GenerationParamsOverride =
         modality === "video"
           ? autoMode
@@ -495,9 +525,13 @@ export function App() {
                 ...(paramsOverride.seed ? { seed: paramsOverride.seed } : {}),
               }
           : autoMode
-            ? { detailer_mode: "auto" }
+            ? {
+                detailer_mode: "auto",
+                ...(fastLoraReady ? { use_fast_lora: true } : {}),
+              }
             : {
                 ...paramsOverride,
+                ...(fastLoraReady && !paramsOverride.steps ? { use_fast_lora: true } : {}),
                 ...(detailerCaps?.available ? { detailer_mode: detailerMode } : {}),
               };
       const job = await api.startGeneration(activeChatId, {
@@ -507,7 +541,7 @@ export function App() {
         profile_id: autoMode ? "auto" : manualProfileId,
         modality,
         image_engine: imageEngine,
-        video_engine: "wan22_ti2v_5b",
+        video_engine: videoEngine,
         checkpoint_name:
           modality === "image" && imageEngine === "sdxl_checkpoint" ? checkpointName || null : null,
         quality_preset: qualityPreset,
@@ -550,6 +584,21 @@ export function App() {
       showNotice("error", err instanceof Error ? err.message : "Error al liberar memoria.");
     } finally {
       setIsFreeingVram(false);
+    }
+  };
+
+  const handleStitchVideoScene = async (asset: AssetRecord) => {
+    if (!activeChatId) return;
+    setNotice(null);
+    try {
+      const res = await api.stitchSceneVideo(activeChatId, asset.id);
+      await Promise.all([loadChats(searchQuery), loadThread(activeChatId)]);
+      showNotice(
+        "info",
+        `Escena unida en un solo MP4 continuo (${res.clip_count} clips · ${res.duration_s}s).`,
+      );
+    } catch (err) {
+      showNotice("error", err instanceof Error ? err.message : "No se pudieron unir los clips.");
     }
   };
 
@@ -656,9 +705,10 @@ export function App() {
             setMaskAsset(null);
             showNotice(
               "info",
-              "Último cuadro del clip preparado para continuar la escena (misma resolución y 24 fps). Describe cómo sigue la acción.",
+              "Último cuadro del clip preparado para continuar la escena (misma resolución). Describe cómo sigue la acción.",
             );
           }}
+          onStitchVideoScene={(asset) => void handleStitchVideoScene(asset)}
           onReuseSeed={(seed) => {
             setAutoMode(false);
             setParamsOverride((prev) => ({ ...prev, seed }));
@@ -685,10 +735,11 @@ export function App() {
           autoMode={autoMode}
           profileId={profileId}
           imageEngine={imageEngine}
+          videoEngine={videoEngine}
           checkpointName={checkpointName}
           imageEngines={imageEngines}
           videoEngines={videoEngines}
-          videoPresets={videoPresets}
+          videoPresets={videoPresetsByEngine[videoEngine] ?? videoPresets}
           qualityPreset={qualityPreset}
           detailerMode={detailerMode}
           detailerCapabilities={detailerCaps}
@@ -715,6 +766,7 @@ export function App() {
           onAutoModeChange={(nextAuto) => void handleAutoModeChange(nextAuto)}
           onProfileChange={(p) => void handleProfileChange(p)}
           onImageEngineChange={setImageEngine}
+          onVideoEngineChange={setVideoEngine}
           onCheckpointChange={setCheckpointName}
           onQualityPresetChange={setQualityPreset}
           onDetailerModeChange={setDetailerMode}

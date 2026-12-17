@@ -15,7 +15,7 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
 from backend.config import Settings, get_settings
-from backend.core.vram_manager import VRAMManager
+from backend.core.vram_manager import InsufficientMemoryError, VRAMManager
 from backend.db.repository import KronosRepository
 from backend.image_engine.base import (
     BaseMediaEngine,
@@ -24,7 +24,7 @@ from backend.image_engine.base import (
     ProgressCallback,
 )
 from backend.image_engine.comfyui_client import ComfyUIClient
-from backend.image_engine.video_utils import extract_last_frame
+from backend.image_engine.video_utils import extract_last_frame, stitch_video_clips
 from backend.llm.agent_guard import AUTO_PROFILE_ID, resolve_auto_profile
 from backend.llm.base import BaseLLMClient, ImageEngineId, ModalityId, VideoEngineId
 from backend.llm.lmstudio_client import LMStudioClient
@@ -259,7 +259,34 @@ class KronosOrchestrator:
                     )
                 is_continuation = True
 
+        is_video = modality == "video"
+        effective_video_engine: VideoEngineId = video_engine
+        if is_video and video_engine == "wan22_a14b_cine":
+            video_assets = self.settings.detect_local_video_assets()
+            needs_i2v = input_image_path is not None
+            a14b_ready = bool(
+                video_assets.get("a14b_i2v_available")
+                if needs_i2v
+                else video_assets.get("a14b_t2v_available")
+            )
+            if not a14b_ready:
+                effective_video_engine = "wan22_ti2v_5b"
+
         effective_overrides: dict[str, Any] = dict(param_overrides or {})
+        if (
+            not is_video
+            and effective_overrides.get("use_fast_lora") is True
+            and (quality_preset or "fast") == "fast"
+            and mask_asset_id is None
+        ):
+            fast_loras = self.settings.detect_local_fast_loras()
+            lora_ready = (
+                (image_engine == "sdxl_checkpoint" and fast_loras["sdxl_dmd2_available"])
+                or (image_engine == "flux_kontext" and fast_loras["flux_turbo_available"])
+            )
+            if not lora_ready:
+                effective_overrides["use_fast_lora"] = False
+
         if is_continuation:
             origin_params = (origin_gen or {}).get("params") or {}
             parent_w = (
@@ -272,13 +299,20 @@ class KronosOrchestrator:
                 or origin_params.get("actual_height")
                 or origin_params.get("height")
             )
-            parent_fps = origin_params.get("fps") or 24
+            parent_engine = origin_params.get("video_engine") or "wan22_ti2v_5b"
+            parent_fps = origin_params.get("fps") or (
+                16 if effective_video_engine == "wan22_a14b_cine" else 24
+            )
             effective_overrides.pop("aspect_ratio", None)
             if parent_w and "width" not in effective_overrides:
                 effective_overrides["width"] = int(parent_w)
             if parent_h and "height" not in effective_overrides:
                 effective_overrides["height"] = int(parent_h)
-            if parent_fps and "fps" not in effective_overrides:
+            if (
+                parent_fps
+                and "fps" not in effective_overrides
+                and parent_engine == effective_video_engine
+            ):
                 effective_overrides["fps"] = int(parent_fps)
 
         mask_image_path: Path | None = None
@@ -291,8 +325,6 @@ class KronosOrchestrator:
             mask_image_path = self.resolve_asset_path(mask_asset)
             if not mask_image_path.exists():
                 raise FileNotFoundError(f"Mask file missing on disk: {mask_image_path}")
-
-        is_video = modality == "video"
         active_profile = (
             "video_wan22"
             if is_video
@@ -339,8 +371,16 @@ class KronosOrchestrator:
             input_asset_id=input_asset_id,
         )
         if is_video:
-            resolved_engine_name = "comfyui_wan22"
-            resolved_checkpoint = self.settings.wan_video_unet
+            if effective_video_engine == "wan22_a14b_cine":
+                resolved_engine_name = "comfyui_wan22_a14b"
+                resolved_checkpoint = (
+                    self.settings.wan_a14b_i2v_high
+                    if input_image_path is not None
+                    else self.settings.wan_a14b_t2v_high
+                )
+            else:
+                resolved_engine_name = "comfyui_wan22"
+                resolved_checkpoint = self.settings.wan_video_unet
         elif image_engine == "sdxl_checkpoint":
             resolved_engine_name = "comfyui_sdxl"
             available_ckpts = self.settings.list_local_sdxl_checkpoints()
@@ -482,7 +522,7 @@ class KronosOrchestrator:
                     profile_id=requested_profile,
                     modality=modality,
                     image_engine=image_engine,
-                    video_engine=video_engine,
+                    video_engine=effective_video_engine,
                     checkpoint_name=resolved_checkpoint,
                     input_image_path=effective_input_image_path,
                     is_continuation=is_continuation,
@@ -554,7 +594,18 @@ class KronosOrchestrator:
                     "vram_release_llm",
                     "Liberando modelo LLM de VRAM/RAM antes de ComfyUI...",
                 )
-                comfy_prep = await self.vram.prepare_for_comfyui(enforce_thresholds=True)
+                try:
+                    comfy_prep = await self.vram.prepare_for_comfyui(enforce_thresholds=True)
+                except InsufficientMemoryError:
+                    # Auto-recover from pinned PyTorch/Windows RAM by recycling managed ComfyUI once
+                    if isinstance(self.image_engine, ComfyUIClient):
+                        recycled = await self.image_engine.recycle_if_ram_high(ram_used_mb=999_999)
+                        if recycled:
+                            comfy_prep = await self.vram.prepare_for_comfyui(enforce_thresholds=True)
+                        else:
+                            raise
+                    else:
+                        raise
                 snap_after_llm = comfy_prep["snapshot"]
                 await end_stage(
                     st3,
@@ -580,12 +631,17 @@ class KronosOrchestrator:
                     details=boot_info,
                 )
 
-                # ── Stage 5: Execute FLUX.1 Kontext Workflow ──────────────
+                # ── Stage 5: Execute ComfyUI Workflow ─────────────────────
                 self._check_cancelled(gen_id)
+                video_title = (
+                    "Wan 2.2 Cine 14B (LightX2V 4p)"
+                    if effective_video_engine == "wan22_a14b_cine"
+                    else "Wan 2.2 TI2V 5B"
+                )
                 st5 = await begin_stage(
                     "comfy_execute",
                     (
-                        f"Ejecutando Wan 2.2 TI2V 5B ({(plan.video_mode or 't2v').upper()}) en ComfyUI..."
+                        f"Ejecutando {video_title} ({(plan.video_mode or 't2v').upper()}) en ComfyUI..."
                         if is_video
                         else (
                             f"Ejecutando SDXL ({resolved_checkpoint}) en ComfyUI..."
@@ -652,18 +708,28 @@ class KronosOrchestrator:
                     ),
                 )
                 if self.settings.comfyui_free_after_generation:
-                    # Always purge RAM cache after video (~9 GB Wan2.2 + UMT5 + VAE) or LM Studio
+                    # Always purge RAM cache after video (~9-20 GB Wan2.2 + UMT5 + VAE) or LM Studio
                     purge_ram = (provider == "lmstudio") or is_video
                     clean_res = await self.vram.release_comfyui(free_memory=purge_ram)
+                    recycled_ram = False
+                    if is_video and isinstance(self.image_engine, ComfyUIClient):
+                        recycled_ram = await self.image_engine.recycle_if_ram_high(
+                            ram_used_mb=clean_res.after.ram.ram_used_mb
+                        )
+                    cleanup_details = {**clean_res.details, "comfyui_recycled": recycled_ram}
                     await end_stage(
                         st6,
                         "post_cleanup",
                         (
-                            "VRAM y RAM de ComfyUI liberadas correctamente."
-                            if purge_ram
-                            else "VRAM de GPU liberada correctamente."
+                            "VRAM y RAM liberadas (proceso ComfyUI reciclado para evitar fuga de RAM)."
+                            if recycled_ram
+                            else (
+                                "VRAM y RAM de ComfyUI liberadas correctamente."
+                                if purge_ram
+                                else "VRAM de GPU liberada correctamente."
+                            )
                         ),
-                        details=clean_res.details,
+                        details=cleanup_details,
                     )
                 else:
                     await end_stage(
@@ -685,13 +751,15 @@ class KronosOrchestrator:
                 final_params["actual_height"] = exec_result.height
                 final_params["quality_preset"] = quality_preset or "fast"
                 if is_video:
-                    final_params["video_engine"] = video_engine
+                    final_params["video_engine"] = effective_video_engine
                     final_params["video_mode"] = plan.video_mode or ("i2v" if effective_input_image_path else "t2v")
                     if is_continuation:
                         final_params["is_continuation"] = True
                         final_params["source_video_asset_id"] = input_asset_id
                     final_params["frames"] = exec_result.frame_count or plan.params.frames
-                    final_params["fps"] = exec_result.fps or plan.params.fps or 24
+                    final_params["fps"] = exec_result.fps or plan.params.fps or (
+                        16 if effective_video_engine == "wan22_a14b_cine" else 24
+                    )
                     final_params["duration_s"] = round(
                         (exec_result.duration_ms_media or 0) / 1000.0, 2
                     )
@@ -789,3 +857,104 @@ class KronosOrchestrator:
                 self._cancel_requested_for.discard(gen_id)
                 self._active_generation_id = None
                 self.vram.set_owner("idle")
+
+    async def stitch_scene_video(self, *, chat_id: str, asset_id: str) -> dict[str, Any]:
+        """Concatenate a continuation video chain into one seamless MP4 stored in the chat thread."""
+        chat = self.repo.get_chat(chat_id)
+        if not chat:
+            raise ValueError(f"Chat '{chat_id}' not found.")
+        target = self.repo.get_asset(asset_id)
+        if not target or target["chat_id"] != chat_id or target.get("asset_type") != "video":
+            raise ValueError(f"Video asset '{asset_id}' not found in chat '{chat_id}'.")
+
+        chain = self.repo.get_video_clip_chain(asset_id)
+        if len(chain) < 2:
+            raise ValueError("Esta toma no tiene clips anteriores encadenados para unir.")
+
+        clip_paths = [self.resolve_asset_path(item) for item in chain]
+        for path in clip_paths:
+            if not path.exists():
+                raise FileNotFoundError(f"Falta en disco el clip de la secuencia: {path.name}")
+
+        self.settings.ensure_data_dirs()
+        stitched_id = uuid.uuid4().hex
+        dest_path = self.settings.outputs_dir / f"stitched_{stitched_id[:12]}.mp4"
+        t0 = time.perf_counter()
+        info = await asyncio.to_thread(
+            stitch_video_clips,
+            clip_paths,
+            dest_path,
+            temp_dir=self.settings.temp_dir,
+        )
+        duration_ms = int((time.perf_counter() - t0) * 1000)
+        raw_bytes = dest_path.read_bytes()
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+        output_asset = self.repo.create_asset(
+            chat_id=chat_id,
+            role="output",
+            asset_type="video",
+            file_path=f"outputs/{dest_path.name}",
+            original_filename=dest_path.name,
+            mime_type="video/mp4",
+            width=info.get("width") or target.get("width"),
+            height=info.get("height") or target.get("height"),
+            duration_ms=info.get("duration_ms"),
+            size_bytes=len(raw_bytes),
+            sha256=sha256,
+        )
+        duration_s = round((info.get("duration_ms") or 0) / 1000.0, 2)
+        clip_count = len(chain)
+        user_msg = self.repo.add_message(
+            chat_id=chat_id,
+            role="user",
+            content=f"Unir secuencia completa ({clip_count} clips encadenados).",
+            input_asset_id=asset_id,
+        )
+        assistant_msg = self.repo.add_message(
+            chat_id=chat_id,
+            role="assistant",
+            content=(
+                f"Escena unida en un solo MP4 continuo ({clip_count} clips · "
+                f"{duration_s:.1f}s @ {info.get('fps') or 16} fps)."
+            ),
+        )
+        gen = self.repo.create_generation(
+            chat_id=chat_id,
+            user_message_id=user_msg["id"],
+            modality="video",
+            mode="video",
+            brain_provider=chat["brain_provider"],
+            brain_model=chat["brain_model"],
+            profile_id="video_wan22",
+            engine_name="ffmpeg_stitch",
+            checkpoint_name="ffmpeg_concat",
+            input_asset_id=asset_id,
+        )
+        self.repo.update_generation(
+            gen["id"],
+            status="completed",
+            assistant_message_id=assistant_msg["id"],
+            positive_prompt=f"Stitched scene sequence of {clip_count} clips.",
+            output_asset_id=output_asset["id"],
+            total_duration_ms=duration_ms,
+            params={
+                "modality": "video",
+                "stitched": True,
+                "clip_count": clip_count,
+                "source_clip_ids": [c["id"] for c in chain],
+                "reencoded": bool(info.get("reencoded")),
+                "fps": info.get("fps") or 16,
+                "duration_s": duration_s,
+                "actual_width": output_asset["width"],
+                "actual_height": output_asset["height"],
+            },
+            completed=True,
+        )
+        output_asset["url"] = f"/api/assets/{output_asset['id']}/file"
+        return {
+            "asset": output_asset,
+            "clip_count": clip_count,
+            "duration_s": duration_s,
+            "generation_id": gen["id"],
+        }

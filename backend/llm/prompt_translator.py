@@ -12,6 +12,7 @@ from PIL import Image
 from pydantic import ValidationError
 
 from backend.core.profiles import (
+    FLUX_TURBO_FAST_STEPS,
     VIDEO_I2V_CFG,
     VIDEO_I2V_MIN_STEPS_CHARACTER,
     VIDEO_I2V_MIN_STEPS_FAST,
@@ -1582,7 +1583,10 @@ class PromptTranslator:
                 clean_spanish = validated_es
 
         video_mode: Literal["t2v", "i2v"] = "i2v" if input_image_path is not None else "t2v"
-        recipe = get_video_recipe(str(quality_preset) if quality_preset else "fast")
+        recipe = get_video_recipe(
+            str(quality_preset) if quality_preset else "fast",
+            video_engine=video_engine,
+        )
         overrides = param_overrides or {}
         wants_wide_full_body, forbids_zoom, block_unsolicited_zoom = detect_video_framing_guards(
             clean_spanish
@@ -1776,13 +1780,18 @@ class PromptTranslator:
                 if video_mode == "i2v"
                 else ""
             )
+            engine_label_es = (
+                "Wan 2.2 Cine 14B (LightX2V)"
+                if video_engine == "wan22_a14b_cine"
+                else "Wan 2.2 TI2V 5B"
+            )
             assistant_reply = str(raw_obj.get("assistant_reply") or "").strip() or (
-                "Continuando escena desde el último cuadro con Wan 2.2 TI2V 5B."
+                f"Continuando escena desde el último cuadro con {engine_label_es}."
                 if is_continuation
                 else (
-                    "Animando imagen con Wan 2.2 TI2V 5B."
+                    f"Animando imagen con {engine_label_es}."
                     if video_mode == "i2v"
-                    else "Generando video con Wan 2.2 TI2V 5B."
+                    else f"Generando video con {engine_label_es}."
                 )
             )
             reasoning = str(raw_obj.get("reasoning") or "").strip() or response.reasoning[:500]
@@ -1797,7 +1806,12 @@ class PromptTranslator:
                 except (TypeError, ValueError):
                     seed = _generate_seed()
 
-            if video_mode == "i2v":
+            if video_engine == "wan22_a14b_cine":
+                # LightX2V distilled 14B MoE requires cfg=1.0, shift=5.0, and 4/6/8 split steps
+                default_steps = recipe.steps
+                default_cfg = recipe.cfg
+                default_shift = recipe.shift
+            elif video_mode == "i2v":
                 default_steps = max(
                     recipe.steps,
                     VIDEO_I2V_MIN_STEPS_CHARACTER if is_character_i2v else VIDEO_I2V_MIN_STEPS_FAST,
@@ -2105,8 +2119,9 @@ class PromptTranslator:
             except (TypeError, ValueError):
                 seed = _generate_seed()
 
+        use_fast_lora = bool(param_overrides.get("use_fast_lora")) and preset_id == "fast" and not has_mask
         if is_sdxl:
-            sdxl_recipe = get_sdxl_recipe(preset_id)
+            sdxl_recipe = get_sdxl_recipe(preset_id, use_fast_lora=use_fast_lora)
             default_guidance = sdxl_recipe.cfg
             default_steps = sdxl_recipe.steps
             default_sampler = sdxl_recipe.sampler_name
@@ -2128,9 +2143,15 @@ class PromptTranslator:
             default_hires_polish = sdxl_recipe.hires_polish if mode == "t2i" else False
         else:
             default_guidance = (
-                profile.defaults.guidance_edit if mode == "edit" else profile.defaults.guidance_t2i
+                profile.defaults.guidance_edit
+                if mode == "edit"
+                else (3.5 if use_fast_lora else profile.defaults.guidance_t2i)
             )
-            default_steps = max(preset_steps, profile.defaults.steps) if mode == "edit" else preset_steps
+            default_steps = (
+                FLUX_TURBO_FAST_STEPS
+                if use_fast_lora
+                else (max(preset_steps, profile.defaults.steps) if mode == "edit" else preset_steps)
+            )
             default_sampler = profile.defaults.sampler_name
             default_scheduler = profile.defaults.scheduler
             default_denoise = profile.defaults.denoise
@@ -2174,6 +2195,7 @@ class PromptTranslator:
             denoise=float(param_overrides.get("denoise") or default_denoise),
             pag_scale=float(param_overrides.get("pag_scale", default_pag_scale)),
             hires_polish=bool(param_overrides.get("hires_polish", default_hires_polish)),
+            use_fast_lora=use_fast_lora and ("steps" not in param_overrides or param_overrides.get("steps") is None),
             detailer_mode=resolved_detailer,
         )
 

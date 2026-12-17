@@ -260,6 +260,30 @@ class KronosRepository:
             "depth": len(chain),
         }
 
+    def get_video_clip_chain(self, asset_id: str, *, max_depth: int = 12) -> list[dict[str, Any]]:
+        """Return chronological list of video assets `[clip1, clip2, ..., asset_id]` in a continuation chain."""
+        chain_assets: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        current_id: str | None = asset_id
+
+        for _ in range(max(1, max_depth)):
+            if not current_id or current_id in seen:
+                break
+            seen.add(current_id)
+            asset = self.get_asset(current_id)
+            if not asset or asset.get("asset_type") != "video":
+                break
+            chain_assets.append(asset)
+            gen = self.get_asset_origin_generation(current_id)
+            if not gen:
+                break
+            params = gen.get("params") or {}
+            parent_id = params.get("source_video_asset_id") or gen.get("input_asset_id")
+            current_id = str(parent_id) if parent_id else None
+
+        chain_assets.reverse()
+        return chain_assets
+
     # ------------------------------------------------------------------
     # Messages
     # ------------------------------------------------------------------

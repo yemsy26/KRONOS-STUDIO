@@ -38,8 +38,10 @@ logger = logging.getLogger(__name__)
 
 NODE_STAGE_LABELS: dict[str, str] = {
     "UnetLoaderGGUF": "Cargando modelo de difusión GGUF",
+    "LoraLoaderModelOnly": "Aplicando LoRA aceleradora",
+    "LoraLoader": "Aplicando LoRA aceleradora",
     "ModelSamplingFlux": "Ajustando desplazamiento FLUX a resolución",
-    "ModelSamplingSD3": "Configurando desplazamiento temporal Wan 2.2 (shift=8)",
+    "ModelSamplingSD3": "Configurando desplazamiento temporal Wan 2.2",
     "DualCLIPLoaderGGUF": "Cargando codificadores CLIP-L + T5-XXL",
     "CLIPLoaderGGUF": "Cargando codificador de texto UMT5-XXL (Wan)",
     "CheckpointLoaderSimple": "Cargando checkpoint SDXL",
@@ -61,8 +63,11 @@ NODE_STAGE_LABELS: dict[str, str] = {
     "FluxGuidance": "Aplicando guía FLUX",
     "EmptySD3LatentImage": "Preparando latente inicial",
     "EmptyLatentImage": "Preparando latente inicial SDXL",
+    "EmptyHunyuanLatentVideo": "Preparando latente temporal Wan 2.2 A14B (16 ch)",
+    "WanImageToVideo": "Condicionando cuadro inicial Wan 2.2 A14B (I2V)",
     "Wan22ImageToVideoLatent": "Preparando latente temporal Wan 2.2 (48 ch)",
     "KSampler": "Generando latente (KSampler)",
+    "KSamplerAdvanced": "Muestreando experto MoE Wan 2.2 A14B (LightX2V)",
     "UltralyticsDetectorProvider": "Cargando detector YOLO (rostro/manos)",
     "FaceDetailer": "Refinando detalle local (FaceDetailer)",
     "VAEDecode": "Decodificando imagen (VAE)",
@@ -190,7 +195,14 @@ class ComfyUIClient(BaseMediaEngine):
                 "PYTHONUTF8": "1",
             }
         )
+        # Prefer Triton's bundled TinyCC over external MinGW gcc on Windows so SageAttention compiles cleanly
+        tcc_path = self._find_triton_tcc()
+        if tcc_path is not None:
+            env["CC"] = str(tcc_path)
 
+        use_sage = (
+            self.settings.comfyui_use_sage_attention and self.settings.detect_sage_attention()
+        )
         cmd = [
             str(self.settings.comfyui_python),
             str(main_py),
@@ -209,6 +221,8 @@ class ComfyUIClient(BaseMediaEngine):
         ]
         if self.settings.comfyui_lowvram:
             cmd.append("--lowvram")
+        if use_sage:
+            cmd.append("--use-sage-attention")
 
         log_path = self.settings.data_path / "comfyui.log"
         t0 = time.perf_counter()
@@ -278,6 +292,45 @@ class ComfyUIClient(BaseMediaEngine):
             return raw[-max_chars:].decode("utf-8", errors="replace").strip()
         except OSError:
             return "(unable to read log)"
+
+    def _find_triton_tcc(self) -> Path | None:
+        """Locate Triton's bundled `tcc.exe` inside the ComfyUI venv or base Python prefix."""
+        venv_root = self.settings.comfyui_python.parent.parent
+        candidates: list[Path] = [
+            venv_root / "Lib" / "site-packages" / "triton" / "runtime" / "tcc" / "tcc.exe",
+        ]
+        pyvenv_cfg = venv_root / "pyvenv.cfg"
+        if pyvenv_cfg.exists():
+            try:
+                for line in pyvenv_cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.lower().startswith("home"):
+                        _, _, raw_home = line.partition("=")
+                        base_home = Path(raw_home.strip())
+                        candidates.append(
+                            base_home / "Lib" / "site-packages" / "triton" / "runtime" / "tcc" / "tcc.exe"
+                        )
+            except OSError:
+                pass
+        for path in candidates:
+            if path.exists():
+                return path
+        return None
+
+    async def recycle_if_ram_high(self, *, ram_used_mb: int) -> bool:
+        """Stop managed ComfyUI process if PyTorch/Windows retained excessive CPU RAM after `/free`."""
+        if not self._is_managed_proc_alive():
+            return False
+        if ram_used_mb < self.settings.comfyui_ram_recycle_threshold_mb:
+            return False
+        logger.info(
+            "Recycling managed ComfyUI process to reclaim retained RAM (%d MiB >= %d MiB).",
+            ram_used_mb,
+            self.settings.comfyui_ram_recycle_threshold_mb,
+        )
+        stopped = await asyncio.to_thread(self.stop_managed_process)
+        if stopped:
+            await asyncio.sleep(0.8)
+        return stopped
 
     def stop_managed_process(self) -> bool:
         """Terminate ComfyUI only if it was spawned by this KRONOS process."""
@@ -420,8 +473,19 @@ class ComfyUIClient(BaseMediaEngine):
         is_sdxl: bool,
         is_masked: bool = False,
         is_video: bool = False,
+        is_a14b: bool = False,
     ) -> str:
         if is_video:
+            if is_a14b:
+                if node_id == "13":
+                    return "Wan 2.2 Cine High-Noise"
+                if node_id == "14":
+                    return "Wan 2.2 Cine Low-Noise"
+                if node_id == "15":
+                    return "Decodificando VAE"
+                if node_id == "16":
+                    return "Codificando MP4 frame"
+                return "Generando video Wan 2.2 Cine"
             if node_id == "10":
                 return "Codificando MP4 frame"
             if node_id == "9":
@@ -476,22 +540,38 @@ class ComfyUIClient(BaseMediaEngine):
             plan.image_engine == "sdxl_checkpoint"
             or (is_masked and bool(self.settings.list_local_sdxl_checkpoints()))
         )
+        is_a14b = is_video and plan.video_engine == "wan22_a14b_cine"
         if is_video:
-            active_engine_name = "comfyui_wan22"
-            active_checkpoint = self.settings.wan_video_unet
             video_caps = await self.get_video_capabilities()
             use_vhs = bool(video_caps.get("use_vhs", True))
             uploaded_start: str | None = None
             if input_image_path is not None:
                 uploaded_start = await self.upload_image(input_image_path)
             mode_tag = "i2v" if uploaded_start else "t2v"
-            workflow = self.workflow_builder.build_wan22_video(
-                plan=plan,
-                comfy_input_image=uploaded_start,
-                filename_prefix=f"kronos_wan22_{mode_tag}_{short_id}",
-                use_vhs=use_vhs,
-            )
-            sampler_node_ids = {"8"}
+            if is_a14b:
+                active_engine_name = "comfyui_wan22_a14b"
+                active_checkpoint = (
+                    self.settings.wan_a14b_i2v_high
+                    if uploaded_start
+                    else self.settings.wan_a14b_t2v_high
+                )
+                workflow = self.workflow_builder.build_wan22_a14b_video(
+                    plan=plan,
+                    comfy_input_image=uploaded_start,
+                    filename_prefix=f"kronos_wan22_cine_{mode_tag}_{short_id}",
+                    use_vhs=use_vhs,
+                )
+                sampler_node_ids = {"13", "14"}
+            else:
+                active_engine_name = "comfyui_wan22"
+                active_checkpoint = self.settings.wan_video_unet
+                workflow = self.workflow_builder.build_wan22_video(
+                    plan=plan,
+                    comfy_input_image=uploaded_start,
+                    filename_prefix=f"kronos_wan22_{mode_tag}_{short_id}",
+                    use_vhs=use_vhs,
+                )
+                sampler_node_ids = {"8"}
         elif is_sdxl:
             active_engine_name = "comfyui_sdxl"
             sdxl_list = self.settings.list_local_sdxl_checkpoints()
@@ -629,7 +709,11 @@ class ComfyUIClient(BaseMediaEngine):
                                 detailer_steps_seen[step_node] += 1
                             pct = round(min(100.0, (step_val / step_max) * 100.0), 1)
                             label_prefix = self._step_label_prefix(
-                                step_node, is_sdxl=is_sdxl, is_masked=is_masked, is_video=is_video
+                                step_node,
+                                is_sdxl=is_sdxl,
+                                is_masked=is_masked,
+                                is_video=is_video,
+                                is_a14b=is_a14b,
                             )
                             await _emit_progress(
                                 progress_callback,

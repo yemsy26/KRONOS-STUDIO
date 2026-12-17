@@ -23,7 +23,7 @@ MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB safety guard
 class GenerateParamsInput(BaseModel):
     width: int | None = Field(default=None, ge=256, le=1536)
     height: int | None = Field(default=None, ge=256, le=1536)
-    steps: int | None = Field(default=None, ge=8, le=40)
+    steps: int | None = Field(default=None, ge=4, le=40)
     guidance: float | None = Field(default=None, ge=1.0, le=12.0)
     denoise: float | None = Field(default=None, ge=0.1, le=1.0)
     seed: int | None = Field(default=None, ge=0, le=9_007_199_254_740_991)
@@ -32,6 +32,7 @@ class GenerateParamsInput(BaseModel):
     fps: int | None = Field(default=None, ge=8, le=60)
     shift: float | None = Field(default=None, ge=1.0, le=20.0)
     aspect_ratio: Literal["landscape", "portrait", "square"] | None = None
+    use_fast_lora: bool | None = None
 
 
 class GenerateRequest(BaseModel):
@@ -161,6 +162,26 @@ async def start_generation(
         "status": job.status,
         "events_url": f"/api/jobs/{job.job_id}/events",
     }
+
+
+@router.post("/api/chats/{chat_id}/videos/{asset_id}/stitch", status_code=201)
+async def stitch_video_sequence(
+    chat_id: str,
+    asset_id: str,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    """Concatenate a continuation video clip chain into one seamless downloadable MP4."""
+    try:
+        return await container.orchestrator.stitch_scene_video(
+            chat_id=chat_id,
+            asset_id=asset_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @router.get("/api/jobs/active")

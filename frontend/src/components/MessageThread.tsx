@@ -8,6 +8,7 @@ import {
   FastForward,
   Film,
   ImagePlus,
+  Layers,
   Maximize2,
   Sparkles,
   Wand2,
@@ -77,6 +78,7 @@ interface MessageThreadProps {
   onUseOutputAsReference: (asset: AssetRecord) => void;
   onAnimateOutputImage: (asset: AssetRecord) => void;
   onContinueVideoScene: (asset: AssetRecord) => void;
+  onStitchVideoScene: (asset: AssetRecord) => void;
   onReuseSeed: (seed: number) => void;
   onPickStarter: (prompt: string, profileId: string) => void;
 }
@@ -93,6 +95,7 @@ export function MessageThread({
   onUseOutputAsReference,
   onAnimateOutputImage,
   onContinueVideoScene,
+  onStitchVideoScene,
   onReuseSeed,
   onPickStarter,
 }: MessageThreadProps) {
@@ -212,6 +215,7 @@ export function MessageThread({
                 onUseOutputAsReference={onUseOutputAsReference}
                 onAnimateOutputImage={onAnimateOutputImage}
                 onContinueVideoScene={onContinueVideoScene}
+                onStitchVideoScene={onStitchVideoScene}
                 onReuseSeed={onReuseSeed}
               />
             ),
@@ -264,6 +268,7 @@ function AssistantGenerationCard({
   onUseOutputAsReference,
   onAnimateOutputImage,
   onContinueVideoScene,
+  onStitchVideoScene,
   onReuseSeed,
 }: {
   message: MessageRecord;
@@ -273,6 +278,7 @@ function AssistantGenerationCard({
   onUseOutputAsReference: (asset: AssetRecord) => void;
   onAnimateOutputImage: (asset: AssetRecord) => void;
   onContinueVideoScene: (asset: AssetRecord) => void;
+  onStitchVideoScene: (asset: AssetRecord) => void;
   onReuseSeed: (seed: number) => void;
 }) {
   const [showRecipe, setShowRecipe] = useState(true);
@@ -316,13 +322,22 @@ function AssistantGenerationCard({
     gen?.modality === "video" ||
     gen?.mode === "video" ||
     gen?.engine_name === "comfyui_wan22" ||
+    gen?.engine_name === "comfyui_wan22_a14b" ||
+    gen?.engine_name === "ffmpeg_stitch" ||
     gen?.output_asset?.asset_type === "video";
+  const isStitched = Boolean(gen?.params?.stitched) || gen?.engine_name === "ffmpeg_stitch";
+  const isA14bCine =
+    gen?.engine_name === "comfyui_wan22_a14b" || gen?.params?.video_engine === "wan22_a14b_cine";
   const isContinuation = Boolean(gen?.params?.is_continuation);
-  const videoModeLabel = isContinuation
-    ? "Continuación"
-    : gen?.params?.video_mode === "i2v"
-      ? "I2V"
-      : "T2V";
+  const stitchedClipCount =
+    typeof gen?.params?.clip_count === "number" ? gen.params.clip_count : null;
+  const videoModeLabel = isStitched
+    ? `Escena Unida${stitchedClipCount ? ` (${stitchedClipCount} clips)` : ""}`
+    : isContinuation
+      ? "Continuación"
+      : gen?.params?.video_mode === "i2v"
+        ? "I2V"
+        : "T2V";
   const videoFrames = typeof gen?.params?.frames === "number" ? gen.params.frames : null;
   const videoFps = typeof gen?.params?.fps === "number" ? gen.params.fps : null;
   const videoShift = typeof gen?.params?.shift === "number" ? gen.params.shift : null;
@@ -335,7 +350,15 @@ function AssistantGenerationCard({
   const isSdxl =
     !isVideo &&
     (gen?.engine_name === "comfyui_sdxl" || gen?.params?.image_engine === "sdxl_checkpoint");
-  const engineShortName = isVideo ? "Wan 2.2 TI2V 5B" : isSdxl ? "SDXL" : "FLUX.1 Kontext";
+  const engineShortName = isStitched
+    ? "FFmpeg Concat"
+    : isA14bCine
+      ? "Wan 2.2 Cine 14B"
+      : isVideo
+        ? "Wan 2.2 TI2V 5B"
+        : isSdxl
+          ? "SDXL"
+          : "FLUX.1 Kontext";
   const totalStageMs =
     gen?.stages?.reduce((acc, s) => acc + Math.max(0, s.duration_ms ?? 0), 0) ||
     gen?.total_duration_ms ||
@@ -368,7 +391,9 @@ function AssistantGenerationCard({
                 }`}
               >
                 {isVideo
-                  ? `Wan 2.2 ${videoModeLabel}`
+                  ? isStitched
+                    ? videoModeLabel
+                    : `${isA14bCine ? "Wan 2.2 Cine 14B" : "Wan 2.2 5B"} · ${videoModeLabel}`
                   : isSdxl
                     ? gen.mode === "edit"
                       ? "SDXL Img2Img"
@@ -492,15 +517,28 @@ function AssistantGenerationCard({
                 </>
               )}
               {isVideo && videoAvailable && (
-                <button
-                  type="button"
-                  onClick={() => onContinueVideoScene(gen.output_asset!)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-fuchsia-500/40 bg-fuchsia-500/15 px-2.5 py-1 text-[11px] font-medium text-fuchsia-200 transition hover:bg-fuchsia-500/25"
-                  title="Extraer el último cuadro de este clip y continuar la escena con Wan 2.2 (misma resolución y 24 fps)"
-                >
-                  <FastForward className="h-3.5 w-3.5" />
-                  Continuar escena
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onContinueVideoScene(gen.output_asset!)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-fuchsia-500/40 bg-fuchsia-500/15 px-2.5 py-1 text-[11px] font-medium text-fuchsia-200 transition hover:bg-fuchsia-500/25"
+                    title="Extraer el último cuadro de este clip y continuar la escena con Wan 2.2"
+                  >
+                    <FastForward className="h-3.5 w-3.5" />
+                    Continuar escena
+                  </button>
+                  {isContinuation && !isStitched && (
+                    <button
+                      type="button"
+                      onClick={() => onStitchVideoScene(gen.output_asset!)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/25"
+                      title="Unir toda la cadena de clips encadenados en un solo video MP4 continuo"
+                    >
+                      <Layers className="h-3.5 w-3.5" />
+                      Unir clips
+                    </button>
+                  )}
+                </>
               )}
               <a
                 href={gen.output_asset.url}

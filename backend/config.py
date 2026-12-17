@@ -43,28 +43,41 @@ class Settings(BaseSettings):
     comfyui_launch_script: Path | None = None
     comfyui_models_root: Path = Path("ComfyUI/models")
     comfyui_lowvram: bool = True
+    comfyui_use_sage_attention: bool = True
     comfyui_reserve_vram_gb: float = 0.75
     comfyui_auto_start: bool = True
     comfyui_free_after_generation: bool = True
+    comfyui_ram_recycle_threshold_mb: int = 23500
 
-    # V1 primary image engine: FLUX.1 Kontext Dev (Q4_K_M GGUF)
+    # V1 primary image engine: FLUX.1 Kontext Dev (Q4_K_M GGUF) + optional fast LoRA
     flux_kontext_unet: str = "flux1-kontext-dev-Q4_K_M.gguf"
     flux_clip_l: str = "clip_l.safetensors"
     flux_t5_encoder: str = "t5-v1_1-xxl-encoder-Q5_K_M.gguf"
     flux_vae: str = "ae.safetensors"
+    flux_turbo_lora: str = "flux1_turbo_alpha_lora.safetensors"
 
-    # Secondary local SDXL checkpoint engine (referenced externally, never copied)
+    # Secondary local SDXL checkpoint engine (referenced externally, never copied) + optional DMD2 LoRA
     sdxl_default_checkpoint: str = "sdxl_checkpoint.safetensors"
     sdxl_extra_checkpoints_dir: Path | None = None
+    sdxl_fast_lora: str = "dmd2_sdxl_4step_lora_fp16.safetensors"
 
     # Optional Impact Pack Face/Hand Detailer models (external ComfyUI runtime)
     detailer_face_model: str = "bbox/face_yolov8m.pt"
     detailer_hand_model: str = "bbox/hand_yolov8s.pt"
 
-    # V2 hybrid video engine: Wan 2.2 TI2V 5B (Q5_K_M GGUF, no CLIP Vision required)
+    # V2 video engines: Wan 2.2 TI2V 5B (compact) + Wan 2.2 A14B MoE Cine (4-step LightX2V)
     wan_video_unet: str = "Wan2.2-TI2V-5B-Q5_K_M.gguf"
     wan_text_encoder: str = "umt5-xxl-encoder-Q5_K_M.gguf"
     wan_vae: str = "wan2.2_vae.safetensors"
+    wan_21_vae: str = "wan_2.1_vae.safetensors"
+    wan_a14b_i2v_high: str = "wan2.2_i2v_high_noise_14B_Q4_K_S.gguf"
+    wan_a14b_i2v_low: str = "wan2.2_i2v_low_noise_14B_Q4_K_S.gguf"
+    wan_a14b_i2v_lora_high: str = "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors"
+    wan_a14b_i2v_lora_low: str = "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors"
+    wan_a14b_t2v_high: str = "wan2.2_t2v_high_noise_14B_Q4_K_S.gguf"
+    wan_a14b_t2v_low: str = "wan2.2_t2v_low_noise_14B_Q4_K_S.gguf"
+    wan_a14b_t2v_lora_high: str = "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors"
+    wan_a14b_t2v_lora_low: str = "wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors"
 
     # Memory guardrails (tuned for 8 GB VRAM GPU + 16-32 GB RAM)
     vram_min_free_mb_for_comfy: int = 5500
@@ -184,27 +197,40 @@ class Settings(BaseSettings):
             "bbox_models": sorted(found_bbox),
         }
 
-    def detect_local_video_assets(self) -> dict[str, object]:
-        """Inspect local ComfyUI model directories for Wan 2.2 TI2V 5B video readiness."""
-        unet_candidates = [
-            self.comfyui_models_root / "diffusion_models" / self.wan_video_unet,
-            self.comfyui_models_root / "unet" / self.wan_video_unet,
-            self.comfyui_root / "models" / "diffusion_models" / self.wan_video_unet,
-            self.comfyui_root / "models" / "unet" / self.wan_video_unet,
-        ]
-        encoder_candidates = [
-            self.comfyui_models_root / "text_encoders" / self.wan_text_encoder,
-            self.comfyui_models_root / "clip" / self.wan_text_encoder,
-            self.comfyui_root / "models" / "text_encoders" / self.wan_text_encoder,
-        ]
-        vae_candidates = [
-            self.comfyui_models_root / "vae" / self.wan_vae,
-            self.comfyui_root / "models" / "vae" / self.wan_vae,
-        ]
+    def _has_model_file(self, subdirs: tuple[str, ...], filename: str) -> bool:
+        for sub in subdirs:
+            if (self.comfyui_models_root / sub / filename).exists():
+                return True
+            if (self.comfyui_root / "models" / sub / filename).exists():
+                return True
+        return False
 
-        unet_ok = any(p.exists() for p in unet_candidates)
-        encoder_ok = any(p.exists() for p in encoder_candidates)
-        vae_ok = any(p.exists() for p in vae_candidates)
+    def detect_sage_attention(self) -> bool:
+        """Check cleanly (<1ms) whether `sageattention` is installed in ComfyUI's Python venv."""
+        py_path = self.comfyui_python
+        if not py_path.exists():
+            return False
+        venv_root = py_path.parent.parent
+        candidates = (
+            venv_root / "Lib" / "site-packages" / "sageattention",
+            venv_root / "lib" / "python3.12" / "site-packages" / "sageattention",
+        )
+        return any(p.exists() for p in candidates)
+
+    def detect_local_fast_loras(self) -> dict[str, bool]:
+        """Detect optional distilled fast LoRAs for FLUX.1 Kontext (8p) and SDXL DMD2 (6p)."""
+        return {
+            "flux_turbo_available": self._has_model_file(("loras",), self.flux_turbo_lora),
+            "sdxl_dmd2_available": self._has_model_file(("loras",), self.sdxl_fast_lora),
+        }
+
+    def detect_local_video_assets(self) -> dict[str, object]:
+        """Inspect local ComfyUI model directories for Wan 2.2 5B and Wan 2.2 A14B Cine readiness."""
+        unet_ok = self._has_model_file(("diffusion_models", "unet"), self.wan_video_unet)
+        encoder_ok = self._has_model_file(("text_encoders", "clip"), self.wan_text_encoder)
+        vae_ok = self._has_model_file(("vae",), self.wan_vae)
+        wan21_vae_ok = self._has_model_file(("vae",), self.wan_21_vae)
+
         vhs_installed = (
             self.comfyui_root / "custom_nodes" / "ComfyUI-VideoHelperSuite"
         ).exists()
@@ -218,15 +244,50 @@ class Settings(BaseSettings):
         if not vae_ok:
             missing.append(self.wan_vae)
 
+        # Wan 2.2 A14B Cine (MoE High+Low + LightX2V 4-step LoRAs + Wan 2.1 VAE)
+        a14b_i2v_missing: list[str] = []
+        for subdirs, fname in (
+            (("diffusion_models", "unet"), self.wan_a14b_i2v_high),
+            (("diffusion_models", "unet"), self.wan_a14b_i2v_low),
+            (("loras",), self.wan_a14b_i2v_lora_high),
+            (("loras",), self.wan_a14b_i2v_lora_low),
+            (("text_encoders", "clip"), self.wan_text_encoder),
+            (("vae",), self.wan_21_vae),
+        ):
+            if not self._has_model_file(subdirs, fname):
+                a14b_i2v_missing.append(fname)
+
+        a14b_t2v_missing: list[str] = []
+        for subdirs, fname in (
+            (("diffusion_models", "unet"), self.wan_a14b_t2v_high),
+            (("diffusion_models", "unet"), self.wan_a14b_t2v_low),
+            (("loras",), self.wan_a14b_t2v_lora_high),
+            (("loras",), self.wan_a14b_t2v_lora_low),
+            (("text_encoders", "clip"), self.wan_text_encoder),
+            (("vae",), self.wan_21_vae),
+        ):
+            if not self._has_model_file(subdirs, fname):
+                a14b_t2v_missing.append(fname)
+
+        a14b_i2v_ok = len(a14b_i2v_missing) == 0
+        a14b_t2v_ok = len(a14b_t2v_missing) == 0
+
         return {
             "available": unet_ok and encoder_ok and vae_ok,
             "engine_id": "wan22_ti2v_5b",
             "unet_name": self.wan_video_unet,
             "text_encoder": self.wan_text_encoder,
             "vae_name": self.wan_vae,
+            "wan_21_vae_available": wan21_vae_ok,
             "vhs_installed": vhs_installed,
             "gguf_installed": gguf_installed,
             "missing_files": missing,
+            "a14b_available": a14b_i2v_ok or a14b_t2v_ok,
+            "a14b_i2v_available": a14b_i2v_ok,
+            "a14b_t2v_available": a14b_t2v_ok,
+            "a14b_missing_i2v": a14b_i2v_missing,
+            "a14b_missing_t2v": a14b_t2v_missing,
+            "sage_attention_available": self.detect_sage_attention(),
         }
 
 

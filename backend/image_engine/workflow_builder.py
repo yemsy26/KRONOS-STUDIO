@@ -58,6 +58,17 @@ class FluxKontextWorkflowBuilder:
         wf = self._load_template(self._t2i_path)
 
         wf["1"]["inputs"]["unet_name"] = self.settings.flux_kontext_unet
+        if plan.params.use_fast_lora:
+            wf["30"] = {
+                "class_type": "LoraLoaderModelOnly",
+                "inputs": {
+                    "model": ["1", 0],
+                    "lora_name": self.settings.flux_turbo_lora,
+                    "strength_model": 1.0,
+                },
+                "_meta": {"title": "FLUX.1 Turbo Alpha LoRA (8 pasos)"},
+            }
+            wf["11"]["inputs"]["model"] = ["30", 0]
         wf["11"]["inputs"]["width"] = int(plan.params.width)
         wf["11"]["inputs"]["height"] = int(plan.params.height)
 
@@ -90,6 +101,8 @@ class FluxKontextWorkflowBuilder:
             "KSampler",
             "SaveImage",
         }
+        if plan.params.use_fast_lora:
+            required.add("LoraLoaderModelOnly")
         if enable_detailer and plan.params.detailer_mode != "off":
             self._splice_detailer(
                 wf=wf,
@@ -124,6 +137,17 @@ class FluxKontextWorkflowBuilder:
         wf = self._load_template(self._edit_path)
 
         wf["1"]["inputs"]["unet_name"] = self.settings.flux_kontext_unet
+        if plan.params.use_fast_lora:
+            wf["30"] = {
+                "class_type": "LoraLoaderModelOnly",
+                "inputs": {
+                    "model": ["1", 0],
+                    "lora_name": self.settings.flux_turbo_lora,
+                    "strength_model": 1.0,
+                },
+                "_meta": {"title": "FLUX.1 Turbo Alpha LoRA (8 pasos)"},
+            }
+            wf["14"]["inputs"]["model"] = ["30", 0]
         wf["14"]["inputs"]["width"] = int(plan.params.width)
         wf["14"]["inputs"]["height"] = int(plan.params.height)
 
@@ -156,6 +180,8 @@ class FluxKontextWorkflowBuilder:
             "KSampler",
             "SaveImage",
         }
+        if plan.params.use_fast_lora:
+            required.add("LoraLoaderModelOnly")
         if enable_detailer and plan.params.detailer_mode != "off":
             # Use clean non-ReferenceLatent FluxGuidance for local crop detailing
             wf["19"] = {
@@ -256,6 +282,26 @@ class FluxKontextWorkflowBuilder:
 
         wf = self._load_template(self._sdxl_t2i_path)
         wf["1"]["inputs"]["ckpt_name"] = ckpt
+        model_ref: list[Any] = ["1", 0]
+        clip_ref: list[Any] = ["1", 1]
+        if plan.params.use_fast_lora:
+            wf["30"] = {
+                "class_type": "LoraLoader",
+                "inputs": {
+                    "model": ["1", 0],
+                    "clip": ["1", 1],
+                    "lora_name": self.settings.sdxl_fast_lora,
+                    "strength_model": 1.0,
+                    "strength_clip": 1.0,
+                },
+                "_meta": {"title": "SDXL DMD2 Fast LoRA (6 pasos)"},
+            }
+            model_ref = ["30", 0]
+            clip_ref = ["30", 1]
+            wf["2"]["inputs"]["clip"] = clip_ref
+            wf["3"]["inputs"]["clip"] = clip_ref
+            wf["5"]["inputs"]["model"] = model_ref
+
         wf["2"]["inputs"]["text"] = plan.positive_prompt
         wf["3"]["inputs"]["text"] = plan.negative_prompt
 
@@ -268,7 +314,7 @@ class FluxKontextWorkflowBuilder:
             wf["8"] = {
                 "class_type": "PerturbedAttentionGuidance",
                 "inputs": {
-                    "model": ["1", 0],
+                    "model": model_ref,
                     "scale": float(plan.params.pag_scale),
                 },
                 "_meta": {"title": "Perturbed Attention Guidance (PAG)"},
@@ -292,6 +338,8 @@ class FluxKontextWorkflowBuilder:
             "VAEDecode",
             "SaveImage",
         }
+        if plan.params.use_fast_lora:
+            required.add("LoraLoader")
         if float(plan.params.pag_scale) > 0:
             required.add("PerturbedAttentionGuidance")
         if enable_detailer and plan.params.detailer_mode != "off":
@@ -300,8 +348,8 @@ class FluxKontextWorkflowBuilder:
                 plan=plan,
                 engine="sdxl",
                 image_ref=["6", 0],
-                model_ref=["1", 0],
-                clip_ref=["1", 1],
+                model_ref=model_ref,
+                clip_ref=clip_ref,
                 vae_ref=["1", 2],
                 positive_ref=["2", 0],
                 negative_ref=["3", 0],
@@ -381,11 +429,31 @@ class FluxKontextWorkflowBuilder:
             )
             return wf
 
+        model_ref_edit: list[Any] = ["1", 0]
+        clip_ref_edit: list[Any] = ["1", 1]
+        if plan.params.use_fast_lora:
+            wf["30"] = {
+                "class_type": "LoraLoader",
+                "inputs": {
+                    "model": ["1", 0],
+                    "clip": ["1", 1],
+                    "lora_name": self.settings.sdxl_fast_lora,
+                    "strength_model": 1.0,
+                    "strength_clip": 1.0,
+                },
+                "_meta": {"title": "SDXL DMD2 Fast LoRA (6 pasos)"},
+            }
+            model_ref_edit = ["30", 0]
+            clip_ref_edit = ["30", 1]
+            wf["5"]["inputs"]["clip"] = clip_ref_edit
+            wf["6"]["inputs"]["clip"] = clip_ref_edit
+            wf["7"]["inputs"]["model"] = model_ref_edit
+
         if float(plan.params.pag_scale) > 0:
             wf["10"] = {
                 "class_type": "PerturbedAttentionGuidance",
                 "inputs": {
-                    "model": ["1", 0],
+                    "model": model_ref_edit,
                     "scale": float(plan.params.pag_scale),
                 },
                 "_meta": {"title": "Perturbed Attention Guidance (PAG)"},
@@ -409,14 +477,16 @@ class FluxKontextWorkflowBuilder:
             "VAEDecode",
             "SaveImage",
         }
+        if plan.params.use_fast_lora:
+            required.add("LoraLoader")
         if enable_detailer and plan.params.detailer_mode != "off":
             self._splice_detailer(
                 wf=wf,
                 plan=plan,
                 engine="sdxl",
                 image_ref=["8", 0],
-                model_ref=["1", 0],
-                clip_ref=["1", 1],
+                model_ref=model_ref_edit,
+                clip_ref=clip_ref_edit,
                 vae_ref=["1", 2],
                 positive_ref=["5", 0],
                 negative_ref=["6", 0],
@@ -596,6 +666,238 @@ class FluxKontextWorkflowBuilder:
                 "class_type": "SaveVideo",
                 "inputs": {
                     "video": ["10", 0],
+                    "filename_prefix": filename_prefix,
+                    "format": "mp4",
+                    "codec": "h264",
+                },
+                "_meta": {"title": "Save MP4 Video (Native ComfyUI)"},
+            }
+            required.update({"CreateVideo", "SaveVideo"})
+
+        self.validate_graph(wf, required_classes=required)
+        return wf
+
+    def build_wan22_a14b_video(
+        self,
+        *,
+        plan: PromptPlan,
+        comfy_input_image: str | None = None,
+        filename_prefix: str = "kronos_wan22_a14b",
+        use_vhs: bool = True,
+    ) -> dict[str, Any]:
+        """Build official dual-expert Wan 2.2 A14B MoE + LightX2V 4-step graph for 8 GB VRAM + 32 GB RAM.
+
+        Wires High-Noise + Low-Noise GGUF experts with matched LightX2V LoRAs, `ModelSamplingSD3(5.0)`,
+        16-ch `wan_2.1_vae.safetensors`, `WanImageToVideo` (I2V) or `EmptyHunyuanLatentVideo` (T2V),
+        split `KSamplerAdvanced` passes (`cfg=1.0`, `euler/simple`), `VAEDecodeTiled`, and `VHS_VideoCombine`.
+        """
+        is_i2v = bool(comfy_input_image and comfy_input_image.strip())
+        width = snap_video_dimension(int(plan.params.width))
+        height = snap_video_dimension(int(plan.params.height))
+        frames = snap_video_frames(int(plan.params.frames or 49))
+        fps = max(8, min(60, int(plan.params.fps or 16)))
+        total_steps = max(4, int(plan.params.steps or 4))
+        split_step = max(2, total_steps // 2)
+        shift = round(float(plan.params.shift if plan.params.shift is not None else 5.0), 2)
+        cfg_val = round(float(plan.params.guidance if plan.params.guidance is not None else 1.0), 2)
+        sampler_name = plan.params.sampler_name or "euler"
+        scheduler = plan.params.scheduler or "simple"
+        seed = int(plan.params.seed)
+
+        high_unet = self.settings.wan_a14b_i2v_high if is_i2v else self.settings.wan_a14b_t2v_high
+        low_unet = self.settings.wan_a14b_i2v_low if is_i2v else self.settings.wan_a14b_t2v_low
+        high_lora = (
+            self.settings.wan_a14b_i2v_lora_high if is_i2v else self.settings.wan_a14b_t2v_lora_high
+        )
+        low_lora = (
+            self.settings.wan_a14b_i2v_lora_low if is_i2v else self.settings.wan_a14b_t2v_lora_low
+        )
+
+        wf: dict[str, Any] = {
+            "1": {
+                "class_type": "UnetLoaderGGUF",
+                "inputs": {"unet_name": high_unet},
+                "_meta": {"title": "Wan 2.2 A14B High-Noise Expert (GGUF)"},
+            },
+            "2": {
+                "class_type": "LoraLoaderModelOnly",
+                "inputs": {"model": ["1", 0], "lora_name": high_lora, "strength_model": 1.0},
+                "_meta": {"title": "LightX2V 4-Step LoRA (High-Noise)"},
+            },
+            "3": {
+                "class_type": "ModelSamplingSD3",
+                "inputs": {"model": ["2", 0], "shift": shift},
+                "_meta": {"title": "Wan 2.2 A14B Shift (High-Noise)"},
+            },
+            "4": {
+                "class_type": "UnetLoaderGGUF",
+                "inputs": {"unet_name": low_unet},
+                "_meta": {"title": "Wan 2.2 A14B Low-Noise Expert (GGUF)"},
+            },
+            "5": {
+                "class_type": "LoraLoaderModelOnly",
+                "inputs": {"model": ["4", 0], "lora_name": low_lora, "strength_model": 1.0},
+                "_meta": {"title": "LightX2V 4-Step LoRA (Low-Noise)"},
+            },
+            "6": {
+                "class_type": "ModelSamplingSD3",
+                "inputs": {"model": ["5", 0], "shift": shift},
+                "_meta": {"title": "Wan 2.2 A14B Shift (Low-Noise)"},
+            },
+            "7": {
+                "class_type": "CLIPLoaderGGUF",
+                "inputs": {"clip_name": self.settings.wan_text_encoder, "type": "wan"},
+                "_meta": {"title": "UMT5-XXL Text Encoder (GGUF)"},
+            },
+            "8": {
+                "class_type": "VAELoader",
+                "inputs": {"vae_name": self.settings.wan_21_vae},
+                "_meta": {"title": "Wan 2.1 VAE (16-ch for A14B)"},
+            },
+            "9": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"text": plan.positive_prompt, "clip": ["7", 0]},
+                "_meta": {"title": "Positive Video Prompt"},
+            },
+            "10": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"text": plan.negative_prompt, "clip": ["7", 0]},
+                "_meta": {"title": "Negative Video Prompt"},
+            },
+        }
+
+        required = {
+            "UnetLoaderGGUF",
+            "LoraLoaderModelOnly",
+            "ModelSamplingSD3",
+            "CLIPLoaderGGUF",
+            "VAELoader",
+            "CLIPTextEncode",
+            "KSamplerAdvanced",
+            "VAEDecodeTiled",
+        }
+
+        if is_i2v:
+            assert comfy_input_image is not None
+            wf["11"] = {
+                "class_type": "LoadImage",
+                "inputs": {"image": comfy_input_image},
+                "_meta": {"title": "Starting Image (I2V Frame 0)"},
+            }
+            wf["12"] = {
+                "class_type": "WanImageToVideo",
+                "inputs": {
+                    "positive": ["9", 0],
+                    "negative": ["10", 0],
+                    "vae": ["8", 0],
+                    "width": width,
+                    "height": height,
+                    "length": frames,
+                    "batch_size": 1,
+                    "start_image": ["11", 0],
+                },
+                "_meta": {"title": "WanImageToVideo (16-ch I2V Conditioning)"},
+            }
+            pos_ref: list[Any] = ["12", 0]
+            neg_ref: list[Any] = ["12", 1]
+            latent_ref: list[Any] = ["12", 2]
+            required.update({"LoadImage", "WanImageToVideo"})
+        else:
+            wf["12"] = {
+                "class_type": "EmptyHunyuanLatentVideo",
+                "inputs": {
+                    "width": width,
+                    "height": height,
+                    "length": frames,
+                    "batch_size": 1,
+                },
+                "_meta": {"title": "Empty 16-ch Video Latent (T2V A14B)"},
+            }
+            pos_ref = ["9", 0]
+            neg_ref = ["10", 0]
+            latent_ref = ["12", 0]
+            required.add("EmptyHunyuanLatentVideo")
+
+        wf["13"] = {
+            "class_type": "KSamplerAdvanced",
+            "inputs": {
+                "model": ["3", 0],
+                "add_noise": "enable",
+                "noise_seed": seed,
+                "steps": total_steps,
+                "cfg": cfg_val,
+                "sampler_name": sampler_name,
+                "scheduler": scheduler,
+                "positive": pos_ref,
+                "negative": neg_ref,
+                "latent_image": latent_ref,
+                "start_at_step": 0,
+                "end_at_step": split_step,
+                "return_with_leftover_noise": "enable",
+            },
+            "_meta": {"title": "KSampler High-Noise Expert (Stage 1)"},
+        }
+        wf["14"] = {
+            "class_type": "KSamplerAdvanced",
+            "inputs": {
+                "model": ["6", 0],
+                "add_noise": "disable",
+                "noise_seed": seed,
+                "steps": total_steps,
+                "cfg": cfg_val,
+                "sampler_name": sampler_name,
+                "scheduler": scheduler,
+                "positive": pos_ref,
+                "negative": neg_ref,
+                "latent_image": ["13", 0],
+                "start_at_step": split_step,
+                "end_at_step": total_steps,
+                "return_with_leftover_noise": "disable",
+            },
+            "_meta": {"title": "KSampler Low-Noise Expert (Stage 2)"},
+        }
+        wf["15"] = {
+            "class_type": "VAEDecodeTiled",
+            "inputs": {
+                "samples": ["14", 0],
+                "vae": ["8", 0],
+                "tile_size": 512,
+                "overlap": 64,
+                "temporal_size": 64,
+                "temporal_overlap": 8,
+            },
+            "_meta": {"title": "VAE Decode Tiled (8 GB VRAM Safe)"},
+        }
+
+        if use_vhs:
+            wf["16"] = {
+                "class_type": "VHS_VideoCombine",
+                "inputs": {
+                    "images": ["15", 0],
+                    "frame_rate": float(fps),
+                    "loop_count": 0,
+                    "filename_prefix": filename_prefix,
+                    "format": "video/h264-mp4",
+                    "pix_fmt": "yuv420p",
+                    "crf": 19,
+                    "save_metadata": True,
+                    "trim_to_audio": False,
+                    "pingpong": False,
+                    "save_output": True,
+                },
+                "_meta": {"title": "Video Combine H.264 MP4"},
+            }
+            required.add("VHS_VideoCombine")
+        else:
+            wf["16"] = {
+                "class_type": "CreateVideo",
+                "inputs": {"images": ["15", 0], "fps": float(fps)},
+                "_meta": {"title": "Create Video (Native ComfyUI)"},
+            }
+            wf["17"] = {
+                "class_type": "SaveVideo",
+                "inputs": {
+                    "video": ["16", 0],
                     "filename_prefix": filename_prefix,
                     "format": "mp4",
                     "codec": "h264",

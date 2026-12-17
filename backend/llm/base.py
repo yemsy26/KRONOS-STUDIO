@@ -73,7 +73,7 @@ class LLMResponse(BaseModel):
 
 ModalityId = Literal["image", "video"]
 ImageEngineId = Literal["flux_kontext", "sdxl_checkpoint"]
-VideoEngineId = Literal["wan22_ti2v_5b"]
+VideoEngineId = Literal["wan22_ti2v_5b", "wan22_a14b_cine"]
 DetailerMode = Literal["off", "face", "face_hands"]
 DetailerPreference = Literal["auto", "off", "face", "face_hands"]
 
@@ -81,7 +81,7 @@ DetailerPreference = Literal["auto", "off", "face", "face_hands"]
 class GenerationParams(BaseModel):
     width: int = Field(default=1024, ge=256, le=1536)
     height: int = Field(default=1024, ge=256, le=1536)
-    steps: int = Field(default=20, ge=8, le=40)
+    steps: int = Field(default=20, ge=4, le=40)
     guidance: float = Field(default=2.5, ge=1.0, le=12.0)
     seed: int = Field(default=0, ge=0, le=9_007_199_254_740_991)
     sampler_name: str = "euler"
@@ -89,6 +89,7 @@ class GenerationParams(BaseModel):
     denoise: float = Field(default=1.0, ge=0.1, le=1.0)
     pag_scale: float = Field(default=0.0, ge=0.0, le=10.0)
     hires_polish: bool = False
+    use_fast_lora: bool = False
     detailer_mode: DetailerMode = "off"
     frames: int | None = Field(default=None, ge=17, le=121)
     fps: int | None = Field(default=None, ge=8, le=60)
@@ -124,7 +125,7 @@ class GenerationParams(BaseModel):
     def _clamp_steps(cls, value: object) -> int:
         if value is None:
             return 20
-        return max(8, min(40, int(float(value))))
+        return max(4, min(40, int(float(value))))
 
     @field_validator("guidance", mode="before")
     @classmethod

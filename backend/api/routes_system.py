@@ -130,11 +130,12 @@ async def get_profiles(container: ContainerDep) -> dict[str, Any]:
         },
     ]
     video_info = container.settings.detect_local_video_assets()
+    fast_loras = container.settings.detect_local_fast_loras()
     video_engines = [
         {
             "id": "wan22_ti2v_5b",
-            "label": "Wan 2.2 TI2V 5B",
-            "description": "Modelo híbrido Texto-a-Video e Imagen-a-Video (GGUF Q5_K_M · 24 fps · 8 GB VRAM)",
+            "label": "Wan 2.2 5B (Compacto)",
+            "description": "Modelo híbrido T2V + I2V ligero (GGUF Q5_K_M · 24 fps · 8 GB VRAM)",
             "unet_name": str(video_info["unet_name"]),
             "text_encoder": str(video_info["text_encoder"]),
             "vae_name": str(video_info["vae_name"]),
@@ -143,15 +144,36 @@ async def get_profiles(container: ContainerDep) -> dict[str, Any]:
             "missing_files": list(video_info["missing_files"]),  # type: ignore[arg-type]
             "supports_t2v": True,
             "supports_i2v": True,
-        }
+        },
+        {
+            "id": "wan22_a14b_cine",
+            "label": "Wan 2.2 Cine 14B (4p)",
+            "description": "MoE High/Low 14B GGUF + LightX2V 4 pasos (16 fps · física cinematográfica · offload RAM)",
+            "unet_name": container.settings.wan_a14b_i2v_high,
+            "text_encoder": str(video_info["text_encoder"]),
+            "vae_name": container.settings.wan_21_vae,
+            "available": bool(video_info.get("a14b_available")),
+            "vhs_installed": bool(video_info["vhs_installed"]),
+            "missing_files": list(video_info.get("a14b_missing_i2v") or []),  # type: ignore[arg-type]
+            "supports_t2v": bool(video_info.get("a14b_t2v_available")),
+            "supports_i2v": bool(video_info.get("a14b_i2v_available")),
+        },
     ]
     return {
         "profiles": [p.model_dump() for p in list_profiles()],
         "quality_presets": [q.model_dump() for q in list_quality_presets()],
         "image_engines": image_engines,
         "video_engines": video_engines,
-        "video_presets": [v.model_dump() for v in list_video_presets()],
+        "video_presets": [v.model_dump() for v in list_video_presets("wan22_ti2v_5b")],
+        "video_presets_by_engine": {
+            "wan22_ti2v_5b": [v.model_dump() for v in list_video_presets("wan22_ti2v_5b")],
+            "wan22_a14b_cine": [v.model_dump() for v in list_video_presets("wan22_a14b_cine")],
+        },
         "detailer": container.settings.detect_local_detailer_models(),
+        "accelerators": {
+            "sage_attention": bool(video_info.get("sage_attention_available")),
+            **fast_loras,
+        },
     }
 
 

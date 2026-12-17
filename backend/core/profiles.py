@@ -117,7 +117,20 @@ SDXL_PRESET_RECIPES: dict[QualityPresetId, SDXLRecipe] = {
 }
 
 
-def get_sdxl_recipe(preset_id: QualityPresetId) -> SDXLRecipe:
+SDXL_DMD2_FAST_RECIPE = SDXLRecipe(
+    steps=6,
+    cfg=1.2,
+    sampler_name="lcm",
+    scheduler="exponential",
+    pag_scale=0.0,
+    hires_polish=False,
+)
+FLUX_TURBO_FAST_STEPS: int = 8
+
+
+def get_sdxl_recipe(preset_id: QualityPresetId, *, use_fast_lora: bool = False) -> SDXLRecipe:
+    if preset_id == "fast" and use_fast_lora:
+        return SDXL_DMD2_FAST_RECIPE
     return SDXL_PRESET_RECIPES.get(preset_id, SDXL_PRESET_RECIPES["fast"])
 
 
@@ -188,14 +201,78 @@ VIDEO_PRESET_RECIPES: dict[QualityPresetId, VideoRecipe] = {
 }
 
 
-def get_video_recipe(preset_id: str | None) -> VideoRecipe:
-    if not preset_id or preset_id not in VIDEO_PRESET_RECIPES:
-        return VIDEO_PRESET_RECIPES["fast"]
-    return VIDEO_PRESET_RECIPES[preset_id]  # type: ignore[index]
+WAN_A14B_CINE_PRESET_RECIPES: dict[QualityPresetId, VideoRecipe] = {
+    "fast": VideoRecipe(
+        id="fast",
+        label="Ágil",
+        description="Wan 2.2 Cine 14B · 768×448 · 49f (3.1 s @ 16 fps) · 4 pasos LightX2V",
+        steps=4,
+        cfg=1.0,
+        shift=5.0,
+        sampler_name="euler",
+        scheduler="simple",
+        fps=16,
+        frames=49,
+        duration_s=3.1,
+        resolutions={
+            "landscape": (768, 448),
+            "portrait": (448, 768),
+            "square": (640, 640),
+        },
+    ),
+    "balanced": VideoRecipe(
+        id="balanced",
+        label="Estándar",
+        description="Wan 2.2 Cine 14B · 832×480 · 65f (4.1 s @ 16 fps) · 6 pasos LightX2V",
+        steps=6,
+        cfg=1.0,
+        shift=5.0,
+        sampler_name="euler",
+        scheduler="simple",
+        fps=16,
+        frames=65,
+        duration_s=4.1,
+        resolutions={
+            "landscape": (832, 480),
+            "portrait": (480, 832),
+            "square": (704, 704),
+        },
+    ),
+    "quality": VideoRecipe(
+        id="quality",
+        label="Máxima",
+        description="Wan 2.2 Cine 14B · 960×544 · 81f (5.1 s @ 16 fps) · 8 pasos LightX2V",
+        steps=8,
+        cfg=1.0,
+        shift=5.0,
+        sampler_name="euler",
+        scheduler="simple",
+        fps=16,
+        frames=81,
+        duration_s=5.1,
+        resolutions={
+            "landscape": (960, 544),
+            "portrait": (544, 960),
+            "square": (768, 768),
+        },
+    ),
+}
 
 
-def list_video_presets() -> list[VideoRecipe]:
-    return list(VIDEO_PRESET_RECIPES.values())
+def get_video_recipe(
+    preset_id: str | None,
+    *,
+    video_engine: str = "wan22_ti2v_5b",
+) -> VideoRecipe:
+    table = WAN_A14B_CINE_PRESET_RECIPES if video_engine == "wan22_a14b_cine" else VIDEO_PRESET_RECIPES
+    if not preset_id or preset_id not in table:
+        return table["fast"]
+    return table[preset_id]  # type: ignore[index]
+
+
+def list_video_presets(video_engine: str = "wan22_ti2v_5b") -> list[VideoRecipe]:
+    table = WAN_A14B_CINE_PRESET_RECIPES if video_engine == "wan22_a14b_cine" else VIDEO_PRESET_RECIPES
+    return list(table.values())
 
 
 def snap_video_dimension(value: int, *, min_dim: int = 256, max_dim: int = 1280) -> int:
