@@ -85,6 +85,8 @@ class Settings(BaseSettings):
     wan_a14b_t2v_low: str = "wan2.2_t2v_low_noise_14B_Q4_K_S.gguf"
     wan_a14b_t2v_lora_high: str = "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors"
     wan_a14b_t2v_lora_low: str = "wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors"
+    video_upscale_model: str = "2xNomosUni_span_multijpg_ldl.safetensors"
+    video_auto_upscale: bool = True
 
     # Memory guardrails (tuned for 8 GB VRAM GPU + 16-32 GB RAM)
     vram_min_free_mb_for_comfy: int = 5500

@@ -15,6 +15,10 @@ from backend.image_engine.mask_utils import (
     temporary_auto_mask,
     validate_auto_mask_boxes,
 )
+from backend.image_engine.upscale_client import (
+    LocalVideoUpscalerClient,
+    should_auto_upscale_video,
+)
 from backend.image_engine.video_qc import (
     VideoQCMetrics,
     VideoVLMAudit,
@@ -43,6 +47,7 @@ __all__ = [
     "ComfyUIClient",
     "EngineHealthStatus",
     "FluxKontextWorkflowBuilder",
+    "LocalVideoUpscalerClient",
     "MediaEngineError",
     "MediaExecutionResult",
     "MediaGenerationCancelledError",
@@ -62,6 +67,7 @@ __all__ = [
     "match_image_color_to_reference",
     "probe_video_metadata",
     "render_auto_mask_png",
+    "should_auto_upscale_video",
     "stitch_video_clips",
     "temporary_auto_mask",
     "temporary_last_frame",

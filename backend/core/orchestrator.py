@@ -45,6 +45,10 @@ from backend.image_engine.base import (
 )
 from backend.image_engine.comfyui_client import ComfyUIClient
 from backend.image_engine.mask_utils import temporary_auto_mask
+from backend.image_engine.upscale_client import (
+    LocalVideoUpscalerClient,
+    should_auto_upscale_video,
+)
 from backend.image_engine.video_qc import (
     VideoQCMetrics,
     VideoVLMAudit,
@@ -180,6 +184,7 @@ class KronosOrchestrator:
         image_engine: BaseMediaEngine | None = None,
         tts_client: LocalTTSClient | None = None,
         lipsync_client: LocalLipSyncClient | None = None,
+        upscaler_client: LocalVideoUpscalerClient | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.repo = repository
@@ -190,6 +195,9 @@ class KronosOrchestrator:
         self.image_engine: BaseMediaEngine = image_engine or ComfyUIClient(self.settings)
         self.tts_client: LocalTTSClient = tts_client or LocalTTSClient(self.settings)
         self.lipsync_client: LocalLipSyncClient = lipsync_client or LocalLipSyncClient(self.settings)
+        self.upscaler_client: LocalVideoUpscalerClient = upscaler_client or LocalVideoUpscalerClient(
+            self.settings
+        )
 
         self._active_generation_id: str | None = None
         self._cancel_requested_for: set[str] = set()
@@ -265,6 +273,94 @@ class KronosOrchestrator:
         if generation_id in self._cancel_requested_for:
             raise MediaGenerationCancelledError(f"Generation {generation_id} cancelled by user.")
 
+    async def _apply_autonomous_video_upscale(
+        self,
+        *,
+        gen_id: str,
+        video_path: Path,
+        user_prompt: str,
+        width: int | None,
+        height: int | None,
+        preserve_audio: bool = False,
+        begin_stage: Any,
+        end_stage: Any,
+    ) -> dict[str, Any]:
+        """Autonomously upscale video 2x (up to 1080p) via isolated GPU SPAN fp16 subprocess."""
+        if not video_path.exists() or video_path.stat().st_size < 2048:
+            return {"upscaled": False, "reason": "mock_or_missing_video"}
+        if not should_auto_upscale_video(
+            user_prompt,
+            width=width,
+            height=height,
+            enabled_by_config=self.settings.video_auto_upscale,
+        ):
+            return {"upscaled": False, "reason": "skipped_by_policy"}
+        caps = self.upscaler_client.detect_capabilities()
+        if not caps.get("available"):
+            return {"upscaled": False, "reason": "upscaler_unavailable"}
+
+        self._check_cancelled(gen_id)
+        await self.vram.release_comfyui(free_memory=True)
+        st_up = await begin_stage(
+            "video_upscale",
+            "Reescalando video a calidad HD/1080p (SPAN 2× fp16)...",
+        )
+        up_tmp = self.settings.temp_dir / f"upscale_{gen_id[:10]}"
+        up_tmp.mkdir(parents=True, exist_ok=True)
+        try:
+            upscaled_mp4 = up_tmp / "upscaled_1080p.mp4"
+            res = await self.upscaler_client.upscale_video(
+                video_path=video_path,
+                output_path=upscaled_mp4,
+                max_long_edge=1920,
+                preserve_audio=preserve_audio,
+            )
+            if (
+                res.get("upscaled")
+                and upscaled_mp4.exists()
+                and upscaled_mp4.stat().st_size > 1024
+            ):
+                upscaled_mp4.replace(video_path)
+                out_w = int(res.get("width") or width or 0)
+                out_h = int(res.get("height") or height or 0)
+                await end_stage(
+                    st_up,
+                    "video_upscale",
+                    f"Video reescalado a HD/1080p ({out_w}×{out_h} · SPAN 2×).",
+                    details={
+                        "engine": "span_2x_fp16",
+                        "model_name": str(res.get("model_name") or caps.get("model_name") or ""),
+                        "source_width": int(res.get("source_width") or width or 0),
+                        "source_height": int(res.get("source_height") or height or 0),
+                        "width": out_w,
+                        "height": out_h,
+                        "frames": int(res.get("frames_total") or res.get("frames") or 0),
+                        "vram_peak_mb": int(res.get("vram_peak_mb") or 0),
+                    },
+                )
+                return res
+            reason = str(res.get("reason") or "no aplicado")
+            await end_stage(
+                st_up,
+                "video_upscale",
+                f"Reescalado 1080p omitido ({reason}).",
+                status="skipped",
+                details={"reason": reason},
+            )
+            return {"upscaled": False, "reason": reason}
+        except MediaGenerationCancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            await end_stage(
+                st_up,
+                "video_upscale",
+                f"Reescalado 1080p omitido de forma segura: {exc}",
+                status="skipped",
+            )
+            return {"upscaled": False, "error": str(exc)}
+        finally:
+            shutil.rmtree(up_tmp, ignore_errors=True)
+
     async def _apply_autonomous_video_audio(
         self,
         *,
@@ -277,6 +373,8 @@ class KronosOrchestrator:
         provider: Literal["lmstudio", "ollama"],
         model_id: str,
         shot_actions: list[str] | None = None,
+        width: int | None = None,
+        height: int | None = None,
         begin_stage: Any,
         end_stage: Any,
     ) -> dict[str, Any]:
@@ -501,6 +599,19 @@ class KronosOrchestrator:
             if not synth_lines and foley_path is None:
                 return {"mixed": False}
 
+            # 3c. Autonomous 2x HD/1080p neural upscale AFTER lip-sync and BEFORE audio_mix
+            # so audio_mix muxes -14 LUFS losslessly (-c:v copy) with zero double H.264 re-encode.
+            upscale_info = await self._apply_autonomous_video_upscale(
+                gen_id=gen_id,
+                video_path=video_path,
+                user_prompt=user_prompt,
+                width=width,
+                height=height,
+                preserve_audio=False,
+                begin_stage=begin_stage,
+                end_stage=end_stage,
+            )
+
             # 4. Broadcast -14 LUFS mix + automatic sidechain ducking + lossless video copy mux
             st_mix = await begin_stage(
                 "audio_mix",
@@ -518,6 +629,8 @@ class KronosOrchestrator:
             mix_info["lipsync_frames"] = lipsync_frames
             if lipsync_applied:
                 mix_info["lipsync_engine"] = "musetalk_v15"
+            if upscale_info:
+                mix_info["upscale"] = upscale_info
             await end_stage(
                 st_mix,
                 "audio_mix",
@@ -806,16 +919,26 @@ class KronosOrchestrator:
 
         if is_continuation:
             origin_params = (origin_gen or {}).get("params") or {}
+            # Always prefer native pre-upscale Wan 2.2 dimensions so continuing from a 1080p
+            # upscaled clip never feeds 1920x1088 directly into Wan 2.2 (prevents VRAM OOM).
             parent_w = (
-                (input_asset or {}).get("width")
+                origin_params.get("native_width")
+                or (origin_params.get("width") if origin_params.get("video_upscaled") else None)
+                or (input_asset or {}).get("width")
                 or origin_params.get("actual_width")
                 or origin_params.get("width")
             )
             parent_h = (
-                (input_asset or {}).get("height")
+                origin_params.get("native_height")
+                or (origin_params.get("height") if origin_params.get("video_upscaled") else None)
+                or (input_asset or {}).get("height")
                 or origin_params.get("actual_height")
                 or origin_params.get("height")
             )
+            if parent_w and parent_h and max(int(parent_w), int(parent_h)) > 1280:
+                scale = 960.0 / float(max(int(parent_w), int(parent_h)))
+                parent_w = snap_video_dimension(round(int(parent_w) * scale), min_dim=384, max_dim=1280)
+                parent_h = snap_video_dimension(round(int(parent_h) * scale), min_dim=384, max_dim=1280)
             parent_engine = origin_params.get("video_engine") or "wan22_ti2v_5b"
             parent_fps = (
                 origin_params.get("base_fps")
@@ -1595,6 +1718,7 @@ class KronosOrchestrator:
                     finally:
                         shutil.rmtree(director_tmp, ignore_errors=True)
 
+                    native_out_w, native_out_h = out_w, out_h
                     audio_mix_info = await self._apply_autonomous_video_audio(
                         gen_id=gen_id,
                         video_path=final_mp4,
@@ -1605,9 +1729,26 @@ class KronosOrchestrator:
                         provider=provider,
                         model_id=model_id,
                         shot_actions=[s.action_es for s in storyboard.shots],
+                        width=out_w,
+                        height=out_h,
                         begin_stage=begin_stage,
                         end_stage=end_stage,
                     )
+                    director_upscale_info: dict[str, Any] = audio_mix_info.get("upscale") or {}
+                    if not director_upscale_info.get("upscaled"):
+                        director_upscale_info = await self._apply_autonomous_video_upscale(
+                            gen_id=gen_id,
+                            video_path=final_mp4,
+                            user_prompt=user_prompt,
+                            width=out_w,
+                            height=out_h,
+                            preserve_audio=bool(audio_mix_info.get("mixed")),
+                            begin_stage=begin_stage,
+                            end_stage=end_stage,
+                        )
+                    if director_upscale_info.get("upscaled"):
+                        out_w = int(director_upscale_info.get("width") or out_w)
+                        out_h = int(director_upscale_info.get("height") or out_h)
                     final_bytes = final_mp4.read_bytes()
                     final_sha = hashlib.sha256(final_bytes).hexdigest()
 
@@ -1643,6 +1784,8 @@ class KronosOrchestrator:
                         "angle_cuts_used": angle_cuts_used,
                         "width": target_w,
                         "height": target_h,
+                        "native_width": native_out_w,
+                        "native_height": native_out_h,
                         "actual_width": out_w,
                         "actual_height": out_h,
                         "frames": shot_frames * len(shot_paths),
@@ -1659,6 +1802,12 @@ class KronosOrchestrator:
                             "shots": shot_reports,
                         },
                     }
+                    if director_upscale_info.get("upscaled"):
+                        director_params["video_upscaled"] = True
+                        director_params["upscale_engine"] = "span_2x_fp16"
+                        director_params["upscale_model"] = str(
+                            director_upscale_info.get("model_name") or self.settings.video_upscale_model
+                        )
                     if audio_mix_info.get("mixed"):
                         director_params["audio_mixed"] = True
                         director_params["audio_has_dialogue"] = bool(audio_mix_info.get("has_dialogue"))
@@ -1728,6 +1877,10 @@ class KronosOrchestrator:
                     if "width" not in effective_overrides or "height" not in effective_overrides:
                         with Image.open(temp_last_frame_path) as extracted_img:
                             ext_w, ext_h = extracted_img.size
+                        if max(ext_w, ext_h) > 1280:
+                            scale = 960.0 / float(max(ext_w, ext_h))
+                            ext_w = snap_video_dimension(round(ext_w * scale), min_dim=384, max_dim=1280)
+                            ext_h = snap_video_dimension(round(ext_h * scale), min_dim=384, max_dim=1280)
                         effective_overrides.setdefault("width", ext_w)
                         effective_overrides.setdefault("height", ext_h)
 
@@ -2096,7 +2249,10 @@ class KronosOrchestrator:
                             exec_result.size_bytes = len(finished_bytes)
                             exec_result.sha256 = hashlib.sha256(finished_bytes).hexdigest()
 
+                native_video_w = exec_result.width
+                native_video_h = exec_result.height
                 single_audio_info: dict[str, Any] = {}
+                single_upscale_info: dict[str, Any] = {}
                 if is_video and exec_result.output_path.exists():
                     single_audio_info = await self._apply_autonomous_video_audio(
                         gen_id=gen_id,
@@ -2107,10 +2263,28 @@ class KronosOrchestrator:
                         llm_client=llm_client,
                         provider=provider,
                         model_id=model_id,
+                        width=exec_result.width,
+                        height=exec_result.height,
                         begin_stage=begin_stage,
                         end_stage=end_stage,
                     )
-                    if single_audio_info.get("mixed"):
+                    single_upscale_info = single_audio_info.get("upscale") or {}
+                    if not single_upscale_info.get("upscaled"):
+                        single_upscale_info = await self._apply_autonomous_video_upscale(
+                            gen_id=gen_id,
+                            video_path=exec_result.output_path,
+                            user_prompt=plan.interpreted_spanish or user_prompt,
+                            width=exec_result.width,
+                            height=exec_result.height,
+                            preserve_audio=bool(single_audio_info.get("mixed")),
+                            begin_stage=begin_stage,
+                            end_stage=end_stage,
+                        )
+                    if single_upscale_info.get("upscaled"):
+                        comfy_already_released = True
+                        exec_result.width = int(single_upscale_info.get("width") or exec_result.width)
+                        exec_result.height = int(single_upscale_info.get("height") or exec_result.height)
+                    if single_audio_info.get("mixed") or single_upscale_info.get("upscaled"):
                         comfy_already_released = True
                         muxed_bytes = exec_result.output_path.read_bytes()
                         exec_result.size_bytes = len(muxed_bytes)
@@ -2225,6 +2399,14 @@ class KronosOrchestrator:
                     if is_continuation:
                         final_params["is_continuation"] = True
                         final_params["source_video_asset_id"] = input_asset_id
+                    final_params["native_width"] = native_video_w
+                    final_params["native_height"] = native_video_h
+                    if single_upscale_info.get("upscaled"):
+                        final_params["video_upscaled"] = True
+                        final_params["upscale_engine"] = "span_2x_fp16"
+                        final_params["upscale_model"] = str(
+                            single_upscale_info.get("model_name") or self.settings.video_upscale_model
+                        )
                     final_params["frames"] = exec_result.frame_count or plan.params.frames
                     final_params["base_fps"] = plan.params.fps or (
                         16 if effective_video_engine == "wan22_a14b_cine" else 24
