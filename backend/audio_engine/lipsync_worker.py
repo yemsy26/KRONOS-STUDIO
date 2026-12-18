@@ -62,6 +62,11 @@ def _find_ffmpeg() -> str:
     raise RuntimeError("ffmpeg executable not found in PATH.")
 
 
+def _min_lipsync_face_px(frame_w: int, frame_h: int) -> float:
+    """Minimum face bounding-box dimension (px) required for faithful 256x256 MuseTalk synthesis."""
+    return max(72.0, min(float(frame_w), float(frame_h)) * 0.135)
+
+
 def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
     ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
     ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
@@ -510,6 +515,8 @@ def run_job(job_path: Path, result_path: Path) -> None:
     landmarks_list: list[np.ndarray | None] = []
     prev_yolo_box: tuple[float, float, float, float] | None = None
     faces_detected = 0
+    tiny_faces_skipped = 0
+    min_face_px = _min_lipsync_face_px(frame_w, frame_h)
 
     for idx, frame in enumerate(frames):
         if speech_alpha[idx] < 0.02:
@@ -525,7 +532,9 @@ def run_job(job_path: Path, result_path: Path) -> None:
             best_score = -1.0
             for b, c in zip(xyxy, confs):
                 bw, bh = float(b[2] - b[0]), float(b[3] - b[1])
-                if min(bw, bh) < 36.0:
+                if min(bw, bh) < min_face_px:
+                    if min(bw, bh) >= 24.0:
+                        tiny_faces_skipped += 1
                     continue
                 cand = (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
                 area_norm = (bw * bh) / float(frame_w * frame_h)
@@ -555,15 +564,19 @@ def run_job(job_path: Path, result_path: Path) -> None:
         torch.cuda.empty_cache()
 
     if faces_detected < 2:
+        skip_reason = (
+            "face_too_small_for_lipsync" if tiny_faces_skipped >= 2 else "no_face_detected"
+        )
         result_path.write_text(
             json.dumps(
                 {
                     "ok": True,
                     "synced": False,
-                    "reason": "no_face_detected",
+                    "reason": skip_reason,
                     "frames_total": num_frames,
                     "frames_synced": 0,
                     "faces_detected": faces_detected,
+                    "tiny_faces_skipped": tiny_faces_skipped,
                 }
             ),
             encoding="utf-8",

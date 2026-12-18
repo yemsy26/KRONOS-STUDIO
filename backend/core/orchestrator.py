@@ -2028,6 +2028,11 @@ class KronosOrchestrator:
                     kf_aspect_ratio = {"portrait": "9:16", "square": "1:1"}.get(
                         kf_aspect_kind, "16:9"
                     )
+                    kf_w, kf_h = {
+                        "9:16": (720, 1280),
+                        "1:1": (1024, 1024),
+                    }.get(kf_aspect_ratio, (1280, 720))
+                    kf_has_talking = bool(detect_audio_intent(user_prompt).wants_lipsync)
                     kf_label = (
                         "Z-Image-Turbo (8p)"
                         if kf_engine == "z_image_turbo"
@@ -2040,9 +2045,12 @@ class KronosOrchestrator:
                     )
                     kf_overrides: dict[str, Any] = {
                         "aspect_ratio": kf_aspect_ratio,
+                        "width": kf_w,
+                        "height": kf_h,
                         "use_fast_lora": kf_fast_lora,
                         "detailer_mode": "off",
                         "for_video_keyframe": True,
+                        "for_talking_character": kf_has_talking,
                     }
                     if effective_overrides.get("seed"):
                         kf_overrides["seed"] = effective_overrides["seed"]
@@ -2653,6 +2661,8 @@ class KronosOrchestrator:
                     if auto_keyframe_t2v and keyframe_asset is not None:
                         director_params["auto_keyframe_t2v"] = True
                         director_params["keyframe_asset_id"] = keyframe_asset["id"]
+                        if keyframe_plan is not None:
+                            director_params["keyframe_prompt"] = keyframe_plan.positive_prompt
                     if auto_route:
                         director_params["auto_routed"] = True
                         if auto_route_reason:

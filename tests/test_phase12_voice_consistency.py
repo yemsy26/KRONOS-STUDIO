@@ -469,3 +469,41 @@ async def test_orchestrator_maintains_voice_across_scenes_and_updates_on_voice_c
     assert tts.received_refs[2] == {}  # Must NOT force the old male voice when user asked for a new voice!
     assert "narradora" in orch.voice_bank.list_voices(chat["id"])
     assert r3.generation["engine_name"] == "video_post_edit"
+
+
+async def test_talking_video_keyframe_anchors_chest_up_medium_closeup_and_16_9() -> None:
+    from backend.llm.prompt_translator import PromptTranslator
+
+    llm = ScriptedLLM(
+        [
+            (
+                '{"scene_context": "Female detective in trench coat on rainy street at night.", '
+                '"positive_prompt": "Wide shot of a young female detective in a dark trench coat standing on wet cobblestones under a streetlamp at night in light rain.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Fotograma listo.", "reasoning": "ok"}'
+            )
+        ]
+    )
+    translator = PromptTranslator()
+    plan = await translator.translate(
+        client=llm,
+        model_id="qwen3-vl:8b-instruct",
+        user_prompt="Plano medio de una detective joven bajo la lluvia mirando a cámara diciendo algo.",
+        profile_id="realism",
+        modality="image",
+        image_engine="z_image_turbo",
+        quality_preset="fast",
+        param_overrides={
+            "aspect_ratio": "16:9",
+            "width": 1280,
+            "height": 720,
+            "for_video_keyframe": True,
+            "for_talking_character": True,
+        },
+    )
+    assert plan.params.width == 1280 and plan.params.height == 720
+    low_pos = plan.positive_prompt.lower()
+    assert "medium close-up" in low_pos
+    assert "chest up" in low_pos
+    assert "wide shot" not in low_pos
+

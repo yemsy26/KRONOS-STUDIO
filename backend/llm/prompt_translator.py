@@ -1788,6 +1788,14 @@ class PromptTranslator:
                 "streaks in the air and wet glossy streets/puddles — NEVER paint static water beads or "
                 "droplets clinging all over skin, face, or clothes, because they look frozen in video.]"
             )
+            if overrides.get("for_talking_character") and not is_full_body:
+                user_instruction += (
+                    "\n[CRITICAL FRAMING FOR ON-CAMERA DIALOGUE: frame the speaking character in a "
+                    "cinematic MEDIUM CLOSE-UP from the chest/shoulders up (85mm portrait lens, "
+                    "subject's face large, prominent, and sharply focused filling ~30% of the frame "
+                    "height, shallow depth-of-field background). NEVER frame as a distant wide shot "
+                    "or head-to-toe full-body shot, because small faces lose detail during video animation.]"
+                )
         if mode == "t2i" and profile.recommended_mode == "edit":
             user_instruction += (
                 "\n[System note: no reference image attached; generate from scratch applying the profile style.]"
@@ -2370,6 +2378,7 @@ class PromptTranslator:
 
         effective_has_mask = has_mask or is_auto_masked
         is_video_keyframe = bool(param_overrides.get("for_video_keyframe"))
+        is_talking_keyframe = bool(is_video_keyframe and param_overrides.get("for_talking_character"))
         allow_keyframe_text = has_explicit_visible_text_request(user_prompt)
         if is_video_keyframe:
             # Z-Image-Turbo runs at CFG=1.0 (negative ignored), so avoid priming "subtitles/text" tokens in positive prompt
@@ -2378,6 +2387,23 @@ class PromptTranslator:
                 allow_text=allow_keyframe_text,
                 include_no_text_clause=(image_engine != "z_image_turbo"),
             )
+            if is_talking_keyframe and not is_full_body and not effective_has_mask:
+                positive = re.sub(
+                    r"\b(?:wide(?:-angle)?\s+)?(?:full[- ]body|full[- ]length|head[- ]to[- ]toe|distant\s+wide|long\s+shot|wide\s+shot)\b",
+                    "medium close-up framed from the chest up",
+                    positive,
+                    flags=re.IGNORECASE,
+                )
+                first_18 = " ".join(positive.lower().split()[:20])
+                if not any(
+                    cue in first_18
+                    for cue in ("chest-up", "chest up", "shoulders up", "head and shoulders")
+                ):
+                    positive = (
+                        "Cinematic medium close-up film still framed from the chest up, 85mm portrait lens, "
+                        "subject's face large and sharply focused in the foreground with shallow depth-of-field background, "
+                        f"{positive}"
+                    )
 
         # Posture-coherent reinforcement for full-body framing (front-loaded for CLIP-L)
         if is_full_body and not effective_has_mask:
