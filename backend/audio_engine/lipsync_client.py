@@ -42,6 +42,14 @@ class LocalLipSyncClient:
             / "2d106det.onnx"
         )
 
+    @property
+    def upscale_model_path(self) -> Path:
+        return (
+            self.settings.comfyui_models_root
+            / "upscale_models"
+            / self.settings.video_upscale_model
+        )
+
     def detect_capabilities(self) -> dict[str, Any]:
         py_ok = self.runtime_python.exists()
         unet_ok = (self.musetalk_dir / "musetalkV15" / "unet.pth").exists()
@@ -85,6 +93,7 @@ class LocalLipSyncClient:
             job_file = td_path / "lipsync_job.json"
             res_file = td_path / "lipsync_result.json"
 
+            upscale_p = self.upscale_model_path
             payload = {
                 "video_path": str(video_path),
                 "speech_wav_path": str(speech_wav_path),
@@ -92,6 +101,7 @@ class LocalLipSyncClient:
                 "musetalk_dir": str(self.musetalk_dir),
                 "face_yolo_path": str(self.face_yolo_path),
                 "landmark_onnx_path": str(self.landmark_onnx_path) if caps["landmarks_106_ready"] else None,
+                "upscale_model_path": str(upscale_p) if upscale_p.exists() else None,
                 "active_intervals": [[float(a), float(b)] for a, b in (active_intervals or [])],
                 "batch_size": int(batch_size),
             }

@@ -241,94 +241,115 @@ def _compose_upright_rect_256_matrix(
     return mat.astype(np.float32)
 
 
-def _build_feathered_mouth_mask_256(pts_256: np.ndarray | None) -> np.ndarray:
-    """Build a tight surgical [0, 1] mouth + central-chin mask in upright 256x256 MuseTalk space.
+def _build_organic_mouth_mask_256(pts_256: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+    """Build a pair of smooth C1 cosine-falloff oval masks `(inner_mouth, outer_paste)` in 256x256 space.
 
-    Keeps cheeks, nose tip, nostrils, eyes, hair, and jawline edges 100% original sharp Wan 2.2 pixels.
+    Uses a purely organic elliptical gradient centered on the mouth (NEVER a flat horizontal cut or
+    box polygon) so cheeks, nose bridge, eyes, rain streaks, and skin pores stay 100% original pixels
+    with zero visible rectangular edge.
     """
-    mask = np.zeros((256, 256), dtype=np.uint8)
-    used_poly = False
+    yy, xx = np.mgrid[0:256, 0:256].astype(np.float32)
     if pts_256 is not None and pts_256.shape[0] >= 106:
-        jaw = pts_256[0:33]
         mouth = pts_256[52:72]
-        nose_tip_y = float(pts_256[86, 1])
-        nose_base_y = float(pts_256[80, 1])
-        y_cut = max(130, min(175, round(max(nose_tip_y + 3.0, nose_base_y))))
-
+        jaw = pts_256[0:33]
         mx_min, mx_max = float(np.min(mouth[:, 0])), float(np.max(mouth[:, 0]))
         my_min, my_max = float(np.min(mouth[:, 1])), float(np.max(mouth[:, 1]))
-        mw = max(24.0, mx_max - mx_min)
-        mh = max(10.0, my_max - my_min)
-        mcx = (mx_min + mx_max) * 0.5
+        nose_base_y = float(pts_256[80, 1])
         chin_y = float(np.max(jaw[:, 1]))
 
-        x_reach = max(mw * 0.78, 58.0)
-        lower_chin = jaw[(jaw[:, 1] >= my_min - mh * 0.2) & (np.abs(jaw[:, 0] - mcx) <= x_reach)]
-        mouth_pad = np.array(
-            [
-                [mx_min - mw * 0.30, max(float(y_cut), my_min - mh * 0.42)],
-                [mx_max + mw * 0.30, max(float(y_cut), my_min - mh * 0.42)],
-                [mx_min - mw * 0.34, my_max + mh * 0.42],
-                [mx_max + mw * 0.34, my_max + mh * 0.42],
-                [mcx, min(248.0, chin_y + 8.0)],
-            ],
-            dtype=np.float32,
-        )
-        poly_pts = (
-            np.vstack([mouth, mouth_pad, lower_chin])
-            if lower_chin.shape[0] >= 2
-            else np.vstack([mouth, mouth_pad])
-        )
-        poly_local = np.column_stack(
-            [
-                np.clip(poly_pts[:, 0], 6.0, 249.0),
-                np.clip(poly_pts[:, 1], float(y_cut), 249.0),
-            ]
-        ).astype(np.int32)
-        hull = cv2.convexHull(poly_local)
-        if hull is not None and len(hull) >= 3:
-            cv2.fillConvexPoly(mask, hull, 255)
-            mask[:y_cut, :] = 0
-            used_poly = True
+        mcx = (mx_min + mx_max) * 0.5
+        mw = max(28.0, mx_max - mx_min)
+        top_y = max(nose_base_y + 3.0, my_min - 14.0)
+        bot_y = min(246.0, max(my_max + 24.0, (my_max + chin_y) * 0.55 + 8.0))
+        mcy = (top_y + bot_y) * 0.5
+        rx = max(32.0, min(88.0, mw * 0.72))
+        ry = max(20.0, min(62.0, (bot_y - top_y) * 0.54))
+    else:
+        mcx, mcy, rx, ry = 128.0, 198.0, 52.0, 34.0
 
-    if not used_poly:
-        cv2.ellipse(mask, (128, 196), (68, 44), 0, 0, 360, 255, -1)
-        mask[:134, :] = 0
-
-    blurred = cv2.GaussianBlur(mask, (19, 19), 0)
-    blurred[:6, :] = 0
-    blurred[-6:, :] = 0
-    blurred[:, :6] = 0
-    blurred[:, -6:] = 0
-    return (blurred.astype(np.float32) / 255.0)
+    d = np.sqrt(((xx - mcx) / max(8.0, rx)) ** 2 + ((yy - mcy) / max(8.0, ry)) ** 2)
+    # Inner blend mask: 1.0 inside core (d <= 0.60), smooth C1 cosine transition to 0.0 at d = 1.15
+    inner = np.clip((1.15 - d) / (1.15 - 0.60), 0.0, 1.0)
+    inner = (0.5 - 0.5 * np.cos(inner * math.pi)).astype(np.float32)
+    # Slightly wider outer paste mask (strictly inside lower face) so Laplacian low-freq halo transitions
+    # seamlessly without ever resampling eyes, nose bridge, forehead, or hair.
+    outer = np.clip((1.42 - d) / (1.42 - 1.12), 0.0, 1.0)
+    outer = (0.5 - 0.5 * np.cos(outer * math.pi)).astype(np.float32)
+    for m in (inner, outer):
+        m[:8, :] = 0.0
+        m[-6:, :] = 0.0
+        m[:, :6] = 0.0
+        m[:, -6:] = 0.0
+    return inner, outer
 
 
-def _match_and_sharpen_256(orig_256: np.ndarray, recon_256: np.ndarray, face_scale_px: float) -> np.ndarray:
-    """Cancel VAE tint/contrast drift and restore close-up luminance crispness in 256x256 space."""
-    orig_ref = orig_256[:112, :, :].astype(np.float32)
-    recon_ref = recon_256[:112, :, :].astype(np.float32)
-    orig_mean = orig_ref.mean(axis=(0, 1))
-    recon_mean = recon_ref.mean(axis=(0, 1))
-    orig_std = np.maximum(orig_ref.std(axis=(0, 1)), 4.0)
-    recon_std = np.maximum(recon_ref.std(axis=(0, 1)), 4.0)
-    gain = np.clip(orig_std / recon_std, 0.90, 1.12)
-    delta = np.clip(orig_mean - recon_mean, -14.0, 14.0)
+def _local_ring_lab_match(orig_bgr: np.ndarray, gen_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Match generated mouth patch strictly to the adjoining lower-face skin ring in LAB space.
 
-    rc = recon_256.astype(np.float32)
-    corrected = np.clip(
-        (rc - recon_mean[None, None, :]) * gain[None, None, :] + recon_mean[None, None, :] + delta[None, None, :],
-        0.0,
-        255.0,
-    ).astype(np.uint8)
+    Avoids forehead/hair highlights so skin tone and lighting shadows match the exact cheek/chin ring
+    bordering the lips.
+    """
+    ring = (mask > 0.03) & (mask < 0.45)
+    if int(ring.sum()) < 48:
+        ring = np.ones((mask.shape[0], mask.shape[1]), dtype=bool)
+        ring[: int(mask.shape[0] * 0.52), :] = False
 
-    # Restore micro-sharpness on lips/teeth (Y luminance only so neon/skin hues stay faithful)
-    upscale_factor = max(0.0, min(1.0, (face_scale_px - 170.0) / 180.0))
-    sharp_amount = 0.40 + 0.50 * upscale_factor
-    ycrcb = cv2.cvtColor(corrected, cv2.COLOR_BGR2YCrCb)
-    y_ch = ycrcb[:, :, 0].astype(np.float32)
-    y_blur = cv2.GaussianBlur(y_ch, (0, 0), sigmaX=1.15)
-    ycrcb[:, :, 0] = np.clip(y_ch + sharp_amount * (y_ch - y_blur), 0.0, 255.0).astype(np.uint8)
-    return cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
+    o_lab = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    g_lab = cv2.cvtColor(gen_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    out = g_lab.copy()
+    for c in range(3):
+        om = float(o_lab[:, :, c][ring].mean())
+        os_ = max(3.0, float(o_lab[:, :, c][ring].std()))
+        gm = float(g_lab[:, :, c][ring].mean())
+        gs_ = max(3.0, float(g_lab[:, :, c][ring].std()))
+        gain = max(0.84, min(1.20, os_ / gs_)) if c == 0 else max(0.88, min(1.12, os_ / gs_))
+        shift = max(-18.0, min(18.0, om - gm)) if c == 0 else max(-8.0, min(8.0, om - gm))
+        out[:, :, c] = np.clip((g_lab[:, :, c] - gm) * gain + gm + shift, 0.0, 255.0)
+    return cv2.cvtColor(out.astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+
+def _unsharp_luminance(bgr: np.ndarray, *, amount: float = 0.55, sigma: float = 1.0) -> np.ndarray:
+    """Restore crisp luminance micro-detail on lips/teeth without shifting skin or lighting hues."""
+    ycc = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+    y_ch = ycc[:, :, 0].astype(np.float32)
+    y_blur = cv2.GaussianBlur(y_ch, (0, 0), sigmaX=sigma)
+    ycc[:, :, 0] = np.clip(y_ch + amount * (y_ch - y_blur), 0.0, 255.0).astype(np.uint8)
+    return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR)
+
+
+def _laplacian_pyramid_blend(
+    orig_bgr: np.ndarray,
+    gen_bgr: np.ndarray,
+    mask: np.ndarray,
+    *,
+    levels: int = 3,
+) -> np.ndarray:
+    """Multi-band Laplacian pyramid blend: smooth low-frequency illumination + crisp high-frequency lips."""
+    o = orig_bgr.astype(np.float32)
+    g = gen_bgr.astype(np.float32)
+    m = mask.astype(np.float32)
+    gp_o, gp_g, gp_m = [o], [g], [m]
+    for _ in range(levels):
+        gp_o.append(cv2.pyrDown(gp_o[-1]))
+        gp_g.append(cv2.pyrDown(gp_g[-1]))
+        gp_m.append(cv2.pyrDown(gp_m[-1]))
+
+    lp_o, lp_g = [gp_o[-1]], [gp_g[-1]]
+    for i in range(levels, 0, -1):
+        sz = (gp_o[i - 1].shape[1], gp_o[i - 1].shape[0])
+        lp_o.append(gp_o[i - 1] - cv2.pyrUp(gp_o[i], dstsize=sz))
+        lp_g.append(gp_g[i - 1] - cv2.pyrUp(gp_g[i], dstsize=sz))
+
+    gp_m_rev = list(reversed(gp_m))
+    blended_pyr = [
+        lo * (1.0 - gm[:, :, None]) + lg * gm[:, :, None]
+        for lo, lg, gm in zip(lp_o, lp_g, gp_m_rev)
+    ]
+    cur = blended_pyr[0]
+    for i in range(1, len(blended_pyr)):
+        sz = (blended_pyr[i].shape[1], blended_pyr[i].shape[0])
+        cur = cv2.pyrUp(cur, dstsize=sz) + blended_pyr[i]
+    return np.clip(cur, 0.0, 255.0).round().astype(np.uint8)
 
 
 def _compute_speech_alpha(
@@ -458,6 +479,7 @@ def run_job(job_path: Path, result_path: Path) -> None:
     musetalk_dir = Path(job["musetalk_dir"])
     face_yolo_path = Path(job["face_yolo_path"])
     landmark_onnx_path = Path(job["landmark_onnx_path"]) if job.get("landmark_onnx_path") else None
+    upscale_model_path = Path(job["upscale_model_path"]) if job.get("upscale_model_path") else None
     active_intervals = job.get("active_intervals")
     batch_size = max(1, min(16, int(job.get("batch_size", 8))))
 
@@ -638,10 +660,25 @@ def run_job(job_path: Path, result_path: Path) -> None:
     pe = PositionalEncoding(d_model=384).to(device=device, dtype=weight_dtype).eval()
     timesteps = torch.tensor([0], device=device)
 
+    # Optional tiny SPAN 2x LDL model (~8.5 MB, ~80 MiB VRAM) to restore HD 512px crispness on
+    # MuseTalk's 256px SD-VAE decoded lips so mouth texture matches 1080p frames seamlessly.
+    span_model: torch.nn.Module | None = None
+    if upscale_model_path is not None and upscale_model_path.exists():
+        try:
+            import spandrel
+
+            span_desc = spandrel.ModelLoader(device="cpu").load_from_file(str(upscale_model_path))
+            if int(span_desc.scale) == 2:
+                span_model = span_desc.model.eval().to(device)
+                if device.type == "cuda":
+                    span_model = span_model.half()
+        except Exception:  # noqa: BLE001
+            span_model = None
+
     half_mask = torch.zeros((1, 1, 256, 256), device=device, dtype=torch.float32)
     half_mask[:, :, :128, :] = 1.0
 
-    # Batched upright encode -> single-step UNet -> decode -> inverse-warp back to tilted original frame
+    # Batched upright encode -> single-step UNet -> decode -> optional SPAN-512 -> Laplacian pyramid blend
     out_frames = list(frames)
     with torch.no_grad():
         for b_start in range(0, len(active_indices), batch_size):
@@ -671,7 +708,7 @@ def run_job(job_path: Path, result_path: Path) -> None:
                 )
                 affine_mats.append(mat)
                 orig_256_list.append(crop_bgr)
-                face_scales.append(min(bw, bh))
+                face_scales.append(max(bw, bh))
                 crops_rgb.append(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB))
 
             arr = np.stack(crops_rgb, axis=0).astype(np.float32) / 255.0
@@ -689,19 +726,76 @@ def run_job(job_path: Path, result_path: Path) -> None:
             pred_lat = unet(latent_in, timesteps, encoder_hidden_states=audio_cond).sample
             recon = vae.decode(pred_lat / scaling_factor).sample
             recon = (recon / 2.0 + 0.5).clamp(0.0, 1.0)
+
+            recon_512_bgr_batch: np.ndarray | None = None
+            if span_model is not None:
+                span_in = recon.to(dtype=torch.float16 if device.type == "cuda" else torch.float32)
+                span_out = span_model(span_in).clamp(0.0, 1.0)
+                span_np = (
+                    (span_out.detach().cpu().permute(0, 2, 3, 1).float().numpy() * 255.0)
+                    .round()
+                    .astype(np.uint8)
+                )
+                recon_512_bgr_batch = span_np[..., ::-1]
+
             recon_np = (recon.detach().cpu().permute(0, 2, 3, 1).float().numpy() * 255.0).round().astype(np.uint8)
             recon_bgr_batch = recon_np[..., ::-1]
 
             for local_i, fi in enumerate(batch_ids):
-                mat = affine_mats[local_i]
-                orig_256 = orig_256_list[local_i]
-                gen_256 = _match_and_sharpen_256(orig_256, recon_bgr_batch[local_i], face_scales[local_i])
-                pts_256 = _transform_points(landmarks_list[fi], mat) if landmarks_list[fi] is not None else None
-                mask_256 = _build_feathered_mouth_mask_256(pts_256) * float(speech_alpha[fi])
+                mat_256 = affine_mats[local_i]
+                pts_256 = _transform_points(landmarks_list[fi], mat_256) if landmarks_list[fi] is not None else None
+                inner_256, outer_256 = _build_organic_mouth_mask_256(pts_256)
+                sp_alpha = float(speech_alpha[fi])
+                inner_256 = inner_256 * sp_alpha
+                outer_256 = outer_256 * sp_alpha
 
-                # Compute exact local ROI in original frame so inverse warp only touches the mouth area
-                inv_mat = cv2.invertAffineTransform(mat)
-                corners = np.array([[0, 0, 1], [256, 0, 1], [256, 256, 1], [0, 256, 1]], dtype=np.float32) @ inv_mat.T
+                use_hd_512 = recon_512_bgr_batch is not None and face_scales[local_i] >= 180.0
+                if use_hd_512 and recon_512_bgr_batch is not None:
+                    mat_work = mat_256.copy()
+                    mat_work[0, :] *= 2.0
+                    mat_work[1, :] *= 2.0
+                    orig_work = cv2.warpAffine(
+                        frames[fi],
+                        mat_work,
+                        (512, 512),
+                        flags=cv2.INTER_CUBIC,
+                        borderMode=cv2.BORDER_REPLICATE,
+                    )
+                    inner_work = cv2.resize(inner_256, (512, 512), interpolation=cv2.INTER_LINEAR)
+                    outer_work = cv2.resize(outer_256, (512, 512), interpolation=cv2.INTER_LINEAR)
+                    gen_matched = _local_ring_lab_match(orig_work, recon_512_bgr_batch[local_i], inner_work)
+                    gen_sharp = _unsharp_luminance(gen_matched, amount=0.45, sigma=1.1)
+                    comp_work = _laplacian_pyramid_blend(orig_work, gen_sharp, inner_work, levels=4)
+                    work_sz = 512.0
+                else:
+                    mat_work = mat_256
+                    orig_work = orig_256_list[local_i]
+                    inner_work = inner_256
+                    outer_work = outer_256
+                    raw_gen = (
+                        cv2.resize(recon_512_bgr_batch[local_i], (256, 256), interpolation=cv2.INTER_AREA)
+                        if recon_512_bgr_batch is not None
+                        else recon_bgr_batch[local_i]
+                    )
+                    gen_matched = _local_ring_lab_match(orig_work, raw_gen, inner_work)
+                    gen_sharp = _unsharp_luminance(
+                        gen_matched,
+                        amount=0.55 if recon_512_bgr_batch is not None else 0.85,
+                        sigma=0.90,
+                    )
+                    comp_work = _laplacian_pyramid_blend(orig_work, gen_sharp, inner_work, levels=3)
+                    work_sz = 256.0
+
+                # Compute exact local ROI in original frame and paste ONLY through outer_work oval so
+                # eyes, forehead, nose bridge, upper cheeks, and hair remain 100% original untouched pixels.
+                inv_mat = cv2.invertAffineTransform(mat_work)
+                corners = (
+                    np.array(
+                        [[0, 0, 1], [work_sz, 0, 1], [work_sz, work_sz, 1], [0, work_sz, 1]],
+                        dtype=np.float32,
+                    )
+                    @ inv_mat.T
+                )
                 rx1 = max(0, math.floor(float(np.min(corners[:, 0]))) - 2)
                 ry1 = max(0, math.floor(float(np.min(corners[:, 1]))) - 2)
                 rx2 = min(frame_w, math.ceil(float(np.max(corners[:, 0]))) + 2)
@@ -715,14 +809,14 @@ def run_job(job_path: Path, result_path: Path) -> None:
                 inv_roi[1, 2] -= float(ry1)
 
                 warped_gen = cv2.warpAffine(
-                    gen_256,
+                    comp_work,
                     inv_roi,
                     (rw, rh),
                     flags=cv2.INTER_CUBIC,
                     borderMode=cv2.BORDER_REPLICATE,
                 )
                 warped_mask = cv2.warpAffine(
-                    mask_256,
+                    outer_work,
                     inv_roi,
                     (rw, rh),
                     flags=cv2.INTER_LINEAR,
@@ -746,6 +840,8 @@ def run_job(job_path: Path, result_path: Path) -> None:
         else 0
     )
     del unet, vae, pe, whisper_chunks
+    if span_model is not None:
+        del span_model
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
