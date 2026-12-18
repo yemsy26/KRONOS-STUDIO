@@ -25,8 +25,10 @@ from backend.image_engine.video_qc import (
 )
 from backend.image_engine.video_utils import (
     apply_cinematic_video_finish,
+    extract_clean_continuation_frame,
     extract_last_frame,
     find_ffmpeg_executable,
+    match_image_color_to_reference,
     probe_video_metadata,
     stitch_video_clips,
     temporary_last_frame,
@@ -53,9 +55,11 @@ __all__ = [
     "apply_cinematic_video_finish",
     "audit_video_filmstrip_with_vlm",
     "build_video_filmstrip",
+    "extract_clean_continuation_frame",
     "extract_last_frame",
     "extract_sample_frames",
     "find_ffmpeg_executable",
+    "match_image_color_to_reference",
     "probe_video_metadata",
     "render_auto_mask_png",
     "stitch_video_clips",

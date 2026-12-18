@@ -8,6 +8,7 @@ import hashlib
 import inspect
 import io
 import secrets
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -17,7 +18,14 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
 from backend.config import Settings, get_settings
-from backend.core.profiles import get_sdxl_recipe
+from backend.core.profiles import (
+    VIDEO_I2V_CFG,
+    VIDEO_I2V_SHIFT,
+    get_sdxl_recipe,
+    get_video_recipe,
+    snap_video_dimension,
+    snap_video_frames,
+)
 from backend.core.vram_manager import InsufficientMemoryError, VRAMManager
 from backend.db.repository import KronosRepository
 from backend.image_engine.base import (
@@ -36,11 +44,14 @@ from backend.image_engine.video_qc import (
 )
 from backend.image_engine.video_utils import (
     apply_cinematic_video_finish,
+    extract_clean_continuation_frame,
     extract_last_frame,
+    match_image_color_to_reference,
     stitch_video_clips,
 )
 from backend.llm.agent_guard import (
     AUTO_PROFILE_ID,
+    UNDRESS_OR_NUDE_CUES,
     analyze_prompt_intent,
     resolve_auto_profile,
     resolve_autonomous_route,
@@ -48,6 +59,7 @@ from backend.llm.agent_guard import (
 )
 from backend.llm.base import (
     BaseLLMClient,
+    GenerationParams,
     ImageEngineId,
     LLMError,
     ModalityId,
@@ -58,10 +70,14 @@ from backend.llm.base import (
 from backend.llm.lmstudio_client import LMStudioClient
 from backend.llm.ollama_client import OllamaClient
 from backend.llm.prompt_translator import (
+    VIDEO_I2V_NEGATIVE_GUARDS,
+    VIDEO_NEGATIVE_BASELINE,
     PromptTranslator,
     detect_framing_intent,
     detect_video_aspect,
+    detect_video_slow_motion,
 )
+from backend.llm.video_director import detect_long_video_request, plan_video_storyboard
 
 FOLLOWUP_PREFIXES = (
     "ahora",
@@ -886,6 +902,468 @@ class KronosOrchestrator:
                     # Re-prepare VRAM for VLM motion planning grounded on the freshly generated keyframe
                     self._check_cancelled(gen_id)
                     await self.vram.prepare_for_llm(provider)
+
+                # ── Autonomous Long-Form Multi-Shot Director (10s / 15s / 30s / 60s+) ──
+                video_recipe_base = get_video_recipe(
+                    str(quality_preset) if quality_preset else "fast",
+                    video_engine=effective_video_engine,
+                )
+                long_video_intent = (
+                    detect_long_video_request(
+                        user_prompt,
+                        base_clip_duration_s=video_recipe_base.duration_s,
+                        has_input_image=(input_image_path is not None),
+                    )
+                    if (is_video and not is_continuation)
+                    else None
+                )
+                if long_video_intent is not None and long_video_intent.is_multi_shot:
+                    self._check_cancelled(gen_id)
+                    shot_frames = snap_video_frames(
+                        int(
+                            effective_overrides.get("frames")
+                            or long_video_intent.recommended_frames_per_shot
+                            or video_recipe_base.frames
+                        )
+                    )
+                    base_fps = max(
+                        8,
+                        min(60, int(effective_overrides.get("fps") or video_recipe_base.fps)),
+                    )
+                    est_shot_s = round(shot_frames / float(base_fps), 2)
+                    master_keyframe_path: Path | None = effective_input_image_path
+
+                    models_list = await llm_client.list_models()
+                    model_meta = next((m for m in models_list if m.id == model_id), None)
+                    director_has_vision = bool(
+                        master_keyframe_path is not None
+                        and model_meta is not None
+                        and model_meta.supports_vision
+                    )
+                    scene_text_low = f" {user_prompt} {source_scene_prompt or ''} ".lower()
+                    is_nude_scene = any(cue in scene_text_low for cue in UNDRESS_OR_NUDE_CUES)
+                    flux_ready_for_cuts = (
+                        self.settings.comfyui_models_root / "unet" / self.settings.flux_kontext_unet
+                    ).exists()
+                    allow_angle_cuts = bool(
+                        long_video_intent.allow_angle_cuts
+                        and flux_ready_for_cuts
+                        and (not is_nude_scene)
+                        and master_keyframe_path is not None
+                    )
+
+                    st_dir = await begin_stage(
+                        "director_plan",
+                        f"Director autónomo planificando {long_video_intent.shot_count} tomas coherentes (~{round(long_video_intent.shot_count * est_shot_s)}s)...",
+                    )
+                    storyboard = await plan_video_storyboard(
+                        client=llm_client,
+                        model_id=model_id,
+                        user_prompt=user_prompt,
+                        shot_count=long_video_intent.shot_count,
+                        clip_duration_s=est_shot_s,
+                        input_image_path=master_keyframe_path,
+                        has_vision=director_has_vision,
+                        allow_angle_cuts=allow_angle_cuts,
+                        source_scene_prompt=source_scene_prompt,
+                        context_length=self.settings.lmstudio_context_length,
+                    )
+                    await end_stage(
+                        st_dir,
+                        "director_plan",
+                        f"Storyboard listo: {len(storyboard.shots)} tomas con Biblia de Escena bloqueada.",
+                        details={
+                            "shot_count": len(storyboard.shots),
+                            "target_duration_s": long_video_intent.target_duration_s,
+                            "scene_bible": storyboard.scene_bible,
+                        },
+                    )
+
+                    self._check_cancelled(gen_id)
+                    st_drel = await begin_stage(
+                        "vram_release_llm",
+                        "Liberando LLM antes de renderizar la secuencia multiclip...",
+                    )
+                    await release_llm_with_recycle()
+                    await end_stage(st_drel, "vram_release_llm", "VRAM libre para render multiclip.")
+
+                    if not comfy_booted:
+                        st_boot = await begin_stage("comfy_boot", "Verificando motor ComfyUI (--lowvram)...")
+                        boot_info = await self.image_engine.ensure_running()
+                        comfy_booted = True
+                        await end_stage(
+                            st_boot,
+                            "comfy_boot",
+                            "ComfyUI iniciado." if boot_info.get("started") else "ComfyUI activo y listo.",
+                            details=boot_info,
+                        )
+                    else:
+                        await self.image_engine.ensure_running()
+
+                    aspect_kind = detect_video_aspect(
+                        user_prompt,
+                        input_image_path=master_keyframe_path,
+                        override_aspect=str(effective_overrides.get("aspect_ratio") or "") or None,
+                    )
+                    def_w, def_h = video_recipe_base.resolutions[aspect_kind]
+                    target_w = snap_video_dimension(int(effective_overrides.get("width") or def_w))
+                    target_h = snap_video_dimension(int(effective_overrides.get("height") or def_h))
+                    wants_slowmo = detect_video_slow_motion(user_prompt)
+                    fast_loras_dir = self.settings.detect_local_fast_loras()
+
+                    director_tmp = self.settings.temp_dir / f"director_{gen_id[:10]}"
+                    director_tmp.mkdir(parents=True, exist_ok=True)
+                    shot_paths: list[Path] = []
+                    shot_reports: list[dict[str, Any]] = []
+                    last_shot_fps = base_fps
+                    angle_cuts_used = 0
+                    try:
+                        for shot in storyboard.shots:
+                            self._check_cancelled(gen_id)
+                            st_shot = await begin_stage(
+                                f"director_shot_{shot.index}",
+                                f"Toma {shot.index}/{len(storyboard.shots)}: {shot.action_es}",
+                            )
+                            shot_input_image: Path | None = None
+                            used_angle_cut = False
+                            if shot.index == 1:
+                                shot_input_image = master_keyframe_path
+                            elif (
+                                shot.continuity == "angle_cut"
+                                and shot.angle_keyframe_prompt
+                                and master_keyframe_path is not None
+                                and allow_angle_cuts
+                            ):
+                                use_flux_turbo = bool(fast_loras_dir.get("flux_turbo_available"))
+                                angle_plan = PromptPlan(
+                                    modality="image",
+                                    mode="edit",
+                                    profile_id="realism",
+                                    image_engine="flux_kontext",
+                                    checkpoint_name=self.settings.flux_kontext_unet,
+                                    scene_context=storyboard.scene_bible[:300],
+                                    positive_prompt=shot.angle_keyframe_prompt,
+                                    negative_prompt="",
+                                    edit_instruction=shot.angle_keyframe_prompt[:220],
+                                    assistant_reply="",
+                                    reasoning=f"Nuevo ángulo de cámara para toma {shot.index}.",
+                                    params=GenerationParams(
+                                        width=target_w,
+                                        height=target_h,
+                                        steps=8 if use_flux_turbo else 16,
+                                        guidance=2.5,
+                                        seed=secrets.randbelow(9_007_199_254_740_990) + 1,
+                                        sampler_name="euler",
+                                        scheduler="beta",
+                                        denoise=1.0,
+                                        use_fast_lora=use_flux_turbo,
+                                        detailer_mode="off",
+                                    ),
+                                    brain_provider=provider,
+                                    brain_model=model_id,
+                                )
+                                angle_exec = await self.image_engine.execute(
+                                    plan=angle_plan,
+                                    generation_id=f"{gen_id}_a{shot.index:02d}",
+                                    output_dir=director_tmp,
+                                    input_image_path=master_keyframe_path,
+                                    progress_callback=forward_comfy_progress,
+                                )
+                                shot_input_image = await asyncio.to_thread(
+                                    match_image_color_to_reference,
+                                    angle_exec.output_path,
+                                    master_keyframe_path,
+                                    strength=0.75,
+                                )
+                                await self.vram.release_comfyui(free_memory=True)
+                                used_angle_cut = True
+                                angle_cuts_used += 1
+                            else:
+                                anchor_path = await asyncio.to_thread(
+                                    extract_clean_continuation_frame,
+                                    shot_paths[-1],
+                                    trim_tail_frames=2,
+                                    temp_dir=director_tmp,
+                                )
+                                if master_keyframe_path is not None:
+                                    anchor_path = await asyncio.to_thread(
+                                        match_image_color_to_reference,
+                                        anchor_path,
+                                        master_keyframe_path,
+                                        strength=0.75,
+                                    )
+                                shot_input_image = anchor_path
+
+                            shot_v_mode: Literal["t2v", "i2v"] = (
+                                "i2v" if shot_input_image is not None else "t2v"
+                            )
+                            neg_tokens = [VIDEO_NEGATIVE_BASELINE]
+                            if shot_v_mode == "i2v":
+                                neg_tokens.extend(VIDEO_I2V_NEGATIVE_GUARDS)
+                            if not wants_slowmo:
+                                neg_tokens.extend(("slow motion", "sluggish movement"))
+                            shot_neg = ", ".join(neg_tokens)
+                            grade_suffix = (
+                                f", {storyboard.style_grade}" if storyboard.style_grade else ""
+                            )
+                            shot_pos = (
+                                f"{shot.motion_prompt.rstrip('.')}. Consistent scene bible: "
+                                f"{storyboard.scene_bible[:240]}{grade_suffix}"
+                            )
+                            if effective_video_engine == "wan22_a14b_cine":
+                                s_steps = int(effective_overrides.get("steps") or video_recipe_base.steps)
+                                s_cfg = float(effective_overrides.get("guidance") or video_recipe_base.cfg)
+                                s_shift = float(effective_overrides.get("shift") or video_recipe_base.shift)
+                            else:
+                                s_steps = int(
+                                    effective_overrides.get("steps")
+                                    or (max(18, video_recipe_base.steps) if shot_v_mode == "i2v" else video_recipe_base.steps)
+                                )
+                                s_cfg = float(
+                                    effective_overrides.get("guidance")
+                                    or (VIDEO_I2V_CFG if shot_v_mode == "i2v" else video_recipe_base.cfg)
+                                )
+                                s_shift = float(
+                                    effective_overrides.get("shift")
+                                    or (VIDEO_I2V_SHIFT if shot_v_mode == "i2v" else video_recipe_base.shift)
+                                )
+
+                            shot_plan = PromptPlan(
+                                modality="video",
+                                mode="video",
+                                video_mode=shot_v_mode,
+                                profile_id="video_wan22",
+                                image_engine="flux_kontext",
+                                video_engine=effective_video_engine,
+                                checkpoint_name=(
+                                    self.settings.wan_a14b_i2v_high
+                                    if effective_video_engine == "wan22_a14b_cine"
+                                    else self.settings.wan_video_unet
+                                ),
+                                scene_context=storyboard.scene_bible[:320],
+                                positive_prompt=shot_pos,
+                                negative_prompt=shot_neg,
+                                edit_instruction=shot.motion_prompt[:220] if shot_v_mode == "i2v" else "",
+                                assistant_reply=storyboard.assistant_reply,
+                                reasoning=storyboard.reasoning,
+                                params=GenerationParams(
+                                    width=target_w,
+                                    height=target_h,
+                                    steps=s_steps,
+                                    guidance=s_cfg,
+                                    seed=secrets.randbelow(9_007_199_254_740_990) + 1,
+                                    sampler_name=str(
+                                        effective_overrides.get("sampler_name")
+                                        or video_recipe_base.sampler_name
+                                    ),
+                                    scheduler=str(
+                                        effective_overrides.get("scheduler")
+                                        or video_recipe_base.scheduler
+                                    ),
+                                    denoise=1.0,
+                                    frames=shot_frames,
+                                    fps=base_fps,
+                                    shift=s_shift,
+                                ),
+                                used_vision=director_has_vision,
+                                brain_provider=provider,
+                                brain_model=model_id,
+                            )
+
+                            shot_exec = await self.image_engine.execute(
+                                plan=shot_plan,
+                                generation_id=f"{gen_id}_s{shot.index:02d}",
+                                output_dir=director_tmp,
+                                input_image_path=shot_input_image,
+                                progress_callback=forward_comfy_progress,
+                            )
+                            shot_qc = await asyncio.to_thread(
+                                analyze_video_quality,
+                                shot_exec.output_path,
+                                temp_dir=director_tmp,
+                            )
+                            shot_retried = False
+                            if shot_qc.analyzed and shot_qc.is_frozen:
+                                shot_retried = True
+                                retry_shot_plan = shot_plan.model_copy(deep=True)
+                                retry_shot_plan.params.seed = secrets.randbelow(9_007_199_254_740_990) + 1
+                                retry_shot_plan.positive_prompt = (
+                                    "Vivid energetic continuous natural motion at real-time speed, "
+                                    f"{retry_shot_plan.positive_prompt}"
+                                )
+                                retry_exec = await self.image_engine.execute(
+                                    plan=retry_shot_plan,
+                                    generation_id=f"{gen_id}_s{shot.index:02d}_r1",
+                                    output_dir=director_tmp,
+                                    input_image_path=shot_input_image,
+                                    progress_callback=forward_comfy_progress,
+                                )
+                                retry_qc = await asyncio.to_thread(
+                                    analyze_video_quality,
+                                    retry_exec.output_path,
+                                    temp_dir=director_tmp,
+                                )
+                                if retry_qc.motion_score > shot_qc.motion_score and not retry_qc.is_chaotic:
+                                    shot_exec.output_path.unlink(missing_ok=True)
+                                    shot_exec = retry_exec
+                                    shot_qc = retry_qc
+                                else:
+                                    retry_exec.output_path.unlink(missing_ok=True)
+
+                            shot_paths.append(shot_exec.output_path)
+                            if shot_exec.fps:
+                                last_shot_fps = shot_exec.fps
+                            if master_keyframe_path is None:
+                                master_keyframe_path = await asyncio.to_thread(
+                                    extract_clean_continuation_frame,
+                                    shot_exec.output_path,
+                                    trim_tail_frames=0,
+                                    temp_dir=director_tmp,
+                                )
+
+                            shot_reports.append(
+                                {
+                                    "index": shot.index,
+                                    "continuity": "angle_cut" if used_angle_cut else "continue",
+                                    "action_es": shot.action_es,
+                                    "motion_score": shot_qc.motion_score,
+                                    "color_drift": shot_qc.color_drift,
+                                    "retried": shot_retried,
+                                }
+                            )
+
+                            rel_res = await self.vram.release_comfyui(free_memory=True)
+                            if isinstance(self.image_engine, ComfyUIClient):
+                                await self.image_engine.recycle_if_ram_high(
+                                    ram_used_mb=rel_res.after.ram.ram_used_mb
+                                )
+                            await end_stage(
+                                st_shot,
+                                f"director_shot_{shot.index}",
+                                f"Toma {shot.index}/{len(storyboard.shots)} completada ({'nuevo ángulo' if used_angle_cut else 'continuidad Lab'}).",
+                                details=shot_reports[-1],
+                            )
+
+                        # Assemble all shots into ONE polished MP4 with clean seam trim + cinematic finish
+                        st_stitch = await begin_stage(
+                            "director_stitch",
+                            f"Ensamblando {len(shot_paths)} tomas en un único MP4 continuo con acabado cinematográfico...",
+                        )
+                        self.settings.ensure_data_dirs()
+                        final_mp4 = self.settings.outputs_dir / f"{gen_id}.mp4"
+                        stitch_info = await asyncio.to_thread(
+                            stitch_video_clips,
+                            shot_paths,
+                            final_mp4,
+                            temp_dir=director_tmp,
+                            trim_tail_frames=2,
+                        )
+                        cine_ok = await asyncio.to_thread(apply_cinematic_video_finish, final_mp4)
+                        final_bytes = final_mp4.read_bytes()
+                        final_sha = hashlib.sha256(final_bytes).hexdigest()
+                        out_w = int(stitch_info.get("width") or target_w)
+                        out_h = int(stitch_info.get("height") or target_h)
+                        out_fps = int(stitch_info.get("fps") or last_shot_fps or base_fps)
+                        out_dur_ms = int(
+                            stitch_info.get("duration_ms")
+                            or round(len(shot_paths) * est_shot_s * 1000)
+                        )
+                        await end_stage(
+                            st_stitch,
+                            "director_stitch",
+                            f"Película ensamblada ({len(shot_paths)} tomas · {out_dur_ms / 1000.0:.1f}s @ {out_fps} fps).",
+                            details={
+                                "clip_count": len(shot_paths),
+                                "width": out_w,
+                                "height": out_h,
+                                "fps": out_fps,
+                                "duration_ms": out_dur_ms,
+                                "cinematic_finish": cine_ok,
+                            },
+                        )
+                    finally:
+                        shutil.rmtree(director_tmp, ignore_errors=True)
+
+                    total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
+                    output_asset = self.repo.create_asset(
+                        chat_id=chat_id,
+                        role="output",
+                        asset_type="video",
+                        file_path=f"outputs/{final_mp4.name}",
+                        original_filename=final_mp4.name,
+                        mime_type="video/mp4",
+                        width=out_w,
+                        height=out_h,
+                        duration_ms=out_dur_ms,
+                        size_bytes=len(final_bytes),
+                        sha256=final_sha,
+                    )
+                    assistant_msg = self.repo.add_message(
+                        chat_id=chat_id,
+                        role="assistant",
+                        content=(
+                            f"{storyboard.assistant_reply} "
+                            f"({len(shot_paths)} tomas · {out_dur_ms / 1000.0:.1f}s @ {out_fps} fps)."
+                        ),
+                    )
+                    director_params: dict[str, Any] = {
+                        "modality": "video",
+                        "video_engine": effective_video_engine,
+                        "video_mode": "director_multi_shot",
+                        "director_multi_shot": True,
+                        "shot_count": len(shot_paths),
+                        "target_duration_s": long_video_intent.target_duration_s,
+                        "angle_cuts_used": angle_cuts_used,
+                        "width": target_w,
+                        "height": target_h,
+                        "actual_width": out_w,
+                        "actual_height": out_h,
+                        "frames": shot_frames * len(shot_paths),
+                        "base_fps": base_fps,
+                        "fps": out_fps,
+                        "rife_interpolated": out_fps > base_fps,
+                        "cinematic_finish": cine_ok,
+                        "duration_s": round(out_dur_ms / 1000.0, 2),
+                        "quality_preset": quality_preset or "fast",
+                        "scene_context": storyboard.scene_bible[:320],
+                        "director": {
+                            "scene_bible": storyboard.scene_bible,
+                            "style_grade": storyboard.style_grade,
+                            "shots": shot_reports,
+                        },
+                    }
+                    if auto_keyframe_t2v and keyframe_asset is not None:
+                        director_params["auto_keyframe_t2v"] = True
+                        director_params["keyframe_asset_id"] = keyframe_asset["id"]
+                    if auto_route:
+                        director_params["auto_routed"] = True
+                        if auto_route_reason:
+                            director_params["auto_route_reason"] = (
+                                f"{auto_route_reason} · Director {len(shot_paths)} tomas"
+                            )
+
+                    self.repo.update_generation(
+                        gen_id,
+                        status="completed",
+                        profile_id="video_wan22",
+                        assistant_message_id=assistant_msg["id"],
+                        positive_prompt=storyboard.scene_bible,
+                        llm_reasoning=storyboard.reasoning,
+                        params=director_params,
+                        output_asset_id=output_asset["id"],
+                        total_duration_ms=total_ms,
+                        completed=True,
+                    )
+                    hydrated_gen = self.repo.get_generation(gen_id)
+                    assert hydrated_gen is not None
+                    return OrchestrationResult(
+                        generation=hydrated_gen,
+                        user_message=user_msg,
+                        assistant_message=assistant_msg,
+                        input_asset=input_asset,
+                        output_asset=output_asset,
+                        total_duration_ms=total_ms,
+                    )
 
                 # ── Stage 2: Translate prompt with LLM / VLM ──────────────
                 self._check_cancelled(gen_id)

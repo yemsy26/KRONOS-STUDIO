@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageStat, UnidentifiedImageError
 
 from backend.image_engine.base import MediaEngineError
 
@@ -192,11 +192,120 @@ def probe_video_metadata(video_path: Path, *, timeout_sec: float = 15.0) -> dict
         return {"width": None, "height": None, "fps": None, "duration_ms": None}
 
 
+def extract_clean_continuation_frame(
+    video_path: Path,
+    *,
+    trim_tail_frames: int = 2,
+    output_path: Path | None = None,
+    temp_dir: Path | None = None,
+    timeout_sec: float = 30.0,
+) -> Path:
+    """Extract a pristine anchor frame `trim_tail_frames` before EOF to avoid Wan 2.2 tail artifacts.
+
+    Falls back seamlessly to `extract_last_frame()` on very short clips or if metadata is unavailable.
+    """
+    src = Path(video_path)
+    if trim_tail_frames <= 0:
+        return extract_last_frame(src, output_path=output_path, temp_dir=temp_dir, timeout_sec=timeout_sec)
+
+    meta = probe_video_metadata(src)
+    dur_ms = meta.get("duration_ms") or 0
+    fps = meta.get("fps") or 16
+    if dur_ms < 450 or fps <= 0:
+        return extract_last_frame(src, output_path=output_path, temp_dir=temp_dir, timeout_sec=timeout_sec)
+
+    # Target exact timestamp ~trim_tail_frames + 1 before EOF
+    offset_s = (trim_tail_frames + 1) / float(fps)
+    target_s = max(0.05, (dur_ms / 1000.0) - offset_s)
+
+    ffmpeg_exe = find_ffmpeg_executable()
+    if output_path is not None:
+        dest = Path(output_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        base_dir = Path(temp_dir) if temp_dir is not None else Path(tempfile.gettempdir())
+        base_dir.mkdir(parents=True, exist_ok=True)
+        dest = base_dir / f"kronos_cleanframe_{uuid.uuid4().hex[:12]}.png"
+
+    cmd = [
+        ffmpeg_exe,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{target_s:.3f}",
+        "-i",
+        str(src),
+        "-frames:v",
+        "1",
+        str(dest),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
+        if proc.returncode == 0 and dest.exists() and dest.stat().st_size > 0:
+            with Image.open(dest) as img:
+                img.verify()
+            return dest
+    except (OSError, UnidentifiedImageError, subprocess.TimeoutExpired):
+        pass
+    dest.unlink(missing_ok=True)
+    return extract_last_frame(src, output_path=output_path, temp_dir=temp_dir, timeout_sec=timeout_sec)
+
+
+def match_image_color_to_reference(
+    target_path: Path,
+    reference_path: Path,
+    *,
+    output_path: Path | None = None,
+    strength: float = 0.75,
+) -> Path:
+    """Anchor target frame's YCbCr luma & chroma mean/std to `reference_path` to stop multi-clip color drift.
+
+    Uses pure Pillow LUT channel transfer (zero heavy native deps, <100 ms) so chained clips 2..12
+    never accumulate yellow/oversaturated snowball drift away from Shot 1's Master Keyframe.
+    """
+    src_path = Path(target_path)
+    ref_path = Path(reference_path)
+    dest = Path(output_path) if output_path is not None else src_path
+    alpha = max(0.0, min(1.0, float(strength)))
+    if alpha <= 0.0 or not src_path.exists() or not ref_path.exists():
+        return src_path
+
+    with Image.open(src_path) as t_im, Image.open(ref_path) as r_im:
+        t_ycc = t_im.convert("YCbCr")
+        r_ycc = r_im.convert("YCbCr")
+        t_stat = ImageStat.Stat(t_ycc)
+        r_stat = ImageStat.Stat(r_ycc)
+
+        channels = list(t_ycc.split())
+        matched_channels: list[Image.Image] = []
+        for idx in range(3):
+            t_mean = t_stat.mean[idx]
+            r_mean = r_stat.mean[idx]
+            t_std = max(4.0, t_stat.stddev[idx])
+            r_std = max(4.0, r_stat.stddev[idx])
+            # Clamp contrast ratio to avoid extreme stretching on flat frames
+            ratio = max(0.65, min(1.45, r_std / t_std))
+            lut: list[int] = []
+            for v in range(256):
+                transferred = (v - t_mean) * ratio + r_mean
+                blended = v * (1.0 - alpha) + transferred * alpha
+                lut.append(max(0, min(255, round(blended))))
+            matched_channels.append(channels[idx].point(lut))
+
+        merged = Image.merge("YCbCr", tuple(matched_channels)).convert("RGB")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        merged.save(dest, format="PNG")
+    return dest
+
+
 def stitch_video_clips(
     clip_paths: list[Path],
     output_path: Path,
     *,
     temp_dir: Path | None = None,
+    trim_tail_frames: int = 0,
     timeout_sec: float = 120.0,
 ) -> dict[str, Any]:
     """Concatenate 2+ video clips into one seamless MP4 (lossless copy first, H.264 normalize fallback)."""
@@ -219,12 +328,14 @@ def stitch_video_clips(
     concat_list = list_dir / f"kronos_concat_{uuid.uuid4().hex[:10]}.txt"
 
     # Check whether clips share identical resolution/fps for instant lossless stream copy
+    # (when `trim_tail_frames > 0`, re-encode cleanly with exact trim so seam frames drop cleanly!)
     metas = [probe_video_metadata(p) for p in resolved_clips]
     first_w = metas[0].get("width")
     first_h = metas[0].get("height")
     first_fps = metas[0].get("fps")
     uniform_specs = (
-        first_w is not None
+        trim_tail_frames <= 0
+        and first_w is not None
         and first_h is not None
         and all(
             m.get("width") == first_w and m.get("height") == first_h and m.get("fps") == first_fps
@@ -271,11 +382,19 @@ def stitch_video_clips(
             cmd_norm: list[str] = [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-y"]
             for p in resolved_clips:
                 cmd_norm.extend(["-i", str(p)])
-            vf_parts = [
-                f"[{i}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
-                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,fps={target_fps},setsar=1[v{i}]"
-                for i in range(len(resolved_clips))
-            ]
+            vf_parts: list[str] = []
+            for i in range(len(resolved_clips)):
+                trim_expr = ""
+                if trim_tail_frames > 0 and i < len(resolved_clips) - 1:
+                    clip_dur_ms = metas[i].get("duration_ms") or 0
+                    clip_fps = metas[i].get("fps") or target_fps
+                    if clip_dur_ms > 500 and clip_fps > 0:
+                        end_s = max(0.25, (clip_dur_ms / 1000.0) - (trim_tail_frames / float(clip_fps)))
+                        trim_expr = f"trim=0:{end_s:.3f},setpts=PTS-STARTPTS,"
+                vf_parts.append(
+                    f"[{i}:v]{trim_expr}scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                    f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,fps={target_fps},setsar=1[v{i}]"
+                )
             concat_inputs = "".join(f"[v{i}]" for i in range(len(resolved_clips)))
             filter_complex = ";".join(vf_parts) + f";{concat_inputs}concat=n={len(resolved_clips)}:v=1:a=0[vout]"
             cmd_norm.extend(

@@ -33,8 +33,10 @@ from backend.image_engine import (
     analyze_video_quality,
     apply_cinematic_video_finish,
     build_video_filmstrip,
+    extract_clean_continuation_frame,
     extract_sample_frames,
     find_ffmpeg_executable,
+    match_image_color_to_reference,
     probe_video_metadata,
     stitch_video_clips,
 )
@@ -48,6 +50,7 @@ from backend.llm import (
     OllamaClient,
     PromptPlan,
     PromptTranslator,
+    detect_long_video_request,
     resolve_autonomous_route,
 )
 from backend.main import create_app
@@ -1596,4 +1599,334 @@ async def test_video_qc_detects_frozen_applies_cinematic_finish_retries_and_keep
     assert spy.plans[2].params.fps == 16
     assert res2.generation["params"]["base_fps"] == 16
     assert res2.generation["params"]["fps"] == 32
+
+
+def test_long_video_intent_detection_color_lock_and_autonomous_routing(tmp_path: Path) -> None:
+    # 1. Duration & multi-beat detection
+    req_60 = detect_long_video_request("hazme un video de 1 minuto de un samurái bajo la lluvia")
+    assert req_60.is_multi_shot is True
+    assert req_60.target_duration_s == 60.0
+    assert req_60.shot_count == 12
+    assert req_60.recommended_frames_per_shot == 81
+    assert req_60.allow_angle_cuts is True
+
+    req_30 = detect_long_video_request("crea 30 segundos de un lobo corriendo en la nieve")
+    assert req_30.is_multi_shot is True
+    assert req_30.shot_count == 6
+    assert req_30.recommended_frames_per_shot == 81
+
+    req_15 = detect_long_video_request("anima esta imagen por 15 segundos", has_input_image=True)
+    assert req_15.is_multi_shot is True
+    assert req_15.shot_count == 4
+    assert req_15.recommended_frames_per_shot == 65
+
+    req_seq = detect_long_video_request("primero sonríe, luego levanta las alas y al final sale volando")
+    assert req_seq.is_multi_shot is True
+    assert req_seq.shot_count == 3
+
+    # Ordinary short/single-clip prompts MUST stay 1-shot
+    assert detect_long_video_request("haz un video de 5 segundos de un barco").is_multi_shot is False
+    assert detect_long_video_request("un video de un lobo caminando").is_multi_shot is False
+
+    # 2. Autonomous router recognizes duration prompts as modality='video' without manual toggle
+    ollama_models = [
+        {"id": "qwen3-vl:8b-instruct", "supports_vision": True, "size_bytes": 6_200_000_000},
+    ]
+    route = resolve_autonomous_route(
+        user_prompt="hazme 30 segundos de un samurái caminando en la lluvia",
+        has_input_image=False,
+        input_is_video=False,
+        has_mask=False,
+        explicit_video_requested=False,
+        ollama_models=ollama_models,
+        lmstudio_models=[],
+        preferred_ollama_model="qwen3-vl:8b-instruct",
+        z_image_available=True,
+        flux_available=True,
+        sdxl_available=True,
+        wan14b_available=True,
+        wan5b_available=False,
+    )
+    assert route.modality == "video"
+    assert route.video_engine == "wan22_a14b_cine"
+
+    # 3. Anti-drift YCbCr color lock pulls heavily drifted frame back toward Shot 1 Master Keyframe
+    master_png = tmp_path / "master.png"
+    drifted_png = tmp_path / "drifted.png"
+    matched_png = tmp_path / "matched.png"
+    Image.new("RGB", (128, 128), (70, 110, 165)).save(master_png)
+    Image.new("RGB", (128, 128), (225, 195, 65)).save(drifted_png)
+    match_image_color_to_reference(drifted_png, master_png, output_path=matched_png, strength=0.75)
+    with Image.open(matched_png) as m_im:
+        r, _g, b = m_im.getpixel((64, 64))
+        # Red dropped sharply from 225 toward 70; Blue rose sharply from 65 toward 165
+        assert r < 120 and b > 130
+
+
+def _make_moving_mp4_fixture(dest: Path, *, duration_s: float = 0.9) -> None:
+    ffmpeg = find_ffmpeg_executable()
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=size=320x192:rate=32:duration={duration_s}",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(dest),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+async def test_autonomous_long_video_director_end_to_end_with_angle_cut_and_stitch(
+    tmp_path: Path,
+) -> None:
+    sample_moving_mp4 = tmp_path / "moving_shot.mp4"
+    _make_moving_mp4_fixture(sample_moving_mp4, duration_s=0.9)
+
+    # Clean continuation frame (-2 tail) extracts a valid frame before EOF
+    clean_frame = extract_clean_continuation_frame(sample_moving_mp4, trim_tail_frames=2, temp_dir=tmp_path)
+    assert clean_frame.exists()
+    with Image.open(clean_frame) as cf:
+        assert cf.size == (320, 192)
+
+    models_dir = tmp_path / "models"
+    for sub in ("diffusion_models", "loras", "text_encoders", "vae", "unet", "checkpoints"):
+        (models_dir / sub).mkdir(parents=True, exist_ok=True)
+    settings = Settings(
+        _env_file=None,
+        kronos_data_dir=tmp_path / "data",
+        comfyui_models_root=models_dir,
+        default_brain_provider="ollama",
+        ollama_default_model="qwen3-vl:8b-instruct",
+    )
+    settings.ensure_data_dirs()
+    for rel in (
+        f"diffusion_models/{settings.wan_a14b_i2v_high}",
+        f"diffusion_models/{settings.wan_a14b_i2v_low}",
+        f"loras/{settings.wan_a14b_i2v_lora_high}",
+        f"loras/{settings.wan_a14b_i2v_lora_low}",
+        f"text_encoders/{settings.wan_text_encoder}",
+        f"vae/{settings.wan_21_vae}",
+        f"diffusion_models/{settings.z_image_turbo_unet}",
+        f"text_encoders/{settings.z_image_text_encoder}",
+        f"vae/{settings.z_image_vae}",
+        f"unet/{settings.flux_kontext_unet}",
+        f"loras/{settings.flux_turbo_lora}",
+    ):
+        (models_dir / rel).write_bytes(b"mock")
+
+    db = Database(settings.db_path)
+    db.initialize()
+    repo = KronosRepository(db)
+    chat = repo.create_chat(
+        title="Director 15s Film",
+        brain_provider="ollama",
+        brain_model="qwen3-vl:8b-instruct",
+        profile_id="auto",
+    )
+
+    class DirectorSequenceVLM(BaseLLMClient):
+        provider = "ollama"
+
+        def __init__(self, responses: list[str]) -> None:
+            self._responses = list(responses)
+            self.calls: list[list[ChatMessageInput]] = []
+
+        async def health(self) -> LLMHealthStatus:
+            return LLMHealthStatus(
+                provider="ollama",
+                online=True,
+                base_url="http://127.0.0.1:11434",
+                loaded_models=[],
+                available_models_count=1,
+            )
+
+        async def list_models(self) -> list[LLMModelInfo]:
+            return [
+                LLMModelInfo(
+                    id="qwen3-vl:8b-instruct",
+                    provider="ollama",
+                    display_name="qwen3-vl:8b-instruct",
+                    supports_vision=True,
+                    size_bytes=6_200_000_000,
+                )
+            ]
+
+        async def ensure_model_loaded(
+            self, model_id: str, *, context_length: int | None = None
+        ) -> dict[str, object]:
+            return {"model_id": model_id}
+
+        async def chat(
+            self,
+            *,
+            model_id: str,
+            messages: list[ChatMessageInput],
+            temperature: float = 0.35,
+            max_tokens: int = 2048,
+            context_length: int | None = None,
+            json_mode: bool = False,
+        ) -> LLMResponse:
+            self.calls.append(messages)
+            return LLMResponse(
+                provider="ollama",
+                model=model_id,
+                content=self._responses.pop(0),
+                duration_ms=20,
+                context_length=4096,
+            )
+
+        async def unload_all(self) -> bool:
+            return True
+
+    class DirectorSpyEngine(DummyEngine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.exec_log: list[tuple[str, str, Path | None]] = []
+
+        async def execute(
+            self,
+            *,
+            plan: PromptPlan,
+            generation_id: str,
+            output_dir: Path,
+            input_image_path: Path | None = None,
+            mask_image_path: Path | None = None,
+            progress_callback: ProgressCallback | None = None,
+        ) -> MediaExecutionResult:
+            self.plans.append(plan)
+            self.exec_log.append((plan.modality, plan.image_engine if plan.modality == "image" else (plan.video_engine or ""), input_image_path))
+            output_dir.mkdir(parents=True, exist_ok=True)
+            if plan.modality == "image":
+                out_png = output_dir / f"{generation_id}.png"
+                Image.new("RGB", (320, 192), (70, 90, 120)).save(out_png)
+                raw = out_png.read_bytes()
+                return MediaExecutionResult(
+                    modality="image",
+                    mode=plan.mode,
+                    engine_name="comfyui_z_image_turbo" if plan.image_engine == "z_image_turbo" else "comfyui_flux_kontext",
+                    checkpoint_name=plan.checkpoint_name,
+                    output_path=out_png,
+                    relative_path=f"outputs/{out_png.name}",
+                    mime_type="image/png",
+                    width=320,
+                    height=192,
+                    size_bytes=len(raw),
+                    sha256=hashlib.sha256(raw).hexdigest(),
+                    prompt_id=f"img-{generation_id}",
+                    duration_ms=100,
+                )
+            out_mp4 = output_dir / f"{generation_id}.mp4"
+            raw = sample_moving_mp4.read_bytes()
+            out_mp4.write_bytes(raw)
+            return MediaExecutionResult(
+                modality="video",
+                mode="video",
+                engine_name="comfyui_wan22_a14b",
+                checkpoint_name=plan.checkpoint_name,
+                output_path=out_mp4,
+                relative_path=f"outputs/{out_mp4.name}",
+                mime_type="video/mp4",
+                width=320,
+                height=192,
+                size_bytes=len(raw),
+                sha256=hashlib.sha256(raw).hexdigest(),
+                prompt_id=f"vid-{generation_id}",
+                duration_ms=180,
+                duration_ms_media=900,
+                fps=32,
+                frame_count=29,
+            )
+
+    llm = DirectorSequenceVLM(
+        responses=[
+            # 1. Master Keyframe (Z-Image-Turbo)
+            (
+                '{"scene_context": "Lone samurai in dark lacquered armor standing on a wet neon-lit Tokyo street in rain.", '
+                '"positive_prompt": "Cinematic wide 35mm photograph of a lone samurai wearing weathered dark lacquered armor '
+                'standing on a rain-slicked Tokyo alley illuminated by glowing cyan and red lanterns, raindrops gleaming on steel.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Creando cuadro maestro.", "reasoning": "Cuadro inicial."}'
+            ),
+            # 2. 4-shot Storyboard (including 1 angle_cut on Shot 3 + unsolicited slow-motion stripped!)
+            (
+                '{"scene_bible": "Lone samurai in weathered dark lacquered armor with katana on a rain-soaked neon Tokyo alley lit by cyan and crimson lanterns.", '
+                '"style_grade": "moody teal and crimson wet night cinema grade", '
+                '"assistant_reply": "Dirigiendo película corta de 4 tomas del samurái bajo la lluvia.", '
+                '"reasoning": "Mantiene vestuario, lluvia y paleta neón en todas las tomas.", '
+                '"shots": ['
+                '{"index": 1, "continuity": "continue", "action_es": "Camina decidido por el callejón bajo la lluvia", '
+                '"motion_prompt": "The armored samurai walks forward steadily through pouring rain in slow-motion elegance as neon reflections ripple in puddles.", "angle_keyframe_prompt": ""},'
+                '{"index": 2, "continuity": "continue", "action_es": "Se detiene y apoya la mano en la katana", '
+                '"motion_prompt": "Continuing smoothly at natural real-time speed, the samurai halts mid-stride and grips his katana hilt while rain streams off his helmet.", "angle_keyframe_prompt": ""},'
+                '{"index": 3, "continuity": "angle_cut", "action_es": "Plano lateral sacando la espada bajo el neón", '
+                '"motion_prompt": "From a crisp medium side angle, the samurai draws his gleaming steel katana smoothly in real time scattering raindrops off the blade.", '
+                '"angle_keyframe_prompt": "Keep the exact same armored samurai, dark lacquered armor, helmet, and neon rainy Tokyo alley completely unchanged; show from a dramatic medium side profile as he begins drawing his katana."},'
+                '{"index": 4, "continuity": "continue", "action_es": "Adopta postura de combate mirando al frente", '
+                '"motion_prompt": "The samurai settles into a grounded combat stance holding the katana ready while steady rain falls through glowing red lantern mist.", "angle_keyframe_prompt": ""}'
+                ']}'
+            ),
+        ]
+    )
+    spy = DirectorSpyEngine()
+    orch = KronosOrchestrator(
+        settings=settings,
+        repository=repo,
+        vram_manager=DummyVRAM(settings),
+        ollama_client=llm,
+        lmstudio_client=llm,
+        image_engine=spy,
+    )
+
+    res = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="hazme un video de 15 segundos de un samurái caminando bajo la lluvia con cambios de ángulo",
+        auto_route=True,
+        quality_preset="fast",
+    )
+
+    # Executed: 1 Z-Image Master Keyframe + 4 Wan 2.2 shots + 1 FLUX Kontext angle_cut keyframe = 6 engine calls
+    assert len(spy.exec_log) == 6
+    assert spy.exec_log[0][0] == "image" and spy.exec_log[0][1] == "z_image_turbo"
+    assert spy.exec_log[1][0] == "video" and spy.exec_log[1][1] == "wan22_a14b_cine"
+    assert spy.exec_log[2][0] == "video"
+    # Shot 3 triggers FLUX.1 Kontext angle_cut anchored to Master Keyframe, then Wan 2.2 I2V
+    assert spy.exec_log[3][0] == "image" and spy.exec_log[3][1] == "flux_kontext"
+    assert spy.exec_log[4][0] == "video"
+    assert spy.exec_log[5][0] == "video"
+    # Unsolicited slow-motion in Shot 1 was stripped cleanly!
+    assert "slow-motion" not in spy.plans[1].positive_prompt.lower()
+    assert "at natural real-time speed" in spy.plans[1].positive_prompt.lower()
+
+    p = res.generation["params"]
+    assert p["director_multi_shot"] is True
+    assert p["shot_count"] == 4
+    assert p["angle_cuts_used"] == 1
+    assert p["cinematic_finish"] is True
+    assert p["base_fps"] == 16
+    assert p["fps"] == 32
+    assert p["rife_interpolated"] is True
+    assert len(p["director"]["shots"]) == 4
+    assert "samurai" in p["director"]["scene_bible"].lower()
+
+    # Final output is ONE real stitched MP4 (> 2.5s combined duration) and temp director dir is cleaned up!
+    final_file = settings.data_path / res.output_asset["file_path"]
+    assert final_file.exists()
+    final_meta = probe_video_metadata(final_file)
+    assert (final_meta["width"], final_meta["height"], final_meta["fps"]) == (320, 192, 32)
+    assert (final_meta["duration_ms"] or 0) >= 2800
+    assert list(settings.temp_dir.glob("director_*")) == []
+
 

@@ -40,6 +40,13 @@ from backend.llm.prompt_translator import (
     extract_json_object,
     validate_english_visual_prompt,
 )
+from backend.llm.video_director import (
+    DirectorShot,
+    LongVideoIntent,
+    VideoStoryboard,
+    detect_long_video_request,
+    plan_video_storyboard,
+)
 
 __all__ = [
     "AUTO_PROFILE_ID",
@@ -49,6 +56,7 @@ __all__ = [
     "ChatMessageInput",
     "DetailerMode",
     "DetailerPreference",
+    "DirectorShot",
     "GenerationParams",
     "ImageEngineId",
     "LLMError",
@@ -56,6 +64,7 @@ __all__ = [
     "LLMModelInfo",
     "LLMResponse",
     "LMStudioClient",
+    "LongVideoIntent",
     "ModalityId",
     "OllamaClient",
     "PromptIntentSpec",
@@ -63,15 +72,18 @@ __all__ = [
     "PromptTranslationError",
     "PromptTranslator",
     "VideoEngineId",
+    "VideoStoryboard",
     "analyze_prompt_intent",
     "audit_prompt_hallucinations",
     "build_detailer_region_prompts",
     "detect_framing_intent",
     "detect_llm_refusal",
+    "detect_long_video_request",
     "detect_posture",
     "encode_image_for_vlm",
     "extract_json_object",
     "normalize_user_prompt",
+    "plan_video_storyboard",
     "resolve_auto_profile",
     "resolve_autonomous_route",
     "strip_thinking_tags",
