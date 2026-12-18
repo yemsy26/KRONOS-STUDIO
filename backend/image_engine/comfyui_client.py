@@ -534,8 +534,9 @@ class ComfyUIClient(BaseMediaEngine):
         output_path: Path,
         seed: int = 42,
         chunk_max_s: float = 9.0,
+        disable_visual_sync: bool = False,
     ) -> Path | None:
-        """Synthesize video-synchronized 44.1 kHz Foley/SFX via ComfyUI-MMAudio (auto-chunking long videos)."""
+        """Synthesize 44.1 kHz Foley/SFX via ComfyUI-MMAudio (auto-chunking long videos)."""
         caps = await self.get_audio_capabilities()
         if not caps.get("available"):
             return None
@@ -552,6 +553,7 @@ class ComfyUIClient(BaseMediaEngine):
                 seed=seed + chunk_idx,
                 start_time_s=start_s,
                 filename_prefix=f"kronos_foley_{uuid.uuid4().hex[:8]}",
+                disable_visual_sync=disable_visual_sync,
             )
             client_id = uuid.uuid4().hex
             ws_url = f"{self.ws_base_url}/ws?clientId={client_id}"

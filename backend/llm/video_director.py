@@ -13,6 +13,8 @@ from backend.llm.prompt_translator import (
     VIDEO_UNSOLICITED_SLOWMO_RE,
     detect_video_slow_motion,
     extract_json_object,
+    sanitize_visual_video_prompt,
+    strip_spoken_dialogue_for_visuals,
     validate_english_visual_prompt,
 )
 
@@ -222,6 +224,10 @@ def _build_director_system_prompt(
         "- Each shot's `motion_prompt` MUST be 30-65 words of 100% ENGLISH visual motion description for "
         "Wan 2.2 I2V: describe ONE clear continuous physical progression achievable inside "
         f"~{clip_duration_s:.1f}s, referencing consistent identity/setting from `scene_bible`.\n"
+        "- NEVER put spoken dialogue quotes, subtitle lines, or narrator text inside `scene_bible` or `motion_prompt` "
+        "(audio/speech is synthesized separately — quoting speech burns literal white subtitles onto frames).\n"
+        "- For rain scenes, depict falling rain streaks in the air and wet glossy streets — NEVER describe "
+        "'raindrops or water droplets clinging to face, skin, or body' (they freeze like plastic beads during video).\n"
         "- Never invent unrequested fire/flames, jump cuts inside a single shot, or random outfit/location swaps.\n"
         f"{source_block}\n"
         "Output ONLY ONE strictly valid JSON object with NO markdown fences:\n"
@@ -244,6 +250,7 @@ def _validate_and_normalize_storyboard(
     bible = str(raw_obj.get("scene_bible") or "").strip()
     if len(bible) < 12 or validate_english_visual_prompt(bible) is not None:
         raise ValueError("Invalid or non-English `scene_bible` in storyboard JSON.")
+    bible = sanitize_visual_video_prompt(bible, allow_text=False)
     style_grade = str(raw_obj.get("style_grade") or "").strip()[:120]
     assistant_reply = str(raw_obj.get("assistant_reply") or "").strip() or (
         f"Dirigiendo secuencia cinematográfica de {shot_count} tomas coherentes."
@@ -266,6 +273,7 @@ def _validate_and_normalize_storyboard(
         if not wants_slow_motion:
             motion = VIDEO_UNSOLICITED_SLOWMO_RE.sub("at natural real-time speed", motion)
             motion = re.sub(r"\s{2,}", " ", motion).strip(" ,")
+        motion = sanitize_visual_video_prompt(motion, allow_text=False)
 
         raw_cont = str(item.get("continuity") or "continue").strip().lower()
         angle_kf = str(item.get("angle_keyframe_prompt") or "").strip()
@@ -340,9 +348,10 @@ async def plan_video_storyboard(
         wants_slow_motion=wants_slow_motion,
         source_scene_prompt=source_scene_prompt,
     )
+    visual_user_prompt = strip_spoken_dialogue_for_visuals(user_prompt)
     user_msg = (
         f"Direct a {shot_count}-shot coherent video sequence (~{round(shot_count * clip_duration_s)}s total) "
-        f"for this request:\n{user_prompt}"
+        f"for this request:\n{visual_user_prompt}"
     )
     messages = [
         ChatMessageInput(role="system", content=sys_prompt),

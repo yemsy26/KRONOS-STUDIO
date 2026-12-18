@@ -65,8 +65,110 @@ from backend.llm.base import (
 VIDEO_NEGATIVE_BASELINE = (
     "static image, frozen frame, still photo, blurry, low quality, overexposed, jpeg artifacts, "
     "morphing limbs, deformed hands, extra fingers, extra toes, flickering, jitter, distorted face, "
-    "unnatural motion, choppy movement, watermark, text, subtitles"
+    "unnatural motion, choppy movement, watermark, text, subtitles, captions, overlaid text"
 )
+_EXPLICIT_VISIBLE_TEXT_CUES: tuple[str, ...] = (
+    "subtítulo",
+    "subtitulo",
+    "subtítulos",
+    "subtitulos",
+    "cartel",
+    "letrero",
+    "póster",
+    "poster",
+    "logo",
+    "banner",
+    "texto en pantalla",
+    "con texto",
+    "escrito",
+    "título en pantalla",
+    "titulo en pantalla",
+    "on-screen text",
+    "subtitles",
+    "captions",
+)
+_QUOTED_DIALOGUE_RE = re.compile(r'(?:"[^"\n]{2,}"|«[^»\n]{2,}»|“[^”\n]{2,}”)')
+_NARRATOR_CLAUSE_RE = re.compile(
+    r"\b(?:un|una|el|la)?\s*(?:narrador(?:a)?|locutor(?:a)?|voz\s+en\s+off|voiceover)\b[^,.;:]*[:\s]*",
+    re.IGNORECASE,
+)
+_SPEAKING_VERB_TAIL_RE = re.compile(
+    r"\b(?:diciendo|dice|dicen|diga|digan|susurra(?:ndo)?|grita(?:ndo)?|exclama(?:ndo)?|responde|speaking|saying)\b(?:\s+(?:con\s+\w+|en\s+\w+|suavemente|firmemente|calmadamente|softly|firmly|calmly|but|and))*[:\s]*$",
+    re.IGNORECASE,
+)
+_ENGLISH_SPOKEN_QUOTE_RE = re.compile(
+    r"(?:while\s+)?(?:speaking|saying|whispering|shouting|narrating)[^.,;:\n]*:\s*['\"“«][^'\"”»]{2,}['\"”»]",
+    re.IGNORECASE,
+)
+_FROZEN_DROPLETS_RE = re.compile(
+    r"\b(?:(?:tiny|glistening|shiny|heavy|sparkling|beaded)\s+)?"
+    r"(?:raindrops?|water\s+droplets?|beads?\s+of\s+water|water\s+beads?)\s+"
+    r"(?:cling(?:ing|s)?\s+to|beading\s+on|covering|dotted\s+across|on|across)\s+"
+    r"(?:her|his|their|the)?\s*(?:skin|face|forehead|cheeks?|body|arms?|shoulders?|hair|coat|jacket|trench\s+coat|clothes|clothing)\b",
+    re.IGNORECASE,
+)
+_ASPECT_OVERRIDE_MAP: dict[str, Literal["square", "portrait", "landscape"]] = {
+    "16:9": "landscape",
+    "landscape": "landscape",
+    "horizontal": "landscape",
+    "4:3": "landscape",
+    "9:16": "portrait",
+    "portrait": "portrait",
+    "vertical": "portrait",
+    "3:4": "portrait",
+    "1:1": "square",
+    "square": "square",
+    "cuadrado": "square",
+}
+
+
+def strip_spoken_dialogue_for_visuals(user_prompt: str) -> str:
+    """Remove spoken dialogue quotes and narrator cues before visual keyframe/video generation.
+
+    Prevents image/video diffusion models (like Z-Image-Turbo) from burning spoken Spanish lines
+    as literal white subtitles onto the frame while preserving the full visual scene description.
+    """
+    raw = (user_prompt or "").strip()
+    if not raw:
+        return raw
+    low = raw.lower()
+    if any(cue in low for cue in _EXPLICIT_VISIBLE_TEXT_CUES):
+        return raw
+    cleaned = _QUOTED_DIALOGUE_RE.sub("", raw)
+    cleaned = _NARRATOR_CLAUSE_RE.sub("", cleaned)
+    # Collapse dangling speaking intro phrases like "diciendo con calma: " -> "con expresión serena"
+    cleaned = re.sub(
+        r"\b(?:diciendo|dice|dicen|diga|digan)\s*(?:con\s+voz\s+\w+|con\s+calma|con\s+firmeza|suavemente|firmemente)?\s*[:,]?\s*(?=[,.;]|$)",
+        "hablando con naturalidad ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s*[:;]\s*(?=[,.;]|$)", "", cleaned)
+    cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,.;:")
+    cleaned = _SPEAKING_VERB_TAIL_RE.sub("", cleaned).strip(" ,.;:")
+    return cleaned if len(cleaned) >= 12 else raw
+
+
+def sanitize_visual_video_prompt(prompt: str, *, allow_text: bool = False) -> str:
+    """Remove embedded spoken quotes and frozen-droplet skin phrases from English visual prompts."""
+    out = (prompt or "").strip()
+    if not out:
+        return out
+    if not allow_text:
+        out = _ENGLISH_SPOKEN_QUOTE_RE.sub("looking naturally toward the camera", out)
+        out = _QUOTED_DIALOGUE_RE.sub("", out)
+        # Also remove single-quoted speech clauses like `: 'Ya estoy aquí...'`
+        out = re.sub(r":\s*'[^'\n]{3,}'", "", out)
+    out = _FROZEN_DROPLETS_RE.sub(
+        "light falling rain streaks in the air, naturally damp hair and wet reflective pavement",
+        out,
+    )
+    out = re.sub(r"\s*,\s*,+", ", ", out)
+    out = re.sub(r"\s{2,}", " ", out).strip(" ,")
+    if not allow_text and "no subtitles" not in out.lower() and "no on-screen text" not in out.lower():
+        out = f"{out.rstrip('.')}. Clean cinematic frame with no subtitles, captions, or on-screen text."
+    return out
 VIDEO_WIDE_NEGATIVE_GUARDS = (
     "cropped body",
     "close-up crop",
@@ -1593,6 +1695,11 @@ class PromptTranslator:
             if validated_es:
                 clean_spanish = validated_es
 
+        overrides = param_overrides or {}
+        is_video_keyframe = bool(overrides.get("for_video_keyframe"))
+        if is_video_keyframe:
+            clean_spanish = strip_spoken_dialogue_for_visuals(clean_spanish)
+
         resolved_profile_id = (
             resolve_auto_profile(
                 clean_spanish,
@@ -1607,6 +1714,11 @@ class PromptTranslator:
 
         posture = detect_posture(clean_spanish)
         aspect_kind, is_full_body = detect_framing_intent(clean_spanish)
+        aspect_override = _ASPECT_OVERRIDE_MAP.get(
+            str(overrides.get("aspect_ratio") or "").strip().lower()
+        )
+        if aspect_override is not None:
+            aspect_kind = aspect_override
         intent = analyze_prompt_intent(
             clean_spanish,
             mode=mode,
@@ -1618,7 +1730,8 @@ class PromptTranslator:
         # Single standing person in SDXL fits vertical 832x1216 far better than square 1024x1024,
         # preventing side-by-side duplicate people in empty horizontal space.
         if (
-            image_engine == "sdxl_checkpoint"
+            aspect_override is None
+            and image_engine == "sdxl_checkpoint"
             and aspect_kind == "square"
             and intent.is_single_standing_person
         ):
@@ -1628,7 +1741,6 @@ class PromptTranslator:
             preset, aspect_kind, image_engine=image_engine
         )
 
-        overrides = param_overrides or {}
         target_w = int(overrides.get("width") or default_w)
         target_h = int(overrides.get("height") or default_h)
 
@@ -1664,6 +1776,13 @@ class PromptTranslator:
                 messages.append(ChatMessageInput(role=role, content=content[:800]))
 
         user_instruction = clean_prompt
+        if is_video_keyframe:
+            user_instruction += (
+                "\n[System note: this is a clean opening keyframe for video animation. "
+                "NEVER draw subtitles, captions, or on-screen text. If it is raining, show falling rain "
+                "streaks in the air and wet glossy streets/puddles — NEVER paint static water beads or "
+                "droplets clinging all over skin, face, or clothes, because they look frozen in video.]"
+            )
         if mode == "t2i" and profile.recommended_mode == "edit":
             user_instruction += (
                 "\n[System note: no reference image attached; generate from scratch applying the profile style.]"
@@ -1871,10 +1990,11 @@ class PromptTranslator:
             content = (turn.get("content") or "").strip()
             if role in ("user", "assistant") and content:
                 messages.append(ChatMessageInput(role=role, content=content[:600]))
+        visual_spanish = strip_spoken_dialogue_for_visuals(clean_spanish)
         messages.append(
             ChatMessageInput(
                 role="user",
-                content=clean_spanish,
+                content=visual_spanish,
                 image_path=input_image_path if has_vision else None,
             )
         )
@@ -1895,6 +2015,8 @@ class PromptTranslator:
             positive = str(raw_obj.get("positive_prompt") or "").strip()
             if len(positive) < 12:
                 raise PromptTranslationError("Missing or too-short `positive_prompt` in video LLM JSON.")
+            allow_txt = any(cue in clean_spanish.lower() for cue in _EXPLICIT_VISIBLE_TEXT_CUES)
+            positive = sanitize_visual_video_prompt(positive, allow_text=allow_txt)
             lang_issue = validate_english_visual_prompt(positive)
             if lang_issue is not None:
                 raise PromptTranslationError(lang_issue)
@@ -2241,6 +2363,10 @@ class PromptTranslator:
                 is_auto_masked = True
 
         effective_has_mask = has_mask or is_auto_masked
+        is_video_keyframe = bool(param_overrides.get("for_video_keyframe"))
+        allow_keyframe_text = any(cue in user_prompt.lower() for cue in _EXPLICIT_VISIBLE_TEXT_CUES)
+        if is_video_keyframe:
+            positive = sanitize_visual_video_prompt(positive, allow_text=allow_keyframe_text)
 
         # Posture-coherent reinforcement for full-body framing (front-loaded for CLIP-L)
         if is_full_body and not effective_has_mask:
@@ -2354,6 +2480,10 @@ class PromptTranslator:
 
         negative = str(raw_obj.get("negative_prompt") or "").strip() or profile.negative_directives
         extra_neg_guards: list[str] = []
+        if is_video_keyframe and not allow_keyframe_text:
+            extra_neg_guards.extend(
+                ("subtitles", "captions", "overlaid text", "water droplets on skin", "water beads on face")
+            )
         if image_engine == "sdxl_checkpoint" or is_auto_masked:
             extra_neg_guards.extend(SDXL_UNIVERSAL_NEGATIVE_GUARDS)
             if is_full_body and not effective_has_mask:

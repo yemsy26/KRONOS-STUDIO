@@ -379,7 +379,55 @@ class KronosOrchestrator:
                     )
                     synth_lines = []
 
-            # 2b. Autonomous Lip-Sync (MuseTalk 1.5 fp16 isolated GPU subprocess) ONLY for on-camera speakers
+            # 3. Synchronized / Ambient Foley via ComfyUI-MMAudio
+            # Run BEFORE Lip-Sync and disable visual clip sync whenever dialogue exists so MMAudio
+            # never hallucinates English voices over moving lips in close-up talking shots.
+            foley_path: Path | None = None
+            if can_foley and callable(foley_gen_fn):
+                self._check_cancelled(gen_id)
+                speech_safe_foley = bool(synth_lines)
+                st_fol = await begin_stage(
+                    "audio_foley",
+                    (
+                        "Generando sonido ambiente puro (MMAudio 44.1 kHz, protegido contra voces en off)..."
+                        if speech_safe_foley
+                        else "Generando sonido ambiente y Foley sincronizado al video (MMAudio 44.1 kHz)..."
+                    ),
+                )
+                try:
+                    await self.vram.prepare_for_comfyui(enforce_thresholds=True)
+                    foley_kwargs: dict[str, Any] = {
+                        "video_path": video_path,
+                        "duration_s": duration_s,
+                        "prompt": script.foley_prompt,
+                        "negative_prompt": script.foley_negative,
+                        "output_path": audio_tmp / "foley.flac",
+                        "seed": secrets.randbelow(9_007_199_254) + 1,
+                    }
+                    if "disable_visual_sync" in inspect.signature(foley_gen_fn).parameters:
+                        foley_kwargs["disable_visual_sync"] = speech_safe_foley
+                    foley_path = await foley_gen_fn(**foley_kwargs)
+                    await self.vram.release_comfyui(free_memory=True)
+                    await end_stage(
+                        st_fol,
+                        "audio_foley",
+                        "Pista Foley ambiental generada (44.1 kHz)." if foley_path else "Foley omitido.",
+                        details={
+                            "foley_prompt": script.foley_prompt,
+                            "speech_safe_foley": speech_safe_foley,
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    await self.vram.release_comfyui(free_memory=True)
+                    await end_stage(
+                        st_fol,
+                        "audio_foley",
+                        f"Foley omitido de forma segura: {exc}",
+                        status="skipped",
+                    )
+                    foley_path = None
+
+            # 3b. Autonomous Lip-Sync (MuseTalk 1.5 fp16 isolated GPU subprocess) ONLY for on-camera speakers
             lipsync_applied = False
             lipsync_frames = 0
             lipsync_reason = ""
@@ -449,41 +497,6 @@ class KronosOrchestrator:
                         f"Lip-Sync omitido de forma segura: {exc}",
                         status="skipped",
                     )
-
-            # 3. Synchronized Video-to-Audio Foley/Ambience via ComfyUI-MMAudio
-            foley_path: Path | None = None
-            if can_foley and callable(foley_gen_fn):
-                self._check_cancelled(gen_id)
-                st_fol = await begin_stage(
-                    "audio_foley",
-                    "Generando sonido ambiente y Foley sincronizado al video (MMAudio 44.1 kHz)...",
-                )
-                try:
-                    await self.vram.prepare_for_comfyui(enforce_thresholds=True)
-                    foley_path = await foley_gen_fn(
-                        video_path=video_path,
-                        duration_s=duration_s,
-                        prompt=script.foley_prompt,
-                        negative_prompt=script.foley_negative,
-                        output_path=audio_tmp / "foley.flac",
-                        seed=secrets.randbelow(9_007_199_254) + 1,
-                    )
-                    await self.vram.release_comfyui(free_memory=True)
-                    await end_stage(
-                        st_fol,
-                        "audio_foley",
-                        "Pista Foley sincronizada generada (44.1 kHz)." if foley_path else "Foley omitido.",
-                        details={"foley_prompt": script.foley_prompt},
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    await self.vram.release_comfyui(free_memory=True)
-                    await end_stage(
-                        st_fol,
-                        "audio_foley",
-                        f"Foley omitido de forma segura: {exc}",
-                        status="skipped",
-                    )
-                    foley_path = None
 
             if not synth_lines and foley_path is None:
                 return {"mixed": False}
@@ -1086,6 +1099,7 @@ class KronosOrchestrator:
                         "aspect_ratio": kf_aspect_ratio,
                         "use_fast_lora": kf_fast_lora,
                         "detailer_mode": "off",
+                        "for_video_keyframe": True,
                     }
                     if effective_overrides.get("seed"):
                         kf_overrides["seed"] = effective_overrides["seed"]

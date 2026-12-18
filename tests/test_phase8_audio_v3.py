@@ -20,6 +20,7 @@ from backend.audio_engine import (
     mix_audio_into_video,
     plan_audio_script,
 )
+from backend.audio_engine.audio_director import sanitize_foley_prompt
 from backend.config import Settings
 from backend.core.orchestrator import KronosOrchestrator
 from backend.core.vram_manager import (
@@ -45,6 +46,11 @@ from backend.llm import (
     LLMModelInfo,
     LLMResponse,
     PromptPlan,
+)
+from backend.llm.prompt_translator import (
+    PromptTranslator,
+    sanitize_visual_video_prompt,
+    strip_spoken_dialogue_for_visuals,
 )
 
 
@@ -855,3 +861,78 @@ async def test_orchestrator_autonomous_lipsync_on_camera_vs_voiceover(tmp_path: 
     assert "audio_lipsync" not in p_off
     assert len(fake_ls.calls) == 1
     assert list(settings.temp_dir.glob("audio_*")) == []
+
+
+async def test_speech_safe_foley_subtitle_strip_droplet_guard_and_keyframe_16_9(tmp_path: Path) -> None:
+    # 1. Speech-safe MMAudio disables visual video clip sync so close-up lips never hallucinate English speech
+    clip_path = tmp_path / "talker.mp4"
+    clip_path.write_bytes(b"stub")
+    builder = FluxKontextWorkflowBuilder(Settings())
+    wf_safe = builder.build_mmaudio_foley(
+        video_path=clip_path,
+        duration_s=5.0,
+        prompt="rain on asphalt, soft wind blowing",
+        negative_prompt="human speech, whispering, English speech",
+        disable_visual_sync=True,
+    )
+    assert "1" not in wf_safe
+    assert "images" not in wf_safe["4"]["inputs"]
+    assert wf_safe["4"]["inputs"]["mask_away_clip"] is True
+
+    # 2. Vocal trigger words like "wind whispers" are scrubbed from Foley prompts when dialogue exists
+    clean_foley = sanitize_foley_prompt(
+        "Raindrops on pavement, wind whispers through wet coat, distant human voices",
+        wants_dialogue=True,
+    )
+    assert "whisper" not in clean_foley.lower()
+    assert "voices" not in clean_foley.lower()
+    assert "soft wind blowing" in clean_foley.lower()
+
+    # 3. Spoken dialogue & frozen raindrop beads are stripped from visual keyframe/video prompts
+    stripped = strip_spoken_dialogue_for_visuals(
+        'Un narrador en off dice "Nadie esperaba que regresara", luego la detective mira a la cámara y dice: "Ya estoy aquí, empecemos."'
+    )
+    assert "Nadie esperaba" not in stripped
+    assert "Ya estoy aquí" not in stripped
+    assert "detective" in stripped.lower()
+
+    # Intentional text requests (signs/posters) are preserved
+    keep_sign = strip_spoken_dialogue_for_visuals('Un letrero de neón con texto "KRONOS OPEN" en la lluvia')
+    assert "KRONOS OPEN" in keep_sign
+
+    vis_clean = sanitize_visual_video_prompt(
+        "Detective under neon lights. Raindrops cling to her face and soaked trench coat while speaking softly: 'Ya estoy aquí'.",
+        allow_text=False,
+    )
+    assert "ya estoy aquí" not in vis_clean.lower()
+    assert "raindrops cling" not in vis_clean.lower()
+    assert "no subtitles" in vis_clean.lower()
+
+    # 4. Z-Image-Turbo video keyframe honors aspect_ratio='16:9' (landscape, NOT 1024x1024 square!)
+    llm = ScriptedAudioLLM(
+        responses=[
+            (
+                '{"scene_context": "Woman detective standing on a rainy neon-lit street at night.", '
+                '"positive_prompt": "Cinematic medium shot of a woman detective in a wet trench coat standing on a rainy neon-lit city street at night, raindrops cling to her skin and face, speaking softly: \'Ya estoy aqui\'.", '
+                '"negative_prompt": "blurry", "edit_instruction": "", '
+                '"assistant_reply": "Generando fotograma clave 16:9.", "reasoning": "Keyframe limpio."}'
+            )
+        ]
+    )
+    translator = PromptTranslator()
+    plan = await translator.translate(
+        client=llm,
+        model_id="qwen3-vl:8b-instruct",
+        user_prompt='detective bajo la lluvia diciendo "Ya estoy aquí, empecemos."',
+        profile_id="realism",
+        modality="image",
+        image_engine="z_image_turbo",
+        quality_preset="fast",
+        param_overrides={"aspect_ratio": "16:9", "for_video_keyframe": True, "detailer_mode": "off"},
+    )
+    assert plan.params.width > plan.params.height
+    assert plan.params.width == 1216 and plan.params.height == 832
+    assert "ya estoy aqui" not in plan.positive_prompt.lower()
+    assert "raindrops cling" not in plan.positive_prompt.lower()
+    assert "no subtitles" in plan.positive_prompt.lower()
+    assert "subtitles" in plan.negative_prompt.lower()

@@ -197,7 +197,7 @@ def mix_audio_into_video(
     foley_bus_label: str | None = None
     if has_foley and foley_path is not None:
         cmd.extend(["-i", str(foley_path)])
-        foley_vol = "0.52" if voice_bus_label else "0.90"
+        foley_vol = "0.42" if voice_bus_label else "0.90"
         filter_parts.append(
             f"[{input_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
             f"volume={foley_vol},apad=whole_dur={video_dur_s:.3f},atrim=0:{video_dur_s:.3f}[foley_raw]"
@@ -209,7 +209,7 @@ def mix_audio_into_video(
         # Automatic broadcast sidechain ducking: ambient SFX ducks cleanly while characters speak
         filter_parts.append(f"[{voice_bus_label}]asplit=2[voice_mix][voice_sc]")
         filter_parts.append(
-            f"[{foley_bus_label}][voice_sc]sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320[foley_duck]"
+            f"[{foley_bus_label}][voice_sc]sidechaincompress=threshold=0.025:ratio=5.0:attack=20:release=320[foley_duck]"
         )
         filter_parts.append(
             "[voice_mix][foley_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"

@@ -241,8 +241,57 @@ def _default_foley_negative(*, wants_dialogue: bool, wants_music: bool) -> str:
     if not wants_music:
         parts.extend(("music", "background music", "BGM", "singing"))
     if wants_dialogue:
-        parts.extend(("human speech", "talking", "voices", "chatter"))
+        parts.extend(
+            (
+                "human speech",
+                "talking",
+                "voices",
+                "whispering",
+                "mumbling",
+                "narration",
+                "English speech",
+                "gibberish",
+                "vocal",
+                "chatter",
+                "laughter",
+                "breathing",
+                "sighs",
+            )
+        )
     return ", ".join(parts)
+
+
+_FOLEY_VOCAL_WORD_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bwind\s+whispers?\b", re.IGNORECASE), "soft wind blowing"),
+    (re.compile(r"\bwhispers?\b|\bwhispering\b", re.IGNORECASE), "soft rustling"),
+    (re.compile(r"\bmurmurs?\b|\bmurmuring\b|\bmumbling\b", re.IGNORECASE), "low ambient hum"),
+    (
+        re.compile(
+            r"\b(?:human\s+)?(?:voices?|speech|talking|speaking|narration|chatter|vocals?|singing|sighs?|breathing|laughter)\b",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+)
+
+
+def sanitize_foley_prompt(foley_prompt: str, *, wants_dialogue: bool) -> str:
+    """Remove vocal/whisper trigger words from MMAudio prompts so Foley never hallucinates English voices."""
+    cleaned = (foley_prompt or "").strip()
+    if wants_dialogue and cleaned:
+        for pattern, repl in _FOLEY_VOCAL_WORD_SUBS:
+            cleaned = pattern.sub(repl, cleaned)
+        cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,.;")
+    if len(cleaned) < 6:
+        cleaned = (
+            "realistic natural environmental ambience and subtle physical movement foley, no human voices"
+            if wants_dialogue
+            else "realistic natural environmental ambience and subtle physical movement foley matching the scene"
+        )
+    elif wants_dialogue and "no human" not in cleaned.lower():
+        cleaned = f"{cleaned}, pure environmental foley only"
+    return cleaned[:280]
 
 
 async def plan_audio_script(
@@ -330,11 +379,10 @@ async def plan_audio_script(
     except (LLMError, ValueError, OSError, TimeoutError):
         raw = {}
 
-    foley_prompt = str(raw.get("foley_prompt") or "").strip()[:280]
-    if len(foley_prompt) < 6:
-        foley_prompt = (
-            "realistic natural environmental ambience and subtle physical movement foley matching the scene"
-        )
+    foley_prompt = sanitize_foley_prompt(
+        str(raw.get("foley_prompt") or ""),
+        wants_dialogue=wants_dialogue,
+    )
 
     cast: list[VoiceCharacter] = []
     dialogue_lines: list[DialogueLine] = []
