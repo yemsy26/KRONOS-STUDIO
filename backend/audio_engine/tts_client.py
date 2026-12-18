@@ -25,6 +25,7 @@ class SynthesizedLine(BaseModel):
     sample_rate: int
     duration_s: float
     start_s: float
+    text: str = ""
     on_camera: bool = False
     engine: str = "qwen3_tts_voicedesign"
 
@@ -132,6 +133,11 @@ class LocalTTSClient:
                     if 0 <= idx < len(script.dialogue_lines)
                     else False
                 )
+                line_text = (
+                    str(script.dialogue_lines[idx].text).strip()
+                    if 0 <= idx < len(script.dialogue_lines)
+                    else ""
+                )
                 if wav_p.exists() and wav_p.stat().st_size > 44:
                     synthesized.append(
                         SynthesizedLine(
@@ -141,6 +147,7 @@ class LocalTTSClient:
                             sample_rate=int(row["sample_rate"]),
                             duration_s=float(row["duration_s"]),
                             start_s=float(row["start_s"]),
+                            text=line_text,
                             on_camera=line_on_cam,
                             engine=str(row.get("engine") or "qwen3_tts_voicedesign"),
                         )

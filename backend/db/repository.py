@@ -183,6 +183,36 @@ class KronosRepository:
             row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
         return dict(row) if row else None
 
+    def get_latest_chat_output_asset(self, chat_id: str) -> dict[str, Any] | None:
+        """Return the most recent generated output asset (image or video) in `chat_id`."""
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT *
+                FROM assets
+                WHERE chat_id = ? AND role = 'output'
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (chat_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_latest_chat_video_asset(self, chat_id: str) -> dict[str, Any] | None:
+        """Return the most recent generated/uploaded video asset in `chat_id` for fast chat post-edits."""
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT *
+                FROM assets
+                WHERE chat_id = ? AND asset_type = 'video'
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (chat_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
     def get_asset_origin_generation(self, asset_id: str) -> dict[str, Any] | None:
         """Return the generation that produced `asset_id`, if any (Asset Scene Memory)."""
         with self.db.read_connection() as conn:

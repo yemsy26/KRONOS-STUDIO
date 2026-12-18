@@ -18,11 +18,13 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
 from backend.audio_engine import (
+    AudioIntent,
     LocalLipSyncClient,
     LocalTTSClient,
     SynthesizedLine,
     build_speech_track_wav,
     detect_audio_intent,
+    has_audio_stream,
     mix_audio_into_video,
     plan_audio_script,
 )
@@ -49,6 +51,16 @@ from backend.image_engine.upscale_client import (
     LocalVideoUpscalerClient,
     should_auto_upscale_video,
 )
+from backend.image_engine.video_post_edit import (
+    SubtitleCue,
+    VideoPostEditIntent,
+    build_subtitles_from_dialogue_timeline,
+    build_subtitles_from_texts,
+    burn_subtitles_into_video,
+    detect_video_post_edit_intent,
+    strip_audio_from_video,
+    transcribe_video_subtitles_offline,
+)
 from backend.image_engine.video_qc import (
     VideoQCMetrics,
     VideoVLMAudit,
@@ -60,6 +72,7 @@ from backend.image_engine.video_utils import (
     extract_clean_continuation_frame,
     extract_last_frame,
     match_image_color_to_reference,
+    probe_video_metadata,
     stitch_video_clips,
 )
 from backend.llm.agent_guard import (
@@ -282,13 +295,17 @@ class KronosOrchestrator:
         width: int | None,
         height: int | None,
         preserve_audio: bool = False,
+        bypass_policy: bool = False,
         begin_stage: Any,
         end_stage: Any,
     ) -> dict[str, Any]:
         """Autonomously upscale video 2x (up to 1080p) via isolated GPU SPAN fp16 subprocess."""
         if not video_path.exists() or video_path.stat().st_size < 2048:
             return {"upscaled": False, "reason": "mock_or_missing_video"}
-        if not should_auto_upscale_video(
+        if bypass_policy:
+            if max(int(width or 0), int(height or 0)) >= 1440:
+                return {"upscaled": False, "reason": "already_hd"}
+        elif not should_auto_upscale_video(
             user_prompt,
             width=width,
             height=height,
@@ -375,6 +392,8 @@ class KronosOrchestrator:
         shot_actions: list[str] | None = None,
         width: int | None = None,
         height: int | None = None,
+        allow_upscale: bool = True,
+        audio_intent_override: AudioIntent | None = None,
         begin_stage: Any,
         end_stage: Any,
     ) -> dict[str, Any]:
@@ -387,7 +406,7 @@ class KronosOrchestrator:
         if not video_path.exists() or video_path.stat().st_size < 2048:
             return {"mixed": False}
 
-        audio_intent = detect_audio_intent(user_prompt)
+        audio_intent = audio_intent_override or detect_audio_intent(user_prompt)
         if not audio_intent.enabled:
             return {"mixed": False, "muted_by_user": True}
 
@@ -601,16 +620,18 @@ class KronosOrchestrator:
 
             # 3c. Autonomous 2x HD/1080p neural upscale AFTER lip-sync and BEFORE audio_mix
             # so audio_mix muxes -14 LUFS losslessly (-c:v copy) with zero double H.264 re-encode.
-            upscale_info = await self._apply_autonomous_video_upscale(
-                gen_id=gen_id,
-                video_path=video_path,
-                user_prompt=user_prompt,
-                width=width,
-                height=height,
-                preserve_audio=False,
-                begin_stage=begin_stage,
-                end_stage=end_stage,
-            )
+            upscale_info: dict[str, Any] = {}
+            if allow_upscale:
+                upscale_info = await self._apply_autonomous_video_upscale(
+                    gen_id=gen_id,
+                    video_path=video_path,
+                    user_prompt=user_prompt,
+                    width=width,
+                    height=height,
+                    preserve_audio=False,
+                    begin_stage=begin_stage,
+                    end_stage=end_stage,
+                )
 
             # 4. Broadcast -14 LUFS mix + automatic sidechain ducking + lossless video copy mux
             st_mix = await begin_stage(
@@ -657,6 +678,514 @@ class KronosOrchestrator:
             return {"mixed": False, "error": str(exc)}
         finally:
             shutil.rmtree(audio_tmp, ignore_errors=True)
+
+    async def _run_fast_video_post_edit(
+        self,
+        *,
+        chat: dict[str, Any],
+        user_prompt: str,
+        target_asset: dict[str, Any],
+        target_video_path: Path,
+        origin_gen: dict[str, Any] | None,
+        source_scene_prompt: str | None,
+        post_edit: VideoPostEditIntent,
+        brain_provider: Literal["lmstudio", "ollama"] | None,
+        brain_model: str | None,
+        progress_callback: ProgressCallback | None,
+    ) -> OrchestrationResult:
+        """Execute instant chat post-edits (mute, voice/audio redub, 1080p upscale, clean ASS subtitles)
+        without re-rendering Wan 2.2."""
+        chat_id = str(chat["id"])
+        provider: Literal["lmstudio", "ollama"] = (
+            brain_provider or chat.get("brain_provider") or self.settings.default_brain_provider
+        )
+        model_id = (brain_model or chat.get("brain_model") or "").strip()
+        if not model_id:
+            model_id = (
+                self.settings.lmstudio_default_model
+                if provider == "lmstudio"
+                else self.settings.ollama_default_model
+            )
+
+        origin_params = (origin_gen or {}).get("params") or {}
+        user_msg = self.repo.add_message(
+            chat_id=chat_id,
+            role="user",
+            content=user_prompt.strip(),
+            input_asset_id=target_asset["id"],
+        )
+        generation = self.repo.create_generation(
+            chat_id=chat_id,
+            user_message_id=user_msg["id"],
+            modality="video",
+            mode="video",
+            brain_provider=provider,
+            brain_model=model_id,
+            profile_id="video_wan22",
+            engine_name="video_post_edit",
+            checkpoint_name="ffmpeg_post_edit",
+            input_asset_id=target_asset["id"],
+            params={"post_edit": True, "post_edit_summary": post_edit.summary_es},
+        )
+        gen_id = generation["id"]
+        pipeline_t0 = time.perf_counter()
+        current_stage_id: int | None = None
+        current_stage_name = ""
+        current_stage_t0 = pipeline_t0
+
+        async def begin_stage(stage_name: str, message: str) -> int:
+            nonlocal current_stage_id, current_stage_name, current_stage_t0
+            snap = await self.vram.get_snapshot()
+            current_stage_name = stage_name
+            current_stage_t0 = time.perf_counter()
+            row = self.repo.start_stage(
+                generation_id=gen_id,
+                stage_name=stage_name,
+                vram_used_mb=snap.gpu.vram_used_mb,
+                ram_used_mb=snap.ram.ram_used_mb,
+            )
+            current_stage_id = int(row["id"])
+            await _emit(
+                progress_callback,
+                PipelineProgressEvent(
+                    generation_id=gen_id,
+                    stage=stage_name,
+                    status="running",
+                    message=message,
+                    elapsed_ms=int((time.perf_counter() - pipeline_t0) * 1000),
+                    vram_used_mb=snap.gpu.vram_used_mb,
+                    vram_free_mb=snap.gpu.vram_free_mb,
+                    ram_available_mb=snap.ram.ram_available_mb,
+                ),
+            )
+            return current_stage_id
+
+        async def end_stage(
+            stage_id: int,
+            stage_name: str,
+            message: str,
+            *,
+            status: Literal["completed", "failed", "skipped"] = "completed",
+            details: dict[str, Any] | None = None,
+        ) -> None:
+            nonlocal current_stage_id
+            snap = await self.vram.get_snapshot()
+            dur_ms = int((time.perf_counter() - current_stage_t0) * 1000)
+            self.repo.finish_stage(
+                stage_id,
+                status=status,
+                duration_ms=dur_ms,
+                vram_used_mb=snap.gpu.vram_used_mb,
+                ram_used_mb=snap.ram.ram_used_mb,
+                details=details,
+            )
+            current_stage_id = None
+            await _emit(
+                progress_callback,
+                PipelineProgressEvent(
+                    generation_id=gen_id,
+                    stage=stage_name,
+                    status=status,
+                    message=message,
+                    elapsed_ms=int((time.perf_counter() - pipeline_t0) * 1000),
+                    stage_elapsed_ms=dur_ms,
+                    vram_used_mb=snap.gpu.vram_used_mb,
+                    vram_free_mb=snap.gpu.vram_free_mb,
+                    ram_available_mb=snap.ram.ram_available_mb,
+                    details=details or {},
+                ),
+            )
+
+        async with self.vram.gpu_lock:
+            self._active_generation_id = gen_id
+            self.repo.update_generation(gen_id, status="running")
+            self.settings.ensure_data_dirs()
+            work_mp4 = self.settings.outputs_dir / f"{gen_id}.mp4"
+            post_tmp = self.settings.temp_dir / f"postedit_{gen_id[:10]}"
+            post_tmp.mkdir(parents=True, exist_ok=True)
+            try:
+                await asyncio.to_thread(shutil.copy2, target_video_path, work_mp4)
+                meta = await asyncio.to_thread(probe_video_metadata, work_mp4)
+                cur_w = int(meta.get("width") or target_asset.get("width") or 960)
+                cur_h = int(meta.get("height") or target_asset.get("height") or 544)
+                cur_fps = int(meta.get("fps") or origin_params.get("fps") or 24)
+                cur_dur_ms = int(meta.get("duration_ms") or target_asset.get("duration_ms") or 3000)
+                cur_dur_s = max(1.0, cur_dur_ms / 1000.0)
+                native_w = int(origin_params.get("native_width") or cur_w)
+                native_h = int(origin_params.get("native_height") or cur_h)
+                if max(native_w, native_h) > 1280:
+                    scale = 960.0 / float(max(native_w, native_h))
+                    native_w = snap_video_dimension(round(native_w * scale), min_dim=384, max_dim=1280)
+                    native_h = snap_video_dimension(round(native_h * scale), min_dim=384, max_dim=1280)
+
+                applied_ops: list[str] = []
+                skipped_notes: list[str] = []
+                active_dialogue_timeline: list[dict[str, Any]] = list(
+                    origin_params.get("audio_dialogue_lines") or []
+                )
+                redub_info: dict[str, Any] = {}
+                upscale_info: dict[str, Any] = {}
+                subtitles_burned = False
+                subtitle_count = 0
+                audio_stripped = False
+
+                # 1. Instant lossless audio removal
+                if post_edit.strip_audio:
+                    self._check_cancelled(gen_id)
+                    st_mute = await begin_stage(
+                        "post_edit_mute",
+                        "Quitando pista de audio sin recodificar el video...",
+                    )
+                    muted_mp4 = post_tmp / "muted.mp4"
+                    await asyncio.to_thread(
+                        strip_audio_from_video,
+                        video_path=work_mp4,
+                        output_path=muted_mp4,
+                    )
+                    muted_mp4.replace(work_mp4)
+                    audio_stripped = True
+                    active_dialogue_timeline = []
+                    applied_ops.append("audio eliminado sin pérdida")
+                    await end_stage(
+                        st_mute,
+                        "post_edit_mute",
+                        "Pista de audio eliminada instantáneamente (-c:v copy).",
+                        details={"stripped": True},
+                    )
+
+                # 2. Fast voice / music / Foley replacement without re-rendering Wan 2.2
+                if post_edit.replace_audio:
+                    self._check_cancelled(gen_id)
+                    llm_client = self.get_llm_client(provider)
+                    if (
+                        not active_dialogue_timeline
+                        and post_edit.wants_voice_change
+                        and await asyncio.to_thread(has_audio_stream, work_mp4)
+                    ):
+                            asr_cues = await transcribe_video_subtitles_offline(
+                                video_path=work_mp4,
+                                runtime_python=self.settings.comfyui_python,
+                            )
+                            active_dialogue_timeline = [
+                                {
+                                    "speaker_id": "hablante",
+                                    "text": c.text,
+                                    "start_s": c.start_s,
+                                    "end_s": c.end_s,
+                                    "on_camera": False,
+                                }
+                                for c in asr_cues
+                            ]
+
+                    wants_dialogue = (not post_edit.wants_foley_only) and (
+                        post_edit.wants_voice_change or bool(active_dialogue_timeline)
+                    )
+                    prompt_audio = detect_audio_intent(user_prompt)
+                    orig_on_camera = any(
+                        bool(row.get("on_camera"))
+                        for row in active_dialogue_timeline
+                        if isinstance(row, dict)
+                    )
+                    low_p = f" {user_prompt.lower()} "
+                    asked_off_camera = any(
+                        cue in low_p for cue in ("voz en off", "narrador", "narradora", "voiceover")
+                    )
+                    wants_lipsync = bool(
+                        wants_dialogue
+                        and (not asked_off_camera)
+                        and (orig_on_camera or prompt_audio.wants_lipsync)
+                    )
+                    override_intent = AudioIntent(
+                        enabled=True,
+                        wants_foley=True,
+                        wants_dialogue=wants_dialogue,
+                        wants_lipsync=wants_lipsync,
+                        wants_music=post_edit.wants_music,
+                        reason=f"Post-edición de audio ({post_edit.summary_es})",
+                    )
+                    redub_ctx = source_scene_prompt or str(origin_params.get("scene_context") or "")
+                    existing_texts = [
+                        str(row.get("text") or "").strip()
+                        for row in active_dialogue_timeline
+                        if isinstance(row, dict) and str(row.get("text") or "").strip()
+                    ]
+                    if wants_dialogue and existing_texts:
+                        redub_ctx = (
+                            f"EXISTING SPOKEN LINES TO PRESERVE (re-perform these exact Spanish lines "
+                            f"with the newly requested voice/tone unless user asked for new text): "
+                            f"{' | '.join(existing_texts)}\nSCENE: {redub_ctx[:320]}"
+                        ).strip()
+
+                    redub_info = await self._apply_autonomous_video_audio(
+                        gen_id=gen_id,
+                        video_path=work_mp4,
+                        duration_s=cur_dur_s,
+                        user_prompt=user_prompt,
+                        scene_context=redub_ctx,
+                        llm_client=llm_client,
+                        provider=provider,
+                        model_id=model_id,
+                        width=cur_w,
+                        height=cur_h,
+                        allow_upscale=False,
+                        audio_intent_override=override_intent,
+                        begin_stage=begin_stage,
+                        end_stage=end_stage,
+                    )
+                    if redub_info.get("mixed"):
+                        active_dialogue_timeline = list(redub_info.get("dialogue_timeline") or [])
+                        if redub_info.get("has_dialogue") and redub_info.get("has_foley"):
+                            applied_ops.append("nueva voz + ambiente (-14 LUFS)")
+                        elif redub_info.get("has_dialogue"):
+                            applied_ops.append("nueva voz (-14 LUFS)")
+                        elif post_edit.wants_music:
+                            applied_ops.append("música/ambiente (-14 LUFS)")
+                        else:
+                            applied_ops.append("nuevo sonido ambiente (-14 LUFS)")
+                    else:
+                        skipped_notes.append("audio no pudo regenerarse (motores no disponibles)")
+
+                # 3. Fast 2x SPAN 1080p neural upscale preserving current audio losslessly
+                if post_edit.upscale_1080p:
+                    self._check_cancelled(gen_id)
+                    if max(cur_w, cur_h) >= 1440:
+                        st_hd = await begin_stage(
+                            "video_upscale",
+                            f"Verificando resolución actual ({cur_w}×{cur_h})...",
+                        )
+                        await end_stage(
+                            st_hd,
+                            "video_upscale",
+                            f"El video ya estaba en calidad HD/1080p ({cur_w}×{cur_h}).",
+                            status="skipped",
+                            details={"width": cur_w, "height": cur_h, "already_hd": True},
+                        )
+                        skipped_notes.append(f"ya estaba en HD ({cur_w}×{cur_h})")
+                    else:
+                        has_aud = await asyncio.to_thread(has_audio_stream, work_mp4)
+                        upscale_info = await self._apply_autonomous_video_upscale(
+                            gen_id=gen_id,
+                            video_path=work_mp4,
+                            user_prompt=user_prompt,
+                            width=cur_w,
+                            height=cur_h,
+                            preserve_audio=has_aud,
+                            bypass_policy=True,
+                            begin_stage=begin_stage,
+                            end_stage=end_stage,
+                        )
+                        if upscale_info.get("upscaled"):
+                            cur_w = int(upscale_info.get("width") or cur_w)
+                            cur_h = int(upscale_info.get("height") or cur_h)
+                            applied_ops.append(f"reescalado a {cur_w}×{cur_h} (SPAN 2×)")
+                        else:
+                            skipped_notes.append("reescalado 1080p omitido")
+
+                # 4. Clean cinema-grade ASS subtitles (at final resolution, lossless audio copy)
+                if post_edit.add_subtitles:
+                    self._check_cancelled(gen_id)
+                    st_sub = await begin_stage(
+                        "post_edit_subtitles",
+                        "Generando e incrustando subtítulos cinematográficos limpios (ASS)...",
+                    )
+                    cues: list[SubtitleCue] = []
+                    sub_source = ""
+                    if post_edit.explicit_subtitle_texts:
+                        cues = build_subtitles_from_texts(
+                            post_edit.explicit_subtitle_texts,
+                            duration_s=cur_dur_s,
+                        )
+                        sub_source = "texto_usuario"
+                    elif active_dialogue_timeline:
+                        cues = build_subtitles_from_dialogue_timeline(
+                            active_dialogue_timeline,
+                            duration_s=cur_dur_s,
+                        )
+                        sub_source = "guion_guardado"
+                    elif await asyncio.to_thread(has_audio_stream, work_mp4):
+                        cues = await transcribe_video_subtitles_offline(
+                            video_path=work_mp4,
+                            runtime_python=self.settings.comfyui_python,
+                        )
+                        sub_source = "transcripcion_offline"
+
+                    if cues:
+                        sub_mp4 = post_tmp / "subtitled.mp4"
+                        await asyncio.to_thread(
+                            burn_subtitles_into_video,
+                            video_path=work_mp4,
+                            output_path=sub_mp4,
+                            cues=cues,
+                            width=cur_w,
+                            height=cur_h,
+                        )
+                        sub_mp4.replace(work_mp4)
+                        subtitles_burned = True
+                        subtitle_count = len(cues)
+                        applied_ops.append(f"subtítulos limpios ({subtitle_count} líneas)")
+                        await end_stage(
+                            st_sub,
+                            "post_edit_subtitles",
+                            f"Subtítulos limpios integrados ({subtitle_count} líneas · {sub_source}).",
+                            details={
+                                "cue_count": subtitle_count,
+                                "source": sub_source,
+                                "width": cur_w,
+                                "height": cur_h,
+                            },
+                        )
+                    else:
+                        skipped_notes.append(
+                            'sin diálogo detectado para subtitular (escribe el texto entre comillas, ej. ponle subtítulos "...")'
+                        )
+                        await end_stage(
+                            st_sub,
+                            "post_edit_subtitles",
+                            "No se encontró diálogo hablado para subtitular automáticamente.",
+                            status="skipped",
+                            details={"cue_count": 0},
+                        )
+
+                final_meta = await asyncio.to_thread(probe_video_metadata, work_mp4)
+                cur_w = int(final_meta.get("width") or cur_w)
+                cur_h = int(final_meta.get("height") or cur_h)
+                cur_fps = int(final_meta.get("fps") or cur_fps)
+                cur_dur_ms = int(final_meta.get("duration_ms") or cur_dur_ms)
+                final_bytes = work_mp4.read_bytes()
+                final_sha = hashlib.sha256(final_bytes).hexdigest()
+                total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
+
+                output_asset = self.repo.create_asset(
+                    chat_id=chat_id,
+                    role="output",
+                    asset_type="video",
+                    file_path=f"outputs/{work_mp4.name}",
+                    original_filename=work_mp4.name,
+                    mime_type="video/mp4",
+                    width=cur_w,
+                    height=cur_h,
+                    duration_ms=cur_dur_ms,
+                    size_bytes=len(final_bytes),
+                    sha256=final_sha,
+                )
+                reply_parts: list[str] = []
+                if applied_ops:
+                    reply_parts.append(
+                        f"Post-edición rápida aplicada sin regenerar el video: {', '.join(applied_ops)} "
+                        f"({cur_w}×{cur_h} · {cur_dur_ms / 1000.0:.1f}s @ {cur_fps} fps · {total_ms / 1000.0:.1f}s)."
+                    )
+                if skipped_notes:
+                    reply_parts.append("Nota: " + "; ".join(skipped_notes) + ".")
+                assistant_reply = " ".join(reply_parts) or "Post-edición rápida completada."
+                assistant_msg = self.repo.add_message(
+                    chat_id=chat_id,
+                    role="assistant",
+                    content=assistant_reply,
+                )
+
+                post_params: dict[str, Any] = {
+                    "modality": "video",
+                    "video_mode": "post_edit",
+                    "post_edit": True,
+                    "post_edit_ops": applied_ops,
+                    "source_video_asset_id": target_asset["id"],
+                    "video_engine": origin_params.get("video_engine") or "wan22_a14b_cine",
+                    "native_width": native_w,
+                    "native_height": native_h,
+                    "actual_width": cur_w,
+                    "actual_height": cur_h,
+                    "base_fps": origin_params.get("base_fps") or cur_fps,
+                    "fps": cur_fps,
+                    "duration_s": round(cur_dur_ms / 1000.0, 2),
+                    "video_upscaled": bool(
+                        upscale_info.get("upscaled")
+                        or origin_params.get("video_upscaled")
+                        or max(cur_w, cur_h) >= 1440
+                    ),
+                    "subtitles_burned": subtitles_burned,
+                    "subtitle_count": subtitle_count,
+                    "audio_stripped": audio_stripped,
+                }
+                if source_scene_prompt:
+                    post_params["scene_context"] = source_scene_prompt[:320]
+                if active_dialogue_timeline:
+                    post_params["audio_dialogue_lines"] = active_dialogue_timeline
+                if redub_info.get("mixed"):
+                    post_params["audio_mixed"] = True
+                    post_params["audio_has_dialogue"] = bool(redub_info.get("has_dialogue"))
+                    post_params["audio_has_foley"] = bool(redub_info.get("has_foley"))
+                    if redub_info.get("speakers"):
+                        post_params["audio_speakers"] = redub_info["speakers"]
+                    post_params["audio_lufs"] = redub_info.get("target_lufs", -14.0)
+                    if redub_info.get("lipsync_applied"):
+                        post_params["audio_lipsync"] = True
+                        post_params["audio_lipsync_frames"] = int(
+                            redub_info.get("lipsync_frames") or 0
+                        )
+
+                self.repo.update_generation(
+                    gen_id,
+                    status="completed",
+                    assistant_message_id=assistant_msg["id"],
+                    positive_prompt=f"Fast video post-edit: {post_edit.summary_es}",
+                    params=post_params,
+                    output_asset_id=output_asset["id"],
+                    total_duration_ms=total_ms,
+                    completed=True,
+                )
+                hydrated = self.repo.get_generation(gen_id)
+                assert hydrated is not None
+                return OrchestrationResult(
+                    generation=hydrated,
+                    user_message=user_msg,
+                    assistant_message=assistant_msg,
+                    input_asset=target_asset,
+                    output_asset=output_asset,
+                    total_duration_ms=total_ms,
+                )
+            except MediaGenerationCancelledError as exc:
+                total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
+                if current_stage_id is not None:
+                    await end_stage(
+                        current_stage_id,
+                        current_stage_name,
+                        "Post-edición cancelada por el usuario.",
+                        status="skipped",
+                        details={"cancelled": True},
+                    )
+                work_mp4.unlink(missing_ok=True)
+                self.repo.update_generation(
+                    gen_id,
+                    status="cancelled",
+                    error_message=str(exc),
+                    total_duration_ms=total_ms,
+                    completed=True,
+                )
+                raise
+            except Exception as exc:
+                total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
+                if current_stage_id is not None:
+                    await end_stage(
+                        current_stage_id,
+                        current_stage_name,
+                        f"Error en {current_stage_name}: {exc}",
+                        status="failed",
+                        details={"error": str(exc)},
+                    )
+                work_mp4.unlink(missing_ok=True)
+                self.repo.update_generation(
+                    gen_id,
+                    status="failed",
+                    error_message=str(exc),
+                    total_duration_ms=total_ms,
+                    completed=True,
+                )
+                raise
+            finally:
+                shutil.rmtree(post_tmp, ignore_errors=True)
+                self._cancel_requested_for.discard(gen_id)
+                self._active_generation_id = None
+                self.vram.set_owner("idle")
 
     def _select_keyframe_engine(
         self,
@@ -781,6 +1310,59 @@ class KronosOrchestrator:
             if lineage["combined_scene_prompt"]:
                 source_scene_prompt = str(lineage["combined_scene_prompt"])
             input_is_video = input_asset.get("asset_type") == "video"
+
+        # ── Fast Autonomous Video Post-Edit Shortcut (V3.7 — zero Wan 2.2 re-render) ──
+        post_edit_target: dict[str, Any] | None = None
+        post_edit_target_path: Path | None = None
+        post_edit_origin_gen: dict[str, Any] | None = origin_gen
+        post_edit_scene_prompt: str | None = source_scene_prompt
+        if input_is_video and input_asset is not None and input_image_path is not None:
+            post_edit_target = input_asset
+            post_edit_target_path = input_image_path
+        elif input_asset is None and mask_asset_id is None:
+            latest_out = self.repo.get_latest_chat_output_asset(chat_id)
+            if latest_out and latest_out.get("asset_type") == "video":
+                cand_path = self.resolve_asset_path(latest_out)
+                if cand_path.exists():
+                    post_edit_target = latest_out
+                    post_edit_target_path = cand_path
+            else:
+                # Even if an image came after a video, allow explicit audio/subtitle/video post-edits
+                low_prompt = f" {user_prompt.lower()} "
+                if any(
+                    tok in low_prompt
+                    for tok in ("video", "clip", "audio", "sonido", "voz", "música", "musica", "subtítulo", "subtitulo")
+                ):
+                    latest_vid = self.repo.get_latest_chat_video_asset(chat_id)
+                    if latest_vid:
+                        cand_path = self.resolve_asset_path(latest_vid)
+                        if cand_path.exists():
+                            post_edit_target = latest_vid
+                            post_edit_target_path = cand_path
+            if post_edit_target is not None:
+                pe_lineage = self.repo.get_asset_scene_lineage(str(post_edit_target["id"]))
+                post_edit_origin_gen = pe_lineage["origin_generation"]
+                if pe_lineage["combined_scene_prompt"]:
+                    post_edit_scene_prompt = str(pe_lineage["combined_scene_prompt"])
+
+        if post_edit_target is not None and post_edit_target_path is not None:
+            post_edit_intent = detect_video_post_edit_intent(
+                user_prompt,
+                has_video_context=True,
+            )
+            if post_edit_intent.is_post_edit:
+                return await self._run_fast_video_post_edit(
+                    chat=chat,
+                    user_prompt=user_prompt,
+                    target_asset=post_edit_target,
+                    target_video_path=post_edit_target_path,
+                    origin_gen=post_edit_origin_gen,
+                    source_scene_prompt=post_edit_scene_prompt,
+                    post_edit=post_edit_intent,
+                    brain_provider=brain_provider,
+                    brain_model=brain_model,
+                    progress_callback=progress_callback,
+                )
 
         effective_overrides: dict[str, Any] = dict(param_overrides or {})
         auto_route_reason = ""
@@ -1814,6 +2396,8 @@ class KronosOrchestrator:
                         director_params["audio_has_foley"] = bool(audio_mix_info.get("has_foley"))
                         if audio_mix_info.get("speakers"):
                             director_params["audio_speakers"] = audio_mix_info["speakers"]
+                        if audio_mix_info.get("dialogue_timeline"):
+                            director_params["audio_dialogue_lines"] = audio_mix_info["dialogue_timeline"]
                         director_params["audio_lufs"] = audio_mix_info.get("target_lufs", -14.0)
                         if audio_mix_info.get("lipsync_applied"):
                             director_params["audio_lipsync"] = True
@@ -2258,7 +2842,7 @@ class KronosOrchestrator:
                         gen_id=gen_id,
                         video_path=exec_result.output_path,
                         duration_s=(exec_result.duration_ms_media or 3000) / 1000.0,
-                        user_prompt=plan.interpreted_spanish or user_prompt,
+                        user_prompt=user_prompt,
                         scene_context=plan.scene_context or plan.positive_prompt,
                         llm_client=llm_client,
                         provider=provider,
@@ -2273,7 +2857,7 @@ class KronosOrchestrator:
                         single_upscale_info = await self._apply_autonomous_video_upscale(
                             gen_id=gen_id,
                             video_path=exec_result.output_path,
-                            user_prompt=plan.interpreted_spanish or user_prompt,
+                            user_prompt=user_prompt,
                             width=exec_result.width,
                             height=exec_result.height,
                             preserve_audio=bool(single_audio_info.get("mixed")),
@@ -2423,6 +3007,8 @@ class KronosOrchestrator:
                         final_params["audio_has_foley"] = bool(single_audio_info.get("has_foley"))
                         if single_audio_info.get("speakers"):
                             final_params["audio_speakers"] = single_audio_info["speakers"]
+                        if single_audio_info.get("dialogue_timeline"):
+                            final_params["audio_dialogue_lines"] = single_audio_info["dialogue_timeline"]
                         final_params["audio_lufs"] = single_audio_info.get("target_lufs", -14.0)
                         if single_audio_info.get("lipsync_applied"):
                             final_params["audio_lipsync"] = True

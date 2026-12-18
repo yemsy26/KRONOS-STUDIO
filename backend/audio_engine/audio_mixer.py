@@ -265,11 +265,23 @@ def mix_audio_into_video(
     else:
         final_out = dest
 
+    dialogue_timeline = [
+        {
+            "speaker_id": ln.speaker_id,
+            "text": ln.text,
+            "start_s": round(start_s, 3),
+            "end_s": round(min(video_dur_s, start_s + max(0.2, ln.duration_s)), 3),
+            "on_camera": bool(ln.on_camera),
+        }
+        for ln, start_s in placed_lines
+    ]
+
     return {
         "mixed": True,
         "has_dialogue": bool(placed_lines),
         "has_foley": has_foley,
         "dialogue_count": len(placed_lines),
+        "dialogue_timeline": dialogue_timeline,
         "speakers": sorted({ln.speaker_id for ln, _ in placed_lines}),
         "target_lufs": target_lufs,
         "output_path": final_out,

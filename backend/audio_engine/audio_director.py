@@ -31,6 +31,7 @@ DIALOGUE_INTENT_CUES: tuple[str, ...] = (
     "habla ",
     "hablan ",
     "narrado",
+    "narrando",
     "narrador",
     "narradora",
     "narración",
@@ -72,6 +73,7 @@ OFF_CAMERA_NARRATION_CUES: tuple[str, ...] = (
     "voiceover",
     "voice over",
     "narrado",
+    "narrando",
     "narrador",
     "narradora",
     "narración",
@@ -359,7 +361,7 @@ async def plan_audio_script(
     )
     user_msg = (
         f"User request: {user_prompt}\n"
-        f"Visual scene context: {scene_context[:450]}\n"
+        f"Visual scene context: {scene_context[:900]}\n"
         f"Exact video duration: {dur}s{shots_summary}"
     )
 
