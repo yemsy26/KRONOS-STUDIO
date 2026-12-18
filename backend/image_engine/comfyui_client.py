@@ -9,6 +9,7 @@ import json
 import logging
 import mimetypes
 import os
+import shutil
 import subprocess
 import time
 import uuid
@@ -494,6 +495,139 @@ class ComfyUIClient(BaseMediaEngine):
                 "rife_ckpt": "rife49.pth",
             }
 
+    async def get_audio_capabilities(self) -> dict[str, Any]:
+        """Query live ComfyUI `/object_info` for ComfyUI-MMAudio + fp16 weights availability."""
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                sampler_resp = await client.get(f"{self.base_url}/object_info/MMAudioSampler")
+                loader_resp = await client.get(f"{self.base_url}/object_info/MMAudioModelLoader")
+            if sampler_resp.status_code != 200 or loader_resp.status_code != 200:
+                return {"available": False, "models": []}
+            sampler_data = sampler_resp.json()
+            loader_data = loader_resp.json()
+            has_sampler = "MMAudioSampler" in sampler_data
+            raw_models = (
+                loader_data.get("MMAudioModelLoader", {})
+                .get("input", {})
+                .get("required", {})
+                .get("mmaudio_model", [[]])
+            )
+            models = list(raw_models[0]) if raw_models and isinstance(raw_models[0], list) else []
+            required_files = {
+                "mmaudio_large_44k_v2_fp16.safetensors",
+                "mmaudio_vae_44k_fp16.safetensors",
+                "mmaudio_synchformer_fp16.safetensors",
+                "apple_DFN5B-CLIP-ViT-H-14-384_fp16.safetensors",
+            }
+            ready = has_sampler and required_files.issubset(set(models))
+            return {"available": ready, "has_sampler": has_sampler, "models": models}
+        except (httpx.HTTPError, ValueError, KeyError, IndexError):
+            return {"available": False, "models": []}
+
+    async def generate_video_foley(
+        self,
+        *,
+        video_path: Path,
+        duration_s: float,
+        prompt: str,
+        negative_prompt: str,
+        output_path: Path,
+        seed: int = 42,
+        chunk_max_s: float = 9.0,
+    ) -> Path | None:
+        """Synthesize video-synchronized 44.1 kHz Foley/SFX via ComfyUI-MMAudio (auto-chunking long videos)."""
+        caps = await self.get_audio_capabilities()
+        if not caps.get("available"):
+            return None
+
+        total_dur = max(1.0, float(duration_s))
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        async def _run_chunk(start_s: float, dur_s: float, dest: Path, chunk_idx: int) -> Path:
+            wf = self.workflow_builder.build_mmaudio_foley(
+                video_path=video_path,
+                duration_s=dur_s,
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                seed=seed + chunk_idx,
+                start_time_s=start_s,
+                filename_prefix=f"kronos_foley_{uuid.uuid4().hex[:8]}",
+            )
+            client_id = uuid.uuid4().hex
+            ws_url = f"{self.ws_base_url}/ws?clientId={client_id}"
+            async with websockets.connect(ws_url, ping_interval=20, ping_timeout=60, max_size=None) as ws:
+                prompt_id = await self._submit_prompt(wf, client_id)
+                while True:
+                    raw_msg = await asyncio.wait_for(ws.recv(), timeout=180.0)
+                    if isinstance(raw_msg, bytes):
+                        continue
+                    msg = json.loads(raw_msg)
+                    mtype = msg.get("type")
+                    mdata = msg.get("data") or {}
+                    if mtype == "execution_error" and mdata.get("prompt_id") == prompt_id:
+                        raise MediaEngineError(
+                            f"MMAudio ComfyUI error: {mdata.get('exception_message') or mdata}"
+                        )
+                    if mtype == "executing" and mdata.get("prompt_id") == prompt_id and mdata.get("node") is None:
+                        break
+            audio_bytes, _mime, _fname = await self._download_generated_media(
+                prompt_id, modality="audio"
+            )
+            dest.write_bytes(audio_bytes)
+            return dest
+
+        if total_dur <= chunk_max_s + 0.5:
+            return await _run_chunk(0.0, total_dur, output_path, 0)
+
+        # Chunk long videos (>9.5s) into <=9s windows to stay comfortably inside 8 GB VRAM, then concat
+        chunk_paths: list[Path] = []
+        cursor = 0.0
+        idx = 0
+        try:
+            while cursor < total_dur - 0.25:
+                seg_dur = min(chunk_max_s, total_dur - cursor)
+                if seg_dur < 1.0:
+                    break
+                c_path = output_path.with_name(f"{output_path.stem}_c{idx:02d}.flac")
+                await _run_chunk(cursor, seg_dur, c_path, idx)
+                chunk_paths.append(c_path)
+                cursor += seg_dur
+                idx += 1
+
+            if not chunk_paths:
+                return None
+            if len(chunk_paths) == 1:
+                chunk_paths[0].replace(output_path)
+                return output_path
+
+            ffmpeg_exe = shutil.which("ffmpeg")
+            if not ffmpeg_exe:
+                chunk_paths[0].replace(output_path)
+                return output_path
+            concat_cmd: list[str] = [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-y"]
+            for cp in chunk_paths:
+                concat_cmd.extend(["-i", str(cp)])
+            streams = "".join(f"[{i}:a]" for i in range(len(chunk_paths)))
+            concat_cmd.extend(
+                [
+                    "-filter_complex",
+                    f"{streams}concat=n={len(chunk_paths)}:v=0:a=1[aout]",
+                    "-map",
+                    "[aout]",
+                    str(output_path),
+                ]
+            )
+            proc = await asyncio.to_thread(
+                subprocess.run, concat_cmd, capture_output=True, text=True, timeout=60.0, check=False
+            )
+            if proc.returncode != 0 or not output_path.exists():
+                return None
+            return output_path
+        finally:
+            for cp in chunk_paths:
+                if cp != output_path:
+                    cp.unlink(missing_ok=True)
+
     @staticmethod
     def _step_label_prefix(
         node_id: str,
@@ -957,9 +1091,9 @@ class ComfyUIClient(BaseMediaEngine):
             outputs = history_entry.get("outputs") or {}
             candidates: list[dict[str, Any]] = []
             search_keys = (
-                ("gifs", "videos", "images")
-                if modality == "video"
-                else ("images", "gifs", "videos")
+                ("audio", "audios", "files")
+                if modality == "audio"
+                else (("gifs", "videos", "images") if modality == "video" else ("images", "gifs", "videos"))
             )
             for node_out in outputs.values():
                 if not isinstance(node_out, dict):
@@ -975,6 +1109,18 @@ class ComfyUIClient(BaseMediaEngine):
             if modality == "video":
                 # Prefer encoded MP4/WebM/WebP over incidental PNG previews
                 for ext_pref in (".mp4", ".webm", ".webp", ".mov"):
+                    target_media = next(
+                        (
+                            c
+                            for c in candidates
+                            if str(c.get("filename", "")).lower().endswith(ext_pref)
+                        ),
+                        None,
+                    )
+                    if target_media is not None:
+                        break
+            elif modality == "audio":
+                for ext_pref in (".flac", ".wav", ".mp3", ".ogg"):
                     target_media = next(
                         (
                             c
@@ -1001,7 +1147,11 @@ class ComfyUIClient(BaseMediaEngine):
             }
             view_resp = await client.get(f"{self.base_url}/view", params=params)
             view_resp.raise_for_status()
-            default_mime = "video/mp4" if modality == "video" else "image/png"
+            default_mime = (
+                "audio/flac"
+                if modality == "audio"
+                else ("video/mp4" if modality == "video" else "image/png")
+            )
             mime_type = (
                 view_resp.headers.get("content-type", default_mime).split(";")[0].strip()
                 or default_mime

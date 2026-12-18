@@ -17,6 +17,13 @@ from typing import Any, Literal
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
+from backend.audio_engine import (
+    LocalTTSClient,
+    SynthesizedLine,
+    detect_audio_intent,
+    mix_audio_into_video,
+    plan_audio_script,
+)
 from backend.config import Settings, get_settings
 from backend.core.profiles import (
     VIDEO_I2V_CFG,
@@ -169,6 +176,7 @@ class KronosOrchestrator:
         ollama_client: BaseLLMClient | None = None,
         prompt_translator: PromptTranslator | None = None,
         image_engine: BaseMediaEngine | None = None,
+        tts_client: LocalTTSClient | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.repo = repository
@@ -177,6 +185,7 @@ class KronosOrchestrator:
         self.ollama: BaseLLMClient = ollama_client or OllamaClient(self.settings)
         self.translator = prompt_translator or PromptTranslator()
         self.image_engine: BaseMediaEngine = image_engine or ComfyUIClient(self.settings)
+        self.tts_client: LocalTTSClient = tts_client or LocalTTSClient(self.settings)
 
         self._active_generation_id: str | None = None
         self._cancel_requested_for: set[str] = set()
@@ -251,6 +260,197 @@ class KronosOrchestrator:
     def _check_cancelled(self, generation_id: str) -> None:
         if generation_id in self._cancel_requested_for:
             raise MediaGenerationCancelledError(f"Generation {generation_id} cancelled by user.")
+
+    async def _apply_autonomous_video_audio(
+        self,
+        *,
+        gen_id: str,
+        video_path: Path,
+        duration_s: float,
+        user_prompt: str,
+        scene_context: str,
+        llm_client: BaseLLMClient,
+        provider: Literal["lmstudio", "ollama"],
+        model_id: str,
+        shot_actions: list[str] | None = None,
+        begin_stage: Any,
+        end_stage: Any,
+    ) -> dict[str, Any]:
+        """Autonomously add realistic multi-voice Spanish speech + synchronized Foley (-14 LUFS) to a video.
+
+        Strictly enforces VRAM isolation (`ComfyUI free -> LLM script -> unload -> TTS subprocess ->
+        MMAudio -> ComfyUI free -> FFmpeg lossless video copy mix`). Safe no-op on tiny mock files or
+        when audio engines are unavailable.
+        """
+        if not video_path.exists() or video_path.stat().st_size < 2048:
+            return {"mixed": False}
+
+        audio_intent = detect_audio_intent(user_prompt)
+        if not audio_intent.enabled:
+            return {"mixed": False, "muted_by_user": True}
+
+        tts_caps = self.tts_client.detect_capabilities()
+        can_tts = bool(audio_intent.wants_dialogue and tts_caps.get("available"))
+        can_foley = False
+        foley_gen_fn = getattr(self.image_engine, "generate_video_foley", None)
+        foley_caps_fn = getattr(self.image_engine, "get_audio_capabilities", None)
+        if audio_intent.wants_foley and callable(foley_gen_fn):
+            if callable(foley_caps_fn):
+                caps = await foley_caps_fn()
+                can_foley = bool(caps.get("available"))
+            else:
+                can_foley = True
+
+        if not can_tts and not can_foley:
+            return {"mixed": False, "audio_engines_ready": False}
+
+        audio_tmp = self.settings.temp_dir / f"audio_{gen_id[:10]}"
+        audio_tmp.mkdir(parents=True, exist_ok=True)
+        try:
+            # 1. Free ComfyUI before planning audio script with LLM
+            await self.vram.release_comfyui(free_memory=True)
+            await self.vram.prepare_for_llm(provider)
+            st_ap = await begin_stage(
+                "audio_plan",
+                f"Diseñando audio autónomo ({audio_intent.reason})...",
+            )
+            try:
+                script = await plan_audio_script(
+                    client=llm_client,
+                    model_id=model_id,
+                    user_prompt=user_prompt,
+                    scene_context=scene_context,
+                    duration_s=duration_s,
+                    wants_dialogue=can_tts,
+                    wants_music=audio_intent.wants_music,
+                    shot_actions=shot_actions,
+                    context_length=self.settings.lmstudio_context_length,
+                )
+            finally:
+                await llm_client.unload_all()
+            await end_stage(
+                st_ap,
+                "audio_plan",
+                (
+                    f"Guión de audio listo ({len(script.cast)} voces, {len(script.dialogue_lines)} líneas + Foley)."
+                    if script.dialogue_lines
+                    else "Diseño de sonido ambiente y Foley listo."
+                ),
+                details={
+                    "foley_prompt": script.foley_prompt,
+                    "cast_count": len(script.cast),
+                    "dialogue_count": len(script.dialogue_lines),
+                },
+            )
+
+            # 2. Multi-voice realistic Spanish TTS in isolated GPU subprocess (0 VRAM leak on exit)
+            synth_lines: list[SynthesizedLine] = []
+            if can_tts and script.dialogue_lines:
+                self._check_cancelled(gen_id)
+                st_tts = await begin_stage(
+                    "audio_tts",
+                    f"Sintetizando {len(script.dialogue_lines)} líneas con {len(script.cast)} voces realistas (Qwen3-TTS)...",
+                )
+                try:
+                    synth_lines = await self.tts_client.synthesize_script(
+                        script=script,
+                        output_dir=audio_tmp / "voices",
+                    )
+                    await end_stage(
+                        st_tts,
+                        "audio_tts",
+                        f"Voces sintetizadas ({len(synth_lines)} pistas realistas).",
+                        details={
+                            "dialogue_count": len(synth_lines),
+                            "speakers": [c.speaker_id for c in script.cast],
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    await end_stage(
+                        st_tts,
+                        "audio_tts",
+                        f"TTS omitido de forma segura: {exc}",
+                        status="skipped",
+                    )
+                    synth_lines = []
+
+            # 3. Synchronized Video-to-Audio Foley/Ambience via ComfyUI-MMAudio
+            foley_path: Path | None = None
+            if can_foley and callable(foley_gen_fn):
+                self._check_cancelled(gen_id)
+                st_fol = await begin_stage(
+                    "audio_foley",
+                    "Generando sonido ambiente y Foley sincronizado al video (MMAudio 44.1 kHz)...",
+                )
+                try:
+                    await self.vram.prepare_for_comfyui(enforce_thresholds=True)
+                    foley_path = await foley_gen_fn(
+                        video_path=video_path,
+                        duration_s=duration_s,
+                        prompt=script.foley_prompt,
+                        negative_prompt=script.foley_negative,
+                        output_path=audio_tmp / "foley.flac",
+                        seed=secrets.randbelow(9_007_199_254) + 1,
+                    )
+                    await self.vram.release_comfyui(free_memory=True)
+                    await end_stage(
+                        st_fol,
+                        "audio_foley",
+                        "Pista Foley sincronizada generada (44.1 kHz)." if foley_path else "Foley omitido.",
+                        details={"foley_prompt": script.foley_prompt},
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    await self.vram.release_comfyui(free_memory=True)
+                    await end_stage(
+                        st_fol,
+                        "audio_foley",
+                        f"Foley omitido de forma segura: {exc}",
+                        status="skipped",
+                    )
+                    foley_path = None
+
+            if not synth_lines and foley_path is None:
+                return {"mixed": False}
+
+            # 4. Broadcast -14 LUFS mix + automatic sidechain ducking + lossless video copy mux
+            st_mix = await begin_stage(
+                "audio_mix",
+                "Mezclando audio con ducking automático y normalización -14 LUFS...",
+            )
+            mix_info = await asyncio.to_thread(
+                mix_audio_into_video,
+                video_path=video_path,
+                dialogue_lines=synth_lines,
+                foley_path=foley_path,
+                target_lufs=-14.0,
+            )
+            mix_info["foley_prompt"] = script.foley_prompt
+            await end_stage(
+                st_mix,
+                "audio_mix",
+                (
+                    f"Audio masterizado a -14 LUFS ({mix_info.get('dialogue_count', 0)} voces + Foley)."
+                    if mix_info.get("has_dialogue") and mix_info.get("has_foley")
+                    else (
+                        f"Voces realistas integradas a -14 LUFS ({mix_info.get('dialogue_count', 0)} líneas)."
+                        if mix_info.get("has_dialogue")
+                        else "Sonido ambiente/Foley integrado a -14 LUFS."
+                    )
+                ),
+                details={
+                    "has_dialogue": mix_info.get("has_dialogue", False),
+                    "has_foley": mix_info.get("has_foley", False),
+                    "speakers": mix_info.get("speakers", []),
+                    "target_lufs": -14.0,
+                },
+            )
+            return mix_info
+        except MediaGenerationCancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            return {"mixed": False, "error": str(exc)}
+        finally:
+            shutil.rmtree(audio_tmp, ignore_errors=True)
 
     def _select_keyframe_engine(
         self,
@@ -1259,8 +1459,6 @@ class KronosOrchestrator:
                             trim_tail_frames=2,
                         )
                         cine_ok = await asyncio.to_thread(apply_cinematic_video_finish, final_mp4)
-                        final_bytes = final_mp4.read_bytes()
-                        final_sha = hashlib.sha256(final_bytes).hexdigest()
                         out_w = int(stitch_info.get("width") or target_w)
                         out_h = int(stitch_info.get("height") or target_h)
                         out_fps = int(stitch_info.get("fps") or last_shot_fps or base_fps)
@@ -1283,6 +1481,22 @@ class KronosOrchestrator:
                         )
                     finally:
                         shutil.rmtree(director_tmp, ignore_errors=True)
+
+                    audio_mix_info = await self._apply_autonomous_video_audio(
+                        gen_id=gen_id,
+                        video_path=final_mp4,
+                        duration_s=out_dur_ms / 1000.0,
+                        user_prompt=user_prompt,
+                        scene_context=storyboard.scene_bible,
+                        llm_client=llm_client,
+                        provider=provider,
+                        model_id=model_id,
+                        shot_actions=[s.action_es for s in storyboard.shots],
+                        begin_stage=begin_stage,
+                        end_stage=end_stage,
+                    )
+                    final_bytes = final_mp4.read_bytes()
+                    final_sha = hashlib.sha256(final_bytes).hexdigest()
 
                     total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
                     output_asset = self.repo.create_asset(
@@ -1332,6 +1546,13 @@ class KronosOrchestrator:
                             "shots": shot_reports,
                         },
                     }
+                    if audio_mix_info.get("mixed"):
+                        director_params["audio_mixed"] = True
+                        director_params["audio_has_dialogue"] = bool(audio_mix_info.get("has_dialogue"))
+                        director_params["audio_has_foley"] = bool(audio_mix_info.get("has_foley"))
+                        if audio_mix_info.get("speakers"):
+                            director_params["audio_speakers"] = audio_mix_info["speakers"]
+                        director_params["audio_lufs"] = audio_mix_info.get("target_lufs", -14.0)
                     if auto_keyframe_t2v and keyframe_asset is not None:
                         director_params["auto_keyframe_t2v"] = True
                         director_params["keyframe_asset_id"] = keyframe_asset["id"]
@@ -1757,6 +1978,26 @@ class KronosOrchestrator:
                             exec_result.size_bytes = len(finished_bytes)
                             exec_result.sha256 = hashlib.sha256(finished_bytes).hexdigest()
 
+                single_audio_info: dict[str, Any] = {}
+                if is_video and exec_result.output_path.exists():
+                    single_audio_info = await self._apply_autonomous_video_audio(
+                        gen_id=gen_id,
+                        video_path=exec_result.output_path,
+                        duration_s=(exec_result.duration_ms_media or 3000) / 1000.0,
+                        user_prompt=plan.interpreted_spanish or user_prompt,
+                        scene_context=plan.scene_context or plan.positive_prompt,
+                        llm_client=llm_client,
+                        provider=provider,
+                        model_id=model_id,
+                        begin_stage=begin_stage,
+                        end_stage=end_stage,
+                    )
+                    if single_audio_info.get("mixed"):
+                        comfy_already_released = True
+                        muxed_bytes = exec_result.output_path.read_bytes()
+                        exec_result.size_bytes = len(muxed_bytes)
+                        exec_result.sha256 = hashlib.sha256(muxed_bytes).hexdigest()
+
                 output_asset = self.repo.create_asset(
                     chat_id=chat_id,
                     role="output",
@@ -1876,6 +2117,13 @@ class KronosOrchestrator:
                     )
                     if cinematic_finish_applied:
                         final_params["cinematic_finish"] = True
+                    if single_audio_info.get("mixed"):
+                        final_params["audio_mixed"] = True
+                        final_params["audio_has_dialogue"] = bool(single_audio_info.get("has_dialogue"))
+                        final_params["audio_has_foley"] = bool(single_audio_info.get("has_foley"))
+                        if single_audio_info.get("speakers"):
+                            final_params["audio_speakers"] = single_audio_info["speakers"]
+                        final_params["audio_lufs"] = single_audio_info.get("target_lufs", -14.0)
                     if qc_metrics.analyzed:
                         final_params["qc_motion_score"] = qc_metrics.motion_score
                         final_params["qc_color_drift"] = qc_metrics.color_drift

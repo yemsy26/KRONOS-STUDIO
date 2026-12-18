@@ -1,0 +1,297 @@
+"""Autonomous audio director: detects voice/Foley intent and casts realistic multi-voice scripts."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from backend.llm.base import BaseLLMClient, ChatMessageInput, LLMError
+from backend.llm.prompt_translator import extract_json_object
+
+MUTE_AUDIO_CUES: tuple[str, ...] = (
+    "sin audio",
+    "sin sonido",
+    "mudo",
+    "en silencio",
+    "silencioso",
+    "no audio",
+    "muted",
+    "silent video",
+    "without sound",
+)
+DIALOGUE_INTENT_CUES: tuple[str, ...] = (
+    "diciendo",
+    "dice ",
+    "dicen ",
+    "diga ",
+    "digan ",
+    "hablando",
+    "habla ",
+    "hablan ",
+    "narrado",
+    "narrador",
+    "narradora",
+    "narración",
+    "narracion",
+    "voz en off",
+    "con voz",
+    "con voces",
+    "dos voces",
+    "múltiples voces",
+    "multiples voces",
+    "varias voces",
+    "diálogo",
+    "dialogo",
+    "conversación",
+    "conversacion",
+    "conversan",
+    "conversando",
+    "charlan",
+    "susurra",
+    "susurrando",
+    "grita",
+    "gritando",
+    "exclama",
+    "cuenta una historia",
+    "contando",
+    "explicando",
+    "anuncio",
+    "comercial",
+    "spot ",
+    "voiceover",
+    "narrator",
+    "dialogue",
+    "speaking",
+    "saying",
+    "talking",
+)
+MUSIC_INTENT_CUES: tuple[str, ...] = (
+    "música",
+    "musica",
+    "banda sonora",
+    "canción",
+    "cancion",
+    "melodía",
+    "melodia",
+    "instrumental",
+    "orquesta",
+    "guitarra tocando",
+    "piano tocando",
+    "soundtrack",
+    "music",
+    "score",
+)
+_QUOTED_SPEECH_RE = re.compile(r'(?:"[^"]{4,}"|«[^»]{4,}»|“[^”]{4,}”)')
+
+
+class AudioIntent(BaseModel):
+    """Autonomous decision on whether a video needs ambient Foley and/or multi-voice speech."""
+
+    enabled: bool = True
+    wants_foley: bool = True
+    wants_dialogue: bool = False
+    wants_music: bool = False
+    reason: str = ""
+
+
+class VoiceCharacter(BaseModel):
+    """Acoustic casting specification for one distinct realistic speaker."""
+
+    speaker_id: str = Field(min_length=1, max_length=40)
+    voice_description: str = Field(min_length=10, max_length=320)
+    language: str = "Spanish"
+
+
+class DialogueLine(BaseModel):
+    """Timed spoken dialogue or narration line assigned to a cast speaker."""
+
+    speaker_id: str = Field(min_length=1, max_length=40)
+    text: str = Field(min_length=2, max_length=420)
+    start_s: float = Field(default=0.2, ge=0.0)
+    emotion: str = "natural"
+
+
+class AudioScript(BaseModel):
+    """Complete audio direction for a video clip or multi-shot sequence."""
+
+    foley_prompt: str = ""
+    foley_negative: str = "music, background music, BGM, singing, distorted noise"
+    cast: list[VoiceCharacter] = Field(default_factory=list)
+    dialogue_lines: list[DialogueLine] = Field(default_factory=list)
+
+
+def detect_audio_intent(user_prompt: str) -> AudioIntent:
+    """Autonomously classify whether a video prompt wants Foley ambience, multi-voice dialogue, or mute."""
+    raw = (user_prompt or "").strip()
+    if not raw:
+        return AudioIntent(enabled=True, wants_foley=True, wants_dialogue=False, reason="Foley ambiental")
+    low = f" {raw.lower()} "
+
+    if any(cue in low for cue in MUTE_AUDIO_CUES):
+        return AudioIntent(
+            enabled=False,
+            wants_foley=False,
+            wants_dialogue=False,
+            wants_music=False,
+            reason="Silencio pedido explícitamente",
+        )
+
+    wants_dialogue = any(cue in low for cue in DIALOGUE_INTENT_CUES) or bool(
+        _QUOTED_SPEECH_RE.search(raw)
+    )
+    wants_music = any(cue in low for cue in MUSIC_INTENT_CUES)
+    reason = (
+        "Voces realistas + Foley sincronizado"
+        if wants_dialogue
+        else ("Foley ambiental + música" if wants_music else "Foley ambiental sincronizado")
+    )
+    return AudioIntent(
+        enabled=True,
+        wants_foley=True,
+        wants_dialogue=wants_dialogue,
+        wants_music=wants_music,
+        reason=reason,
+    )
+
+
+def _default_foley_negative(*, wants_dialogue: bool, wants_music: bool) -> str:
+    parts = ["distorted noise", "harsh static", "clipping"]
+    if not wants_music:
+        parts.extend(("music", "background music", "BGM", "singing"))
+    if wants_dialogue:
+        parts.extend(("human speech", "talking", "voices", "chatter"))
+    return ", ".join(parts)
+
+
+async def plan_audio_script(
+    *,
+    client: BaseLLMClient,
+    model_id: str,
+    user_prompt: str,
+    scene_context: str,
+    duration_s: float,
+    wants_dialogue: bool,
+    wants_music: bool = False,
+    shot_actions: list[str] | None = None,
+    context_length: int | None = None,
+) -> AudioScript:
+    """Plan realistic Foley soundscape and (when requested) timed multi-voice Spanish dialogue."""
+    dur = max(2.0, round(float(duration_s), 1))
+    default_neg = _default_foley_negative(wants_dialogue=wants_dialogue, wants_music=wants_music)
+
+    # Fast deterministic path for short ambient-only clips without dialogue if LLM fails or as baseline
+    max_words_total = max(6, int(dur * 2.2))
+    shots_summary = (
+        "\nSHOT TIMELINE:\n" + "\n".join(f"- Shot {i + 1}: {act}" for i, act in enumerate(shot_actions))
+        if shot_actions
+        else ""
+    )
+
+    dialogue_rules = (
+        f"- DIALOGUE & MULTI-VOICE CASTING REQUIRED (total clip duration = {dur}s, max ~{max_words_total} spoken words total):\n"
+        "  * Create distinct characters in `cast` (e.g. `narrador`, `guerrera`, `anciano`) whenever multiple speakers or narration apply.\n"
+        "  * For each character's `voice_description`, write a rich natural English acoustic description "
+        "(age, gender, vocal timbre, pitch, neutral Latin American Spanish or Spain Spanish accent, natural human breathing and pacing — NEVER robotic).\n"
+        "  * Write natural, emotionally authentic `dialogue_lines` in Spanish (matching the user's language) with realistic `start_s` timestamps strictly inside `[0.1, duration - 0.8]`.\n"
+        "  * Preserve any exact quoted lines the user wrote.\n"
+        if wants_dialogue
+        else "- NO SPOKEN DIALOGUE requested: set `cast` to `[]` and `dialogue_lines` to `[]`.\n"
+    )
+    music_rule = (
+        "- User requested musical score: include atmospheric instrumentation in `foley_prompt` alongside ambient sounds.\n"
+        if wants_music
+        else "- NO music: describe ONLY realistic physical Foley & environment sounds in `foley_prompt` (wind, rain, footsteps, fabric rustle, fire crackle, wings flapping, metallic clinks).\n"
+    )
+
+    sys_prompt = (
+        "You are the Lead Cinema Sound Designer & Voice Casting Director inside KRONOS STUDIO.\n"
+        f"Plan synchronized sound design for a {dur}s video clip.\n"
+        f"{dialogue_rules}"
+        f"{music_rule}"
+        "- `foley_prompt` MUST be 10-30 words in concise ENGLISH describing concrete diegetic sounds matching the scene.\n"
+        "- Return ONLY ONE strict JSON object with NO markdown fences:\n"
+        '{"foley_prompt":"<concise English diegetic SFX & ambience>",'
+        '"cast":[{"speaker_id":"narrador","voice_description":"<rich English voice timbre/age/pacing description>","language":"Spanish"}],'
+        '"dialogue_lines":[{"speaker_id":"narrador","text":"<natural Spanish spoken line>","start_s":0.2,"emotion":"calm"}]}'
+    )
+    user_msg = (
+        f"User request: {user_prompt}\n"
+        f"Visual scene context: {scene_context[:450]}\n"
+        f"Exact video duration: {dur}s{shots_summary}"
+    )
+
+    try:
+        resp = await client.chat(
+            model_id=model_id,
+            messages=[
+                ChatMessageInput(role="system", content=sys_prompt),
+                ChatMessageInput(role="user", content=user_msg),
+            ],
+            temperature=0.3,
+            max_tokens=900,
+            context_length=context_length or 4096,
+            json_mode=(client.provider == "ollama"),
+        )
+        raw: dict[str, Any] = extract_json_object(resp.content)
+    except (LLMError, ValueError, OSError, TimeoutError):
+        raw = {}
+
+    foley_prompt = str(raw.get("foley_prompt") or "").strip()[:280]
+    if len(foley_prompt) < 6:
+        foley_prompt = (
+            "realistic natural environmental ambience and subtle physical movement foley matching the scene"
+        )
+
+    cast: list[VoiceCharacter] = []
+    dialogue_lines: list[DialogueLine] = []
+    if wants_dialogue:
+        cast_ids: set[str] = set()
+        for item in raw.get("cast") or []:
+            if not isinstance(item, dict):
+                continue
+            sid = re.sub(r"[^a-zA-Z0-9_-]", "_", str(item.get("speaker_id") or "").strip().lower())[:36]
+            vdesc = str(item.get("voice_description") or "").strip()
+            lang = str(item.get("language") or "Spanish").strip() or "Spanish"
+            if sid and len(vdesc) >= 10 and sid not in cast_ids:
+                cast_ids.add(sid)
+                cast.append(VoiceCharacter(speaker_id=sid, voice_description=vdesc[:320], language=lang))
+
+        for item in raw.get("dialogue_lines") or []:
+            if not isinstance(item, dict):
+                continue
+            sid = re.sub(r"[^a-zA-Z0-9_-]", "_", str(item.get("speaker_id") or "").strip().lower())[:36]
+            txt = str(item.get("text") or "").strip()
+            if not txt or len(txt) < 2:
+                continue
+            if not sid:
+                sid = cast[0].speaker_id if cast else "narrador"
+            if sid not in cast_ids:
+                cast_ids.add(sid)
+                cast.append(
+                    VoiceCharacter(
+                        speaker_id=sid,
+                        voice_description=(
+                            "Warm natural adult Spanish speaker in their 30s, realistic cinematic delivery, "
+                            "clear articulation and organic breathing pauses."
+                        ),
+                        language="Spanish",
+                    )
+                )
+            try:
+                start_s = max(0.0, min(max(0.0, dur - 0.5), float(item.get("start_s", 0.2))))
+            except (TypeError, ValueError):
+                start_s = 0.2
+            emotion = str(item.get("emotion") or "natural").strip()[:40]
+            dialogue_lines.append(
+                DialogueLine(speaker_id=sid, text=txt[:400], start_s=round(start_s, 2), emotion=emotion)
+            )
+        dialogue_lines.sort(key=lambda ln: ln.start_s)
+
+    return AudioScript(
+        foley_prompt=foley_prompt,
+        foley_negative=default_neg,
+        cast=cast,
+        dialogue_lines=dialogue_lines,
+    )

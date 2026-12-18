@@ -1161,6 +1161,92 @@ class FluxKontextWorkflowBuilder:
 
         wf[save_node_id]["inputs"]["images"] = final_image_ref
 
+    def build_mmaudio_foley(
+        self,
+        *,
+        video_path: Path,
+        duration_s: float,
+        prompt: str,
+        negative_prompt: str = "music, background music, BGM, singing, distorted noise",
+        seed: int = 42,
+        start_time_s: float = 0.0,
+        steps: int = 25,
+        cfg: float = 4.5,
+        filename_prefix: str = "kronos_foley",
+    ) -> dict[str, Any]:
+        """Build a 44.1 kHz fp16 ComfyUI-MMAudio video-synchronized Foley/SFX graph for 8 GB VRAM."""
+        dur = max(1.0, min(10.0, round(float(duration_s), 2)))
+        frame_cap = max(25, round(dur * 25.0) + 4)
+        wf: dict[str, Any] = {
+            "1": {
+                "class_type": "VHS_LoadVideoFFmpegPath",
+                "inputs": {
+                    "video": str(Path(video_path).resolve()),
+                    "force_rate": 25,
+                    "custom_width": 384,
+                    "custom_height": 384,
+                    "frame_load_cap": frame_cap,
+                    "start_time": round(max(0.0, float(start_time_s)), 3),
+                },
+                "_meta": {"title": "Load Video Frames @ 25fps 384px (MMAudio Sync)"},
+            },
+            "2": {
+                "class_type": "MMAudioModelLoader",
+                "inputs": {
+                    "mmaudio_model": "mmaudio_large_44k_v2_fp16.safetensors",
+                    "base_precision": "fp16",
+                },
+                "_meta": {"title": "MMAudio Large 44k v2 (fp16)"},
+            },
+            "3": {
+                "class_type": "MMAudioFeatureUtilsLoader",
+                "inputs": {
+                    "vae_model": "mmaudio_vae_44k_fp16.safetensors",
+                    "synchformer_model": "mmaudio_synchformer_fp16.safetensors",
+                    "clip_model": "apple_DFN5B-CLIP-ViT-H-14-384_fp16.safetensors",
+                    "mode": "44k",
+                    "precision": "fp16",
+                },
+                "_meta": {"title": "MMAudio Feature Utils (fp16 44k)"},
+            },
+            "4": {
+                "class_type": "MMAudioSampler",
+                "inputs": {
+                    "mmaudio_model": ["2", 0],
+                    "feature_utils": ["3", 0],
+                    "images": ["1", 0],
+                    "duration": dur,
+                    "steps": max(12, min(40, int(steps))),
+                    "cfg": round(float(cfg), 2),
+                    "seed": max(1, int(seed)),
+                    "prompt": prompt.strip() or "realistic natural ambient sound and foley",
+                    "negative_prompt": negative_prompt.strip(),
+                    "mask_away_clip": False,
+                    "force_offload": True,
+                },
+                "_meta": {"title": "MMAudio Synchronized Foley Sampler"},
+            },
+            "5": {
+                "class_type": "SaveAudio",
+                "inputs": {
+                    "audio": ["4", 0],
+                    "filename_prefix": filename_prefix,
+                },
+                "_meta": {"title": "Save Foley Audio (FLAC 44.1kHz)"},
+            },
+        }
+        self.validate_graph(
+            wf,
+            required_classes={
+                "VHS_LoadVideoFFmpegPath",
+                "MMAudioModelLoader",
+                "MMAudioFeatureUtilsLoader",
+                "MMAudioSampler",
+                "SaveAudio",
+            },
+        )
+        return wf
+
     @staticmethod
     def validate_graph(workflow: dict[str, Any], *, required_classes: set[str]) -> None:
         """Verify node links and required ComfyUI classes exist in the graph."""
