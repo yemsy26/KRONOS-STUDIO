@@ -129,14 +129,16 @@ def mix_audio_into_video(
     video_path: Path,
     dialogue_lines: list[SynthesizedLine] | None = None,
     foley_path: Path | None = None,
+    music_path: Path | None = None,
     output_path: Path | None = None,
     target_lufs: float = -14.0,
     timeout_sec: float = 90.0,
 ) -> dict[str, Any]:
-    """Mix realistic multi-voice dialogue + synchronized Foley into `video_path` at `-14 LUFS` (lossless video copy).
+    """Mix 3 studio stems (multi-voice dialogue + diegetic Foley + dedicated music score) at `-14 LUFS`.
 
-    When both dialogue and Foley are present, applies automatic sidechain compression so ambient SFX
-    ducks cleanly under speech and swells smoothly during pauses.
+    Applies lossless video copy (`-c:v copy`), vocal-band EQ pocket carving on music (`2.4 kHz -3 dB`),
+    cinema fades on the soundtrack, and automatic dual sidechain ducking so both Foley and music duck
+    smoothly under Spanish speech and swell naturally during pauses.
     """
     src_video = Path(video_path)
     if not src_video.exists() or src_video.stat().st_size == 0:
@@ -146,8 +148,15 @@ def mix_audio_into_video(
         ln for ln in (dialogue_lines or []) if ln.wav_path.exists() and ln.wav_path.stat().st_size > 44
     ]
     has_foley = bool(foley_path is not None and foley_path.exists() and foley_path.stat().st_size > 44)
-    if not valid_lines and not has_foley:
-        return {"mixed": False, "has_dialogue": False, "has_foley": False, "output_path": src_video}
+    has_music = bool(music_path is not None and music_path.exists() and music_path.stat().st_size > 44)
+    if not valid_lines and not has_foley and not has_music:
+        return {
+            "mixed": False,
+            "has_dialogue": False,
+            "has_foley": False,
+            "has_music": False,
+            "output_path": src_video,
+        }
 
     ffmpeg_exe = find_ffmpeg_executable()
     meta = probe_video_metadata(src_video)
@@ -197,7 +206,14 @@ def mix_audio_into_video(
     foley_bus_label: str | None = None
     if has_foley and foley_path is not None:
         cmd.extend(["-i", str(foley_path)])
-        foley_vol = "0.42" if voice_bus_label else "0.90"
+        if voice_bus_label and has_music:
+            foley_vol = "0.36"
+        elif voice_bus_label:
+            foley_vol = "0.42"
+        elif has_music:
+            foley_vol = "0.58"
+        else:
+            foley_vol = "0.90"
         filter_parts.append(
             f"[{input_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
             f"volume={foley_vol},apad=whole_dur={video_dur_s:.3f},atrim=0:{video_dur_s:.3f}[foley_raw]"
@@ -205,19 +221,59 @@ def mix_audio_into_video(
         foley_bus_label = "foley_raw"
         input_idx += 1
 
-    if voice_bus_label and foley_bus_label:
-        # Automatic broadcast sidechain ducking: ambient SFX ducks cleanly while characters speak
-        filter_parts.append(f"[{voice_bus_label}]asplit=2[voice_mix][voice_sc]")
-        filter_parts.append(
-            f"[{foley_bus_label}][voice_sc]sidechaincompress=threshold=0.025:ratio=5.0:attack=20:release=320[foley_duck]"
+    music_bus_label: str | None = None
+    if has_music and music_path is not None:
+        cmd.extend(["-stream_loop", "-1", "-i", str(music_path)])
+        music_vol = "0.32" if voice_bus_label else "0.78"
+        fade_in_d = min(0.35, video_dur_s * 0.12)
+        fade_out_d = min(0.85, video_dur_s * 0.22)
+        fade_out_st = max(0.0, video_dur_s - fade_out_d)
+        vocal_pocket = (
+            "equalizer=f=2400:t=q:w=1.2:g=-3.0," if voice_bus_label else ""
         )
         filter_parts.append(
-            "[voice_mix][foley_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+            f"[{input_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"atrim=0:{video_dur_s:.3f},asetpts=PTS-STARTPTS,"
+            f"{vocal_pocket}volume={music_vol},"
+            f"afade=t=in:st=0:d={fade_in_d:.2f},afade=t=out:st={fade_out_st:.2f}:d={fade_out_d:.2f}[music_raw]"
+        )
+        music_bus_label = "music_raw"
+        input_idx += 1
+
+    if voice_bus_label:
+        bed_inputs: list[str] = []
+        sidechain_targets: list[tuple[str, str, str]] = []
+        if foley_bus_label:
+            sidechain_targets.append((foley_bus_label, "foley_duck", "threshold=0.025:ratio=5.0:attack=20:release=320"))
+        if music_bus_label:
+            sidechain_targets.append((music_bus_label, "music_duck", "threshold=0.018:ratio=7.0:attack=30:release=450"))
+
+        if not sidechain_targets:
+            filter_parts.append(
+                f"[{voice_bus_label}]loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11[aout]"
+            )
+        else:
+            split_n = 1 + len(sidechain_targets)
+            sc_labels = [f"voice_sc{i}" for i in range(len(sidechain_targets))]
+            filter_parts.append(
+                f"[{voice_bus_label}]asplit={split_n}[voice_mix]" + "".join(f"[{lbl}]" for lbl in sc_labels)
+            )
+            bed_inputs.append("[voice_mix]")
+            for (bus_lbl, duck_lbl, sc_params), sc_key in zip(sidechain_targets, sc_labels, strict=True):
+                filter_parts.append(f"[{bus_lbl}][{sc_key}]sidechaincompress={sc_params}[{duck_lbl}]")
+                bed_inputs.append(f"[{duck_lbl}]")
+            filter_parts.append(
+                f"{''.join(bed_inputs)}amix=inputs={len(bed_inputs)}:duration=first:dropout_transition=0:normalize=0,"
+                f"loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11[aout]"
+            )
+    elif foley_bus_label and music_bus_label:
+        filter_parts.append(
+            f"[{foley_bus_label}][{music_bus_label}]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
             f"loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11[aout]"
         )
-    elif voice_bus_label:
+    elif music_bus_label:
         filter_parts.append(
-            f"[{voice_bus_label}]loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11[aout]"
+            f"[{music_bus_label}]loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11[aout]"
         )
     else:
         assert foley_bus_label is not None
@@ -280,9 +336,131 @@ def mix_audio_into_video(
         "mixed": True,
         "has_dialogue": bool(placed_lines),
         "has_foley": has_foley,
+        "has_music": has_music,
         "dialogue_count": len(placed_lines),
         "dialogue_timeline": dialogue_timeline,
         "speakers": sorted({ln.speaker_id for ln, _ in placed_lines}),
+        "target_lufs": target_lufs,
+        "output_path": final_out,
+        "size_bytes": final_out.stat().st_size,
+    }
+
+
+def mix_music_under_existing_audio(
+    *,
+    video_path: Path,
+    music_path: Path,
+    output_path: Path | None = None,
+    target_lufs: float = -14.0,
+    music_volume: float = 0.30,
+    timeout_sec: float = 90.0,
+) -> dict[str, Any]:
+    """Blend a dedicated stereo soundtrack cleanly UNDER a video's existing audio track at `-14 LUFS`.
+
+    Used for instant `"ponle música"` post-edits over already-voiced clips: preserves existing voices,
+    lip-sync, and Foley 100% intact while carving a vocal EQ pocket and sidechain-ducking the music
+    under the original track with lossless `-c:v copy`.
+    """
+    src_video = Path(video_path)
+    src_music = Path(music_path)
+    if not src_video.exists() or src_video.stat().st_size == 0:
+        raise FileNotFoundError(f"Video file missing or empty: {src_video}")
+    if not src_music.exists() or src_music.stat().st_size <= 44:
+        return {"mixed": False, "has_music": False, "output_path": src_video}
+    if not has_audio_stream(src_video):
+        return mix_audio_into_video(
+            video_path=src_video,
+            music_path=src_music,
+            output_path=output_path,
+            target_lufs=target_lufs,
+            timeout_sec=timeout_sec,
+        )
+
+    ffmpeg_exe = find_ffmpeg_executable()
+    meta = probe_video_metadata(src_video)
+    video_dur_s = max(1.0, (meta.get("duration_ms") or 3000) / 1000.0)
+    fade_in_d = min(0.35, video_dur_s * 0.12)
+    fade_out_d = min(0.85, video_dur_s * 0.22)
+    fade_out_st = max(0.0, video_dur_s - fade_out_d)
+
+    in_place = output_path is None
+    dest = (
+        src_video.with_name(f"{src_video.stem}_mus_{uuid.uuid4().hex[:8]}{src_video.suffix}")
+        if in_place
+        else Path(output_path)
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    filter_complex = ";".join(
+        [
+            (
+                f"[0:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+                f"apad=whole_dur={video_dur_s:.3f},atrim=0:{video_dur_s:.3f},asplit=2[orig_mix][orig_sc]"
+            ),
+            (
+                f"[1:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+                f"atrim=0:{video_dur_s:.3f},asetpts=PTS-STARTPTS,"
+                f"equalizer=f=2400:t=q:w=1.2:g=-3.0,volume={music_volume:.2f},"
+                f"afade=t=in:st=0:d={fade_in_d:.2f},afade=t=out:st={fade_out_st:.2f}:d={fade_out_d:.2f}[music_raw]"
+            ),
+            "[music_raw][orig_sc]sidechaincompress=threshold=0.022:ratio=6.0:attack=30:release=420[music_duck]",
+            (
+                "[orig_mix][music_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+                f"loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11[aout]"
+            ),
+        ]
+    )
+    cmd = [
+        ffmpeg_exe,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(src_video),
+        "-stream_loop",
+        "-1",
+        "-i",
+        str(src_music),
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "0:v:0",
+        "-map",
+        "[aout]",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ar",
+        "44100",
+        "-shortest",
+        "-movflags",
+        "+faststart",
+        str(dest),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
+    except subprocess.TimeoutExpired as exc:
+        dest.unlink(missing_ok=True)
+        raise MediaEngineError("Tiempo agotado al mezclar banda sonora sobre audio existente.") from exc
+
+    if proc.returncode != 0 or not dest.exists() or dest.stat().st_size < 1024:
+        dest.unlink(missing_ok=True)
+        err = (proc.stderr or proc.stdout or "sin salida válida").strip()
+        raise MediaEngineError(f"ffmpeg falló al mezclar música: {err}")
+
+    if in_place:
+        dest.replace(src_video)
+        final_out = src_video
+    else:
+        final_out = dest
+    return {
+        "mixed": True,
+        "has_music": True,
+        "preserved_existing_audio": True,
         "target_lufs": target_lufs,
         "output_path": final_out,
         "size_bytes": final_out.stat().st_size,

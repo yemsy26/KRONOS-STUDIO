@@ -20,12 +20,14 @@ from pydantic import BaseModel
 from backend.audio_engine import (
     AudioIntent,
     LocalLipSyncClient,
+    LocalMusicClient,
     LocalTTSClient,
     SynthesizedLine,
     build_speech_track_wav,
     detect_audio_intent,
     has_audio_stream,
     mix_audio_into_video,
+    mix_music_under_existing_audio,
     plan_audio_script,
 )
 from backend.config import Settings, get_settings
@@ -197,6 +199,7 @@ class KronosOrchestrator:
         image_engine: BaseMediaEngine | None = None,
         tts_client: LocalTTSClient | None = None,
         lipsync_client: LocalLipSyncClient | None = None,
+        music_client: LocalMusicClient | None = None,
         upscaler_client: LocalVideoUpscalerClient | None = None,
     ) -> None:
         self.settings = settings or get_settings()
@@ -208,6 +211,7 @@ class KronosOrchestrator:
         self.image_engine: BaseMediaEngine = image_engine or ComfyUIClient(self.settings)
         self.tts_client: LocalTTSClient = tts_client or LocalTTSClient(self.settings)
         self.lipsync_client: LocalLipSyncClient = lipsync_client or LocalLipSyncClient(self.settings)
+        self.music_client: LocalMusicClient = music_client or LocalMusicClient(self.settings)
         self.upscaler_client: LocalVideoUpscalerClient = upscaler_client or LocalVideoUpscalerClient(
             self.settings
         )
@@ -412,6 +416,8 @@ class KronosOrchestrator:
 
         tts_caps = self.tts_client.detect_capabilities()
         can_tts = bool(audio_intent.wants_dialogue and tts_caps.get("available"))
+        music_caps = self.music_client.detect_capabilities()
+        can_music = bool(audio_intent.wants_music and music_caps.get("available"))
         can_foley = False
         foley_gen_fn = getattr(self.image_engine, "generate_video_foley", None)
         foley_caps_fn = getattr(self.image_engine, "get_audio_capabilities", None)
@@ -422,7 +428,7 @@ class KronosOrchestrator:
             else:
                 can_foley = True
 
-        if not can_tts and not can_foley:
+        if not can_tts and not can_foley and not can_music:
             return {"mixed": False, "audio_engines_ready": False}
 
         audio_tmp = self.settings.temp_dir / f"audio_{gen_id[:10]}"
@@ -445,6 +451,7 @@ class KronosOrchestrator:
                     wants_dialogue=can_tts,
                     wants_lipsync=audio_intent.wants_lipsync,
                     wants_music=audio_intent.wants_music,
+                    dedicated_music_available=can_music,
                     shot_actions=shot_actions,
                     context_length=self.settings.lmstudio_context_length,
                 )
@@ -454,12 +461,18 @@ class KronosOrchestrator:
                 st_ap,
                 "audio_plan",
                 (
-                    f"Guión de audio listo ({len(script.cast)} voces, {len(script.dialogue_lines)} líneas + Foley)."
+                    f"Guión de audio listo ({len(script.cast)} voces, {len(script.dialogue_lines)} líneas"
+                    f"{' + música dedicada' if script.music_prompt else ''} + Foley)."
                     if script.dialogue_lines
-                    else "Diseño de sonido ambiente y Foley listo."
+                    else (
+                        "Diseño de banda sonora dedicada y Foley listo."
+                        if script.music_prompt
+                        else "Diseño de sonido ambiente y Foley listo."
+                    )
                 ),
                 details={
                     "foley_prompt": script.foley_prompt,
+                    "music_prompt": script.music_prompt,
                     "cast_count": len(script.cast),
                     "dialogue_count": len(script.dialogue_lines),
                 },
@@ -544,6 +557,50 @@ class KronosOrchestrator:
                     )
                     foley_path = None
 
+            # 3a2. Dedicated stereo instrumental soundtrack via isolated MusicGen-Stereo-Medium subprocess
+            music_path: Path | None = None
+            if can_music and script.music_prompt:
+                self._check_cancelled(gen_id)
+                st_mus = await begin_stage(
+                    "audio_music",
+                    "Componiendo banda sonora dedicada en estéreo (MusicGen-Stereo-Medium)...",
+                )
+                try:
+                    cand_music = audio_tmp / "music.wav"
+                    mus_res = await self.music_client.generate_soundtrack(
+                        prompt=script.music_prompt,
+                        duration_s=duration_s,
+                        output_path=cand_music,
+                        seed=secrets.randbelow(2_147_483_000) + 1,
+                    )
+                    if mus_res.get("generated") and cand_music.exists() and cand_music.stat().st_size > 44:
+                        music_path = cand_music
+                        await end_stage(
+                            st_mus,
+                            "audio_music",
+                            f"Banda sonora dedicada generada ({mus_res.get('duration_s', round(duration_s, 1))}s estéreo).",
+                            details={
+                                "engine": "musicgen_stereo_medium",
+                                "music_prompt": script.music_prompt,
+                                "vram_peak_mb": int(mus_res.get("vram_peak_mb") or 0),
+                            },
+                        )
+                    else:
+                        await end_stage(
+                            st_mus,
+                            "audio_music",
+                            "Banda sonora omitida (motor no disponible).",
+                            status="skipped",
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    await end_stage(
+                        st_mus,
+                        "audio_music",
+                        f"Banda sonora omitida de forma segura: {exc}",
+                        status="skipped",
+                    )
+                    music_path = None
+
             # 3b. Autonomous Lip-Sync (MuseTalk 1.5 fp16 isolated GPU subprocess) ONLY for on-camera speakers
             lipsync_applied = False
             lipsync_frames = 0
@@ -615,7 +672,7 @@ class KronosOrchestrator:
                         status="skipped",
                     )
 
-            if not synth_lines and foley_path is None:
+            if not synth_lines and foley_path is None and music_path is None:
                 return {"mixed": False}
 
             # 3c. Autonomous 2x HD/1080p neural upscale AFTER lip-sync and BEFORE audio_mix
@@ -633,40 +690,44 @@ class KronosOrchestrator:
                     end_stage=end_stage,
                 )
 
-            # 4. Broadcast -14 LUFS mix + automatic sidechain ducking + lossless video copy mux
+            # 4. Broadcast -14 LUFS 3-stem mix + dual sidechain ducking + lossless video copy mux
             st_mix = await begin_stage(
                 "audio_mix",
-                "Mezclando audio con ducking automático y normalización -14 LUFS...",
+                "Mezclando pistas de audio con ducking automático y normalización -14 LUFS...",
             )
             mix_info = await asyncio.to_thread(
                 mix_audio_into_video,
                 video_path=video_path,
                 dialogue_lines=synth_lines,
                 foley_path=foley_path,
+                music_path=music_path,
                 target_lufs=-14.0,
             )
             mix_info["foley_prompt"] = script.foley_prompt
+            if music_path is not None and script.music_prompt:
+                mix_info["music_prompt"] = script.music_prompt
             mix_info["lipsync_applied"] = lipsync_applied
             mix_info["lipsync_frames"] = lipsync_frames
             if lipsync_applied:
                 mix_info["lipsync_engine"] = "musetalk_v15"
             if upscale_info:
                 mix_info["upscale"] = upscale_info
+            stem_parts: list[str] = []
+            if mix_info.get("has_dialogue"):
+                stem_parts.append(f"{mix_info.get('dialogue_count', 0)} voces")
+            if mix_info.get("has_foley"):
+                stem_parts.append("Foley")
+            if mix_info.get("has_music"):
+                stem_parts.append("banda sonora")
+            mix_label = " + ".join(stem_parts) or "audio"
             await end_stage(
                 st_mix,
                 "audio_mix",
-                (
-                    f"Audio masterizado a -14 LUFS ({mix_info.get('dialogue_count', 0)} voces + Foley)."
-                    if mix_info.get("has_dialogue") and mix_info.get("has_foley")
-                    else (
-                        f"Voces realistas integradas a -14 LUFS ({mix_info.get('dialogue_count', 0)} líneas)."
-                        if mix_info.get("has_dialogue")
-                        else "Sonido ambiente/Foley integrado a -14 LUFS."
-                    )
-                ),
+                f"Audio masterizado a -14 LUFS ({mix_label}).",
                 details={
                     "has_dialogue": mix_info.get("has_dialogue", False),
                     "has_foley": mix_info.get("has_foley", False),
+                    "has_music": mix_info.get("has_music", False),
                     "speakers": mix_info.get("speakers", []),
                     "target_lufs": -14.0,
                 },
@@ -853,15 +914,122 @@ class KronosOrchestrator:
                         details={"stripped": True},
                     )
 
-                # 2. Fast voice / music / Foley replacement without re-rendering Wan 2.2
+                # 2. Fast voice / music / Foley replacement (or additive music bed) without re-rendering Wan 2.2
                 if post_edit.replace_audio:
                     self._check_cancelled(gen_id)
                     llm_client = self.get_llm_client(provider)
-                    if (
-                        not active_dialogue_timeline
-                        and post_edit.wants_voice_change
+                    low_p = f" {user_prompt.lower()} "
+                    wants_replace_existing_audio = any(
+                        cue in low_p
+                        for cue in (
+                            "cambia la música",
+                            "cambia la musica",
+                            "cámbiale la música",
+                            "cambiale la musica",
+                            "cambia el audio",
+                            "cámbiale el audio",
+                            "cambiale el audio",
+                            "replace audio",
+                            "change audio",
+                        )
+                    )
+                    additive_music_only = (
+                        post_edit.wants_music
+                        and not post_edit.wants_voice_change
+                        and not post_edit.wants_foley_only
+                        and not wants_replace_existing_audio
+                        and bool(self.music_client.detect_capabilities().get("available"))
                         and await asyncio.to_thread(has_audio_stream, work_mp4)
-                    ):
+                    )
+                    if additive_music_only:
+                        # Blend dedicated stereo soundtrack directly UNDER existing voices/Foley at -14 LUFS
+                        await self.vram.release_comfyui(free_memory=True)
+                        await self.vram.prepare_for_llm(provider)
+                        st_ap = await begin_stage(
+                            "audio_plan",
+                            "Diseñando banda sonora dedicada para mezclar bajo el audio actual...",
+                        )
+                        try:
+                            mus_script = await plan_audio_script(
+                                client=llm_client,
+                                model_id=model_id,
+                                user_prompt=user_prompt,
+                                scene_context=source_scene_prompt
+                                or str(origin_params.get("scene_context") or ""),
+                                duration_s=cur_dur_s,
+                                wants_dialogue=False,
+                                wants_lipsync=False,
+                                wants_music=True,
+                                dedicated_music_available=True,
+                                context_length=self.settings.lmstudio_context_length,
+                            )
+                        finally:
+                            await llm_client.unload_all()
+                        await end_stage(
+                            st_ap,
+                            "audio_plan",
+                            "Dirección musical lista.",
+                            details={"music_prompt": mus_script.music_prompt},
+                        )
+
+                        st_mus = await begin_stage(
+                            "audio_music",
+                            "Componiendo banda sonora dedicada en estéreo (MusicGen-Stereo-Medium)...",
+                        )
+                        cand_music = post_tmp / "music_layer.wav"
+                        mus_res = await self.music_client.generate_soundtrack(
+                            prompt=mus_script.music_prompt,
+                            duration_s=cur_dur_s,
+                            output_path=cand_music,
+                            seed=secrets.randbelow(2_147_483_000) + 1,
+                        )
+                        if mus_res.get("generated") and cand_music.exists() and cand_music.stat().st_size > 44:
+                            await end_stage(
+                                st_mus,
+                                "audio_music",
+                                f"Banda sonora dedicada lista ({mus_res.get('duration_s', round(cur_dur_s, 1))}s estéreo).",
+                                details={
+                                    "engine": "musicgen_stereo_medium",
+                                    "music_prompt": mus_script.music_prompt,
+                                    "vram_peak_mb": int(mus_res.get("vram_peak_mb") or 0),
+                                },
+                            )
+                            st_mix = await begin_stage(
+                                "audio_mix",
+                                "Mezclando banda sonora bajo el audio actual con ducking y -14 LUFS...",
+                            )
+                            redub_info = await asyncio.to_thread(
+                                mix_music_under_existing_audio,
+                                video_path=work_mp4,
+                                music_path=cand_music,
+                                target_lufs=-14.0,
+                            )
+                            redub_info["music_prompt"] = mus_script.music_prompt
+                            redub_info["has_dialogue"] = bool(
+                                origin_params.get("audio_has_dialogue") or active_dialogue_timeline
+                            )
+                            redub_info["has_foley"] = bool(origin_params.get("audio_has_foley", True))
+                            await end_stage(
+                                st_mix,
+                                "audio_mix",
+                                "Banda sonora integrada bajo el audio existente a -14 LUFS (-c:v copy).",
+                                details={"has_music": True, "preserved_existing_audio": True, "target_lufs": -14.0},
+                            )
+                            applied_ops.append("banda sonora dedicada mezclada bajo las voces (-14 LUFS)")
+                        else:
+                            await end_stage(
+                                st_mus,
+                                "audio_music",
+                                "Banda sonora omitida (motor no disponible).",
+                                status="skipped",
+                            )
+                            skipped_notes.append("banda sonora no disponible")
+                    else:
+                        if (
+                            not active_dialogue_timeline
+                            and post_edit.wants_voice_change
+                            and await asyncio.to_thread(has_audio_stream, work_mp4)
+                        ):
                             asr_cues = await transcribe_video_subtitles_offline(
                                 video_path=work_mp4,
                                 runtime_python=self.settings.comfyui_python,
@@ -877,73 +1045,72 @@ class KronosOrchestrator:
                                 for c in asr_cues
                             ]
 
-                    wants_dialogue = (not post_edit.wants_foley_only) and (
-                        post_edit.wants_voice_change or bool(active_dialogue_timeline)
-                    )
-                    prompt_audio = detect_audio_intent(user_prompt)
-                    orig_on_camera = any(
-                        bool(row.get("on_camera"))
-                        for row in active_dialogue_timeline
-                        if isinstance(row, dict)
-                    )
-                    low_p = f" {user_prompt.lower()} "
-                    asked_off_camera = any(
-                        cue in low_p for cue in ("voz en off", "narrador", "narradora", "voiceover")
-                    )
-                    wants_lipsync = bool(
-                        wants_dialogue
-                        and (not asked_off_camera)
-                        and (orig_on_camera or prompt_audio.wants_lipsync)
-                    )
-                    override_intent = AudioIntent(
-                        enabled=True,
-                        wants_foley=True,
-                        wants_dialogue=wants_dialogue,
-                        wants_lipsync=wants_lipsync,
-                        wants_music=post_edit.wants_music,
-                        reason=f"Post-edición de audio ({post_edit.summary_es})",
-                    )
-                    redub_ctx = source_scene_prompt or str(origin_params.get("scene_context") or "")
-                    existing_texts = [
-                        str(row.get("text") or "").strip()
-                        for row in active_dialogue_timeline
-                        if isinstance(row, dict) and str(row.get("text") or "").strip()
-                    ]
-                    if wants_dialogue and existing_texts:
-                        redub_ctx = (
-                            f"EXISTING SPOKEN LINES TO PRESERVE (re-perform these exact Spanish lines "
-                            f"with the newly requested voice/tone unless user asked for new text): "
-                            f"{' | '.join(existing_texts)}\nSCENE: {redub_ctx[:320]}"
-                        ).strip()
+                        wants_dialogue = (not post_edit.wants_foley_only) and (
+                            post_edit.wants_voice_change or bool(active_dialogue_timeline)
+                        )
+                        prompt_audio = detect_audio_intent(user_prompt)
+                        orig_on_camera = any(
+                            bool(row.get("on_camera"))
+                            for row in active_dialogue_timeline
+                            if isinstance(row, dict)
+                        )
+                        asked_off_camera = any(
+                            cue in low_p for cue in ("voz en off", "narrador", "narradora", "voiceover")
+                        )
+                        wants_lipsync = bool(
+                            wants_dialogue
+                            and (not asked_off_camera)
+                            and (orig_on_camera or prompt_audio.wants_lipsync)
+                        )
+                        override_intent = AudioIntent(
+                            enabled=True,
+                            wants_foley=True,
+                            wants_dialogue=wants_dialogue,
+                            wants_lipsync=wants_lipsync,
+                            wants_music=post_edit.wants_music,
+                            reason=f"Post-edición de audio ({post_edit.summary_es})",
+                        )
+                        redub_ctx = source_scene_prompt or str(origin_params.get("scene_context") or "")
+                        existing_texts = [
+                            str(row.get("text") or "").strip()
+                            for row in active_dialogue_timeline
+                            if isinstance(row, dict) and str(row.get("text") or "").strip()
+                        ]
+                        if wants_dialogue and existing_texts:
+                            redub_ctx = (
+                                f"EXISTING SPOKEN LINES TO PRESERVE (re-perform these exact Spanish lines "
+                                f"with the newly requested voice/tone unless user asked for new text): "
+                                f"{' | '.join(existing_texts)}\nSCENE: {redub_ctx[:320]}"
+                            ).strip()
 
-                    redub_info = await self._apply_autonomous_video_audio(
-                        gen_id=gen_id,
-                        video_path=work_mp4,
-                        duration_s=cur_dur_s,
-                        user_prompt=user_prompt,
-                        scene_context=redub_ctx,
-                        llm_client=llm_client,
-                        provider=provider,
-                        model_id=model_id,
-                        width=cur_w,
-                        height=cur_h,
-                        allow_upscale=False,
-                        audio_intent_override=override_intent,
-                        begin_stage=begin_stage,
-                        end_stage=end_stage,
-                    )
-                    if redub_info.get("mixed"):
-                        active_dialogue_timeline = list(redub_info.get("dialogue_timeline") or [])
-                        if redub_info.get("has_dialogue") and redub_info.get("has_foley"):
-                            applied_ops.append("nueva voz + ambiente (-14 LUFS)")
-                        elif redub_info.get("has_dialogue"):
-                            applied_ops.append("nueva voz (-14 LUFS)")
-                        elif post_edit.wants_music:
-                            applied_ops.append("música/ambiente (-14 LUFS)")
+                        redub_info = await self._apply_autonomous_video_audio(
+                            gen_id=gen_id,
+                            video_path=work_mp4,
+                            duration_s=cur_dur_s,
+                            user_prompt=user_prompt,
+                            scene_context=redub_ctx,
+                            llm_client=llm_client,
+                            provider=provider,
+                            model_id=model_id,
+                            width=cur_w,
+                            height=cur_h,
+                            allow_upscale=False,
+                            audio_intent_override=override_intent,
+                            begin_stage=begin_stage,
+                            end_stage=end_stage,
+                        )
+                        if redub_info.get("mixed"):
+                            active_dialogue_timeline = list(redub_info.get("dialogue_timeline") or [])
+                            stem_names: list[str] = []
+                            if redub_info.get("has_dialogue"):
+                                stem_names.append("nueva voz")
+                            if redub_info.get("has_foley"):
+                                stem_names.append("ambiente")
+                            if redub_info.get("has_music"):
+                                stem_names.append("banda sonora")
+                            applied_ops.append(f"{' + '.join(stem_names) or 'nuevo audio'} (-14 LUFS)")
                         else:
-                            applied_ops.append("nuevo sonido ambiente (-14 LUFS)")
-                    else:
-                        skipped_notes.append("audio no pudo regenerarse (motores no disponibles)")
+                            skipped_notes.append("audio no pudo regenerarse (motores no disponibles)")
 
                 # 3. Fast 2x SPAN 1080p neural upscale preserving current audio losslessly
                 if post_edit.upscale_1080p:
@@ -1114,6 +1281,9 @@ class KronosOrchestrator:
                     post_params["audio_mixed"] = True
                     post_params["audio_has_dialogue"] = bool(redub_info.get("has_dialogue"))
                     post_params["audio_has_foley"] = bool(redub_info.get("has_foley"))
+                    post_params["audio_has_music"] = bool(redub_info.get("has_music"))
+                    if redub_info.get("music_prompt"):
+                        post_params["audio_music_prompt"] = redub_info["music_prompt"]
                     if redub_info.get("speakers"):
                         post_params["audio_speakers"] = redub_info["speakers"]
                     post_params["audio_lufs"] = redub_info.get("target_lufs", -14.0)
@@ -2394,6 +2564,9 @@ class KronosOrchestrator:
                         director_params["audio_mixed"] = True
                         director_params["audio_has_dialogue"] = bool(audio_mix_info.get("has_dialogue"))
                         director_params["audio_has_foley"] = bool(audio_mix_info.get("has_foley"))
+                        director_params["audio_has_music"] = bool(audio_mix_info.get("has_music"))
+                        if audio_mix_info.get("music_prompt"):
+                            director_params["audio_music_prompt"] = audio_mix_info["music_prompt"]
                         if audio_mix_info.get("speakers"):
                             director_params["audio_speakers"] = audio_mix_info["speakers"]
                         if audio_mix_info.get("dialogue_timeline"):
@@ -3005,6 +3178,9 @@ class KronosOrchestrator:
                         final_params["audio_mixed"] = True
                         final_params["audio_has_dialogue"] = bool(single_audio_info.get("has_dialogue"))
                         final_params["audio_has_foley"] = bool(single_audio_info.get("has_foley"))
+                        final_params["audio_has_music"] = bool(single_audio_info.get("has_music"))
+                        if single_audio_info.get("music_prompt"):
+                            final_params["audio_music_prompt"] = single_audio_info["music_prompt"]
                         if single_audio_info.get("speakers"):
                             final_params["audio_speakers"] = single_audio_info["speakers"]
                         if single_audio_info.get("dialogue_timeline"):

@@ -7,13 +7,16 @@ from backend.audio_engine.audio_director import (
     VoiceCharacter,
     detect_audio_intent,
     plan_audio_script,
+    sanitize_music_prompt,
 )
 from backend.audio_engine.audio_mixer import (
     build_speech_track_wav,
     has_audio_stream,
     mix_audio_into_video,
+    mix_music_under_existing_audio,
 )
 from backend.audio_engine.lipsync_client import LocalLipSyncClient
+from backend.audio_engine.music_client import LocalMusicClient
 from backend.audio_engine.tts_client import LocalTTSClient, SynthesizedLine
 
 __all__ = [
@@ -21,6 +24,7 @@ __all__ = [
     "AudioScript",
     "DialogueLine",
     "LocalLipSyncClient",
+    "LocalMusicClient",
     "LocalTTSClient",
     "SynthesizedLine",
     "VoiceCharacter",
@@ -28,5 +32,7 @@ __all__ = [
     "detect_audio_intent",
     "has_audio_stream",
     "mix_audio_into_video",
+    "mix_music_under_existing_audio",
     "plan_audio_script",
+    "sanitize_music_prompt",
 ]

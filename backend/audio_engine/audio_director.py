@@ -142,14 +142,27 @@ MUSIC_INTENT_CUES: tuple[str, ...] = (
     "música",
     "musica",
     "banda sonora",
+    "fondo musical",
+    "banda musical",
     "canción",
     "cancion",
     "melodía",
     "melodia",
     "instrumental",
     "orquesta",
-    "guitarra tocando",
-    "piano tocando",
+    "orquestal",
+    "tráiler",
+    "trailer",
+    "guitarra",
+    "piano",
+    "violín",
+    "violin",
+    "chelo",
+    "cello",
+    "sintetizador",
+    "jazz",
+    "lo-fi",
+    "lofi",
     "soundtrack",
     "music",
     "score",
@@ -191,6 +204,7 @@ class AudioScript(BaseModel):
 
     foley_prompt: str = ""
     foley_negative: str = "music, background music, BGM, singing, distorted noise"
+    music_prompt: str = ""
     cast: list[VoiceCharacter] = Field(default_factory=list)
     dialogue_lines: list[DialogueLine] = Field(default_factory=list)
 
@@ -296,6 +310,29 @@ def sanitize_foley_prompt(foley_prompt: str, *, wants_dialogue: bool) -> str:
     return cleaned[:280]
 
 
+def sanitize_music_prompt(music_prompt: str, *, scene_context: str = "") -> str:
+    """Ensure dedicated `MusicGen` prompts stay 100% pure instrumental stereo score with zero vocals."""
+    cleaned = re.sub(
+        r"\b(?:vocals?|singing|singer|lyrics?|choir\s+singing|rap|spoken\s+word)\b",
+        "",
+        (music_prompt or "").strip(),
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,.;")
+    if len(cleaned) < 8:
+        ctx_low = (scene_context or "").lower()
+        if any(w in ctx_low for w in ("rain", "night", "fire", "library", "myster", "dark", "suspens")):
+            cleaned = "warm atmospheric cinematic film underscore, soft solo cello and gentle felt piano, mysterious moody pacing"
+        elif any(w in ctx_low for w in ("battle", "epic", "war", "hero", "dragon", "sword", "action")):
+            cleaned = "epic cinematic orchestral film score, dramatic brass, soaring strings, deep taiko percussion"
+        else:
+            cleaned = "cinematic warm orchestral underscore, lush strings and subtle piano, emotional film soundtrack"
+    if "instrumental" not in cleaned.lower():
+        cleaned = f"{cleaned}, instrumental only, no vocals, stereo studio mix"
+    return cleaned[:260]
+
+
 async def plan_audio_script(
     *,
     client: BaseLLMClient,
@@ -306,12 +343,15 @@ async def plan_audio_script(
     wants_dialogue: bool,
     wants_lipsync: bool | None = None,
     wants_music: bool = False,
+    dedicated_music_available: bool = False,
     shot_actions: list[str] | None = None,
     context_length: int | None = None,
 ) -> AudioScript:
-    """Plan realistic Foley soundscape and (when requested) timed multi-voice Spanish dialogue."""
+    """Plan realistic Foley soundscape, dedicated instrumental music score, and timed Spanish dialogue."""
     dur = max(2.0, round(float(duration_s), 1))
-    default_neg = _default_foley_negative(wants_dialogue=wants_dialogue, wants_music=wants_music)
+    # When dedicated MusicGen handles the soundtrack separately, keep MMAudio Foley 100% music-free!
+    foley_allows_music = bool(wants_music and not dedicated_music_available)
+    default_neg = _default_foley_negative(wants_dialogue=wants_dialogue, wants_music=foley_allows_music)
     default_on_camera = (
         bool(wants_lipsync)
         if wants_lipsync is not None
@@ -342,11 +382,22 @@ async def plan_audio_script(
         if wants_dialogue
         else "- NO SPOKEN DIALOGUE requested: set `cast` to `[]` and `dialogue_lines` to `[]`.\n"
     )
-    music_rule = (
-        "- User requested musical score: include atmospheric instrumentation in `foley_prompt` alongside ambient sounds.\n"
-        if wants_music
-        else "- NO music: describe ONLY realistic physical Foley & environment sounds in `foley_prompt` (wind, rain, footsteps, fabric rustle, fire crackle, wings flapping, metallic clinks).\n"
-    )
+    if wants_music and dedicated_music_available:
+        music_rule = (
+            "- DEDICATED MUSIC SCORE REQUIRED (SEPARATE FROM FOLEY):\n"
+            "  * Put ONLY realistic physical Foley & environment sounds in `foley_prompt` (NO music or instruments in `foley_prompt`).\n"
+            "  * Write a dedicated 10-28 word ENGLISH instrumental film score prompt in `music_prompt` "
+            "(genre, instruments, mood, tempo, e.g. 'warm melancholic solo cello and soft felt piano film underscore, slow atmospheric pacing, instrumental only'). NEVER include vocals or singing.\n"
+        )
+    elif wants_music:
+        music_rule = (
+            "- User requested musical score: include atmospheric instrumentation in `foley_prompt` alongside ambient sounds, and leave `music_prompt` empty.\n"
+        )
+    else:
+        music_rule = (
+            "- NO music: set `music_prompt` to `\"\"` and describe ONLY realistic physical Foley & environment sounds in `foley_prompt` "
+            "(wind, rain, footsteps, fabric rustle, fire crackle, wings flapping, metallic clinks).\n"
+        )
 
     sys_prompt = (
         "You are the Lead Cinema Sound Designer & Voice Casting Director inside KRONOS STUDIO.\n"
@@ -356,6 +407,7 @@ async def plan_audio_script(
         "- `foley_prompt` MUST be 10-30 words in concise ENGLISH describing concrete diegetic sounds matching the scene.\n"
         "- Return ONLY ONE strict JSON object with NO markdown fences:\n"
         '{"foley_prompt":"<concise English diegetic SFX & ambience>",'
+        '"music_prompt":"<concise English instrumental soundtrack prompt or empty string>",'
         '"cast":[{"speaker_id":"narrador","voice_description":"<rich English voice timbre/age/pacing description>","language":"Spanish"}],'
         '"dialogue_lines":[{"speaker_id":"narrador","text":"<natural Spanish spoken line>","start_s":0.2,"emotion":"calm","on_camera":false}]}'
     )
@@ -384,6 +436,14 @@ async def plan_audio_script(
     foley_prompt = sanitize_foley_prompt(
         str(raw.get("foley_prompt") or ""),
         wants_dialogue=wants_dialogue,
+    )
+    music_prompt = (
+        sanitize_music_prompt(
+            str(raw.get("music_prompt") or ""),
+            scene_context=f"{user_prompt} {scene_context}",
+        )
+        if wants_music and dedicated_music_available
+        else ""
     )
 
     cast: list[VoiceCharacter] = []
@@ -448,6 +508,7 @@ async def plan_audio_script(
     return AudioScript(
         foley_prompt=foley_prompt,
         foley_negative=default_neg,
+        music_prompt=music_prompt,
         cast=cast,
         dialogue_lines=dialogue_lines,
     )
