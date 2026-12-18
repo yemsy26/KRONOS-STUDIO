@@ -889,12 +889,19 @@ async def test_speech_safe_foley_subtitle_strip_droplet_guard_and_keyframe_16_9(
     assert "soft wind blowing" in clean_foley.lower()
 
     # 3. Spoken dialogue & frozen raindrop beads are stripped from visual keyframe/video prompts
+    # Regression: words like "escritor" must NEVER falsely match visible-text cue "escrito"
     stripped = strip_spoken_dialogue_for_visuals(
-        'Un narrador en off dice "Nadie esperaba que regresara", luego la detective mira a la cámara y dice: "Ya estoy aquí, empecemos."'
+        'Crea un video en una biblioteca: un narrador con voz grave dice en off "Algunas historias solo cobran vida al caer la noche", '
+        'luego un joven escritor sentado mira a la cámara y dice con una sonrisa: "Acompáñame, el primer capítulo empieza ahora."'
     )
-    assert "Nadie esperaba" not in stripped
-    assert "Ya estoy aquí" not in stripped
-    assert "detective" in stripped.lower()
+    assert "Algunas historias" not in stripped
+    assert "Acompáñame" not in stripped
+    assert "escritor" in stripped.lower()
+
+    stripped_sq = strip_spoken_dialogue_for_visuals(
+        "Un escritor mira a la cámara y dice: 'El primer capítulo empieza ahora.'"
+    )
+    assert "primer capítulo" not in stripped_sq.lower()
 
     # Intentional text requests (signs/posters) are preserved
     keep_sign = strip_spoken_dialogue_for_visuals('Un letrero de neón con texto "KRONOS OPEN" en la lluvia')
@@ -909,6 +916,7 @@ async def test_speech_safe_foley_subtitle_strip_droplet_guard_and_keyframe_16_9(
     assert "no subtitles" in vis_clean.lower()
 
     # 4. Z-Image-Turbo video keyframe honors aspect_ratio='16:9' (landscape, NOT 1024x1024 square!)
+    # and does NOT prime "subtitles" into positive prompt at CFG=1.0
     llm = ScriptedAudioLLM(
         responses=[
             (
@@ -934,5 +942,5 @@ async def test_speech_safe_foley_subtitle_strip_droplet_guard_and_keyframe_16_9(
     assert plan.params.width == 1216 and plan.params.height == 832
     assert "ya estoy aqui" not in plan.positive_prompt.lower()
     assert "raindrops cling" not in plan.positive_prompt.lower()
-    assert "no subtitles" in plan.positive_prompt.lower()
+    assert "subtitles" not in plan.positive_prompt.lower()
     assert "subtitles" in plan.negative_prompt.lower()

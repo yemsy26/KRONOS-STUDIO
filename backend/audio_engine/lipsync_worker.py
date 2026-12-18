@@ -123,14 +123,16 @@ def _transform_points(pts: np.ndarray, mat_2x3: np.ndarray) -> np.ndarray:
     return (np.hstack([pts.astype(np.float32), ones]) @ mat_2x3.T).astype(np.float32)
 
 
-def _compute_upright_pose_box(
+def _compute_upright_square_pose(
     pts: np.ndarray | None,
     yolo_box: tuple[float, float, float, float],
     angle_deg: float,
-) -> tuple[tuple[float, float, float, float], tuple[float, float]]:
-    """Compute upright MuseTalk 1.5 crop box `(rx1, ry1, rx2, ry2)` in eye-levelled coordinates.
+) -> tuple[float, float, float, float]:
+    """Compute a 1:1 ISOTROPIC upright square crop `(cx, cy, box_size, angle_deg)` for MuseTalk 1.5.
 
-    Returns `((rx1, ry1, rx2, ry2), (pivot_x, pivot_y))`.
+    Using a strictly square (`sx == sy`) crop eliminates vertical stretching/deformation on narrow or
+    open-mouth faces, while centering vertically on `pts[74]` keeps `half_mask` aligned cleanly at
+    mid-nose (`y = 128`).
     """
     yx1, yy1, yx2, yy2 = yolo_box
     yw, yh = max(1.0, yx2 - yx1), max(1.0, yy2 - yy1)
@@ -143,23 +145,30 @@ def _compute_upright_pose_box(
         chin_y = float(np.max(jaw[:, 1]))
         lx1 = float(np.min(jaw[:, 0]))
         lx2 = float(np.max(jaw[:, 0]))
-        half_dist = chin_y - nose_mid_y
-        if half_dist >= max(10.0, yh * 0.22) and (lx2 - lx1) >= max(16.0, yw * 0.42):
-            extra_margin = max(6.0, min(18.0, half_dist * 0.16))
-            rx1 = lx1
-            rx2 = lx2
-            ry1 = nose_mid_y - half_dist
-            ry2 = chin_y + extra_margin
-            if (rx2 - rx1) >= 24.0 and (ry2 - ry1) >= 24.0:
-                return (rx1, ry1, rx2, ry2), pivot
+        jaw_w = lx2 - lx1
+        # Stabilize half_dist against live jaw-drop by anchoring minimum/maximum proportion to inter-eye/jaw width
+        eye_dist = float(np.linalg.norm(pts_r[87:97].mean(axis=0) - pts_r[33:43].mean(axis=0)))
+        raw_half = chin_y - nose_mid_y
+        # Cap wild jaw-drop expansion so the square scale stays steady as the mouth opens/closes
+        max_half = max(raw_half, jaw_w * 0.68) if jaw_w > 12.0 else raw_half
+        half_dist = min(raw_half, max(jaw_w * 0.64, eye_dist * 1.45)) if eye_dist > 8.0 else max_half
+        half_dist = max(half_dist, raw_half * 0.86)
+        if half_dist >= max(10.0, yh * 0.22) and jaw_w >= max(16.0, yw * 0.40):
+            extra_margin = max(4.0, min(14.0, half_dist * 0.12))
+            box_size = max(jaw_w * 1.12, half_dist * 2.0 + extra_margin)
+            # Center horizontally on jawline center, vertically on nose bridge + tiny downward bias for chin margin
+            rcx = (lx1 + lx2) * 0.5
+            rcy = nose_mid_y + extra_margin * 0.35
+            inv_rot = cv2.invertAffineTransform(m_rot)
+            world_c = _transform_points(np.array([[rcx, rcy]], dtype=np.float32), inv_rot)[0]
+            return (float(world_c[0]), float(world_c[1]), float(box_size), float(angle_deg))
 
-    pivot = ((yx1 + yx2) * 0.5, (yy1 + yy2) * 0.5)
-    extra_margin = max(6.0, min(16.0, yh * 0.08))
-    return (yx1, yy1, yx2, yy2 + extra_margin), pivot
+    box_size = max(yw * 1.08, yh * 1.06)
+    return ((yx1 + yx2) * 0.5, (yy1 + yy2) * 0.5 + yh * 0.04, float(box_size), 0.0)
 
 
-def _smooth_series(values: list[np.ndarray | None]) -> list[np.ndarray | None]:
-    """Interpolate 1-2 frame detection gaps and smooth contiguous vectors with a 5-frame kernel."""
+def _smooth_square_poses(values: list[np.ndarray | None]) -> list[np.ndarray | None]:
+    """Interpolate 1-2 frame gaps; smooth `box_size` & `angle_deg` heavily while keeping `(cx, cy)` zero-lag."""
     n = len(values)
     filled: list[np.ndarray | None] = [v.copy() if v is not None else None for v in values]
     i = 0
@@ -179,42 +188,54 @@ def _smooth_series(values: list[np.ndarray | None]) -> list[np.ndarray | None]:
         else:
             i += 1
 
-    weights = (0.12, 0.22, 0.32, 0.22, 0.12)
+    # Smooth scale & roll angle across 7 frames so crop size never pumps as mouth opens/closes;
+    # keep (cx, cy) tightly locked (0.72 current + 0.14 neighbors) so lips NEVER lag or slide during head motion!
+    w_scale = (0.08, 0.12, 0.18, 0.24, 0.18, 0.12, 0.08)
+    w_pos = (0.14, 0.72, 0.14)
     smoothed: list[np.ndarray | None] = [None] * n
     for idx in range(n):
         cur = filled[idx]
         if cur is None:
             continue
-        acc = np.zeros_like(cur, dtype=np.float64)
-        w_sum = 0.0
-        for offset, w in zip((-2, -1, 0, 1, 2), weights):
+        pos_acc = np.zeros(2, dtype=np.float64)
+        pos_w = 0.0
+        for offset, w in zip((-1, 0, 1), w_pos):
             nb = idx + offset
             if 0 <= nb < n and filled[nb] is not None:
-                acc += filled[nb].astype(np.float64) * w  # type: ignore[union-attr]
-                w_sum += w
-        smoothed[idx] = (acc / max(1e-6, w_sum)).astype(np.float32)
+                pos_acc += filled[nb][:2].astype(np.float64) * w  # type: ignore[index]
+                pos_w += w
+        sa_acc = np.zeros(2, dtype=np.float64)
+        sa_w = 0.0
+        for offset, w in zip((-3, -2, -1, 0, 1, 2, 3), w_scale):
+            nb = idx + offset
+            if 0 <= nb < n and filled[nb] is not None:
+                sa_acc += filled[nb][2:4].astype(np.float64) * w  # type: ignore[index]
+                sa_w += w
+        out_vec = np.array(
+            [
+                pos_acc[0] / max(1e-6, pos_w),
+                pos_acc[1] / max(1e-6, pos_w),
+                sa_acc[0] / max(1e-6, sa_w),
+                sa_acc[1] / max(1e-6, sa_w),
+            ],
+            dtype=np.float32,
+        )
+        smoothed[idx] = out_vec
     return smoothed
 
 
-def _compose_frame_to_256_matrix(
-    pivot: tuple[float, float],
+def _compose_isotropic_256_matrix(
+    cx: float,
+    cy: float,
+    box_size: float,
     angle_deg: float,
-    upright_box: tuple[float, float, float, float],
 ) -> np.ndarray:
-    """Single 2x3 affine matrix mapping original frame -> upright 256x256 MuseTalk crop (no double resample)."""
-    rx1, ry1, rx2, ry2 = upright_box
-    bw = max(24.0, rx2 - rx1)
-    bh = max(24.0, ry2 - ry1)
-    sx = 256.0 / bw
-    sy = 256.0 / bh
-
-    m_rot = cv2.getRotationMatrix2D(pivot, angle_deg, 1.0)  # 2x3
-    m_rot_3 = np.vstack([m_rot, [0.0, 0.0, 1.0]])
-    m_crop_3 = np.array(
-        [[sx, 0.0, -rx1 * sx], [0.0, sy, -ry1 * sy], [0.0, 0.0, 1.0]],
-        dtype=np.float64,
-    )
-    return (m_crop_3 @ m_rot_3)[:2, :].astype(np.float32)
+    """Single 2x3 isotropic (sx == sy) similarity matrix mapping frame -> upright 256x256 MuseTalk crop."""
+    scale = 256.0 / max(24.0, float(box_size))
+    mat = cv2.getRotationMatrix2D((cx, cy), angle_deg, scale)
+    mat[0, 2] += 128.0 - cx
+    mat[1, 2] += 128.0 - cy
+    return mat.astype(np.float32)
 
 
 def _build_feathered_mouth_mask_256(pts_256: np.ndarray | None) -> np.ndarray:
@@ -484,7 +505,7 @@ def run_job(job_path: Path, result_path: Path) -> None:
     if landmark_onnx_path is not None and landmark_onnx_path.exists():
         lm_sess = ort.InferenceSession(str(landmark_onnx_path), providers=["CPUExecutionProvider"])
 
-    # Pose vector per frame: [rx1, ry1, rx2, ry2, pivot_x, pivot_y, angle_deg]
+    # Isotropic square pose vector per frame: [cx, cy, box_size, angle_deg]
     raw_poses: list[np.ndarray | None] = []
     landmarks_list: list[np.ndarray | None] = []
     prev_yolo_box: tuple[float, float, float, float] | None = None
@@ -524,13 +545,8 @@ def run_job(job_path: Path, result_path: Path) -> None:
         faces_detected += 1
         pts = _detect_106_landmarks(lm_sess, frame, chosen_box) if lm_sess is not None else None
         angle_deg = _estimate_eye_roll_deg(pts)
-        upright_box, pivot = _compute_upright_pose_box(pts, chosen_box, angle_deg)
-        raw_poses.append(
-            np.array(
-                [upright_box[0], upright_box[1], upright_box[2], upright_box[3], pivot[0], pivot[1], angle_deg],
-                dtype=np.float32,
-            )
-        )
+        cx, cy, box_size, clean_ang = _compute_upright_square_pose(pts, chosen_box, angle_deg)
+        raw_poses.append(np.array([cx, cy, box_size, clean_ang], dtype=np.float32))
         landmarks_list.append(pts)
 
     del yolo
@@ -554,7 +570,7 @@ def run_job(job_path: Path, result_path: Path) -> None:
         )
         return
 
-    smooth_poses = _smooth_series(raw_poses)
+    smooth_poses = _smooth_square_poses(raw_poses)
     active_indices = [
         i for i in range(num_frames) if smooth_poses[i] is not None and speech_alpha[i] >= 0.02
     ]
@@ -627,10 +643,8 @@ def run_job(job_path: Path, result_path: Path) -> None:
             for fi in batch_ids:
                 pose = smooth_poses[fi]
                 assert pose is not None
-                ubox = (float(pose[0]), float(pose[1]), float(pose[2]), float(pose[3]))
-                pivot = (float(pose[4]), float(pose[5]))
-                angle = float(pose[6])
-                mat = _compose_frame_to_256_matrix(pivot, angle, ubox)
+                cx, cy, box_size, angle = float(pose[0]), float(pose[1]), float(pose[2]), float(pose[3])
+                mat = _compose_isotropic_256_matrix(cx, cy, box_size, angle)
                 crop_bgr = cv2.warpAffine(
                     frames[fi],
                     mat,
@@ -640,7 +654,7 @@ def run_job(job_path: Path, result_path: Path) -> None:
                 )
                 affine_mats.append(mat)
                 orig_256_list.append(crop_bgr)
-                face_scales.append(max(ubox[2] - ubox[0], ubox[3] - ubox[1]))
+                face_scales.append(box_size)
                 crops_rgb.append(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB))
 
             arr = np.stack(crops_rgb, axis=0).astype(np.float32) / 255.0

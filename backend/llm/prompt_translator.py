@@ -67,29 +67,22 @@ VIDEO_NEGATIVE_BASELINE = (
     "morphing limbs, deformed hands, extra fingers, extra toes, flickering, jitter, distorted face, "
     "unnatural motion, choppy movement, watermark, text, subtitles, captions, overlaid text"
 )
-_EXPLICIT_VISIBLE_TEXT_CUES: tuple[str, ...] = (
-    "subtítulo",
-    "subtitulo",
-    "subtítulos",
-    "subtitulos",
-    "cartel",
-    "letrero",
-    "póster",
-    "poster",
-    "logo",
-    "banner",
-    "texto en pantalla",
-    "con texto",
-    "escrito",
-    "título en pantalla",
-    "titulo en pantalla",
-    "on-screen text",
-    "subtitles",
-    "captions",
+_EXPLICIT_VISIBLE_TEXT_RE = re.compile(
+    r"\b(?:"
+    r"subt[íi]tulos?|cartel(?:es)?|letreros?|p[óo]ster(?:s)?|logos?|banners?|"
+    r"texto\s+en\s+pantalla|con\s+texto|t[íi]tulo\s+en\s+pantalla|"
+    r"escrito\s+en|texto\s+escrito|"
+    r"on-screen\s+text|subtitles|captions"
+    r")\b",
+    re.IGNORECASE,
 )
-_QUOTED_DIALOGUE_RE = re.compile(r'(?:"[^"\n]{2,}"|«[^»\n]{2,}»|“[^”\n]{2,}”)')
+_QUOTED_DIALOGUE_RE = re.compile(
+    r'(?:"[^"\n]{2,}"|«[^»\n]{2,}»|“[^”\n]{2,}”|(?<=[:\s])\'[^\'\n]{4,}\')'
+)
 _NARRATOR_CLAUSE_RE = re.compile(
-    r"\b(?:un|una|el|la)?\s*(?:narrador(?:a)?|locutor(?:a)?|voz\s+en\s+off|voiceover)\b[^,.;:]*[:\s]*",
+    r"\b(?:(?:un|una|el|la)\s+)?(?:narrador(?:a)?|locutor(?:a)?|voz\s+en\s+off|voiceover)"
+    r"(?:\s+(?:con\s+(?:voz\s+)?\w+|en\s+off|grave|suave|épica|epica|profunda|masculina|femenina|documental)){0,4}"
+    r"(?:\s+(?:dice|narra|explica|cuenta|habla|diciendo)(?:\s+en\s+off)?)?\s*[:,]?",
     re.IGNORECASE,
 )
 _SPEAKING_VERB_TAIL_RE = re.compile(
@@ -122,6 +115,11 @@ _ASPECT_OVERRIDE_MAP: dict[str, Literal["square", "portrait", "landscape"]] = {
 }
 
 
+def has_explicit_visible_text_request(user_prompt: str) -> bool:
+    """Return True only when the user explicitly requests visible signs/logos/subtitles on screen."""
+    return bool(_EXPLICIT_VISIBLE_TEXT_RE.search(user_prompt or ""))
+
+
 def strip_spoken_dialogue_for_visuals(user_prompt: str) -> str:
     """Remove spoken dialogue quotes and narrator cues before visual keyframe/video generation.
 
@@ -131,14 +129,13 @@ def strip_spoken_dialogue_for_visuals(user_prompt: str) -> str:
     raw = (user_prompt or "").strip()
     if not raw:
         return raw
-    low = raw.lower()
-    if any(cue in low for cue in _EXPLICIT_VISIBLE_TEXT_CUES):
+    if has_explicit_visible_text_request(raw):
         return raw
     cleaned = _QUOTED_DIALOGUE_RE.sub("", raw)
     cleaned = _NARRATOR_CLAUSE_RE.sub("", cleaned)
-    # Collapse dangling speaking intro phrases like "diciendo con calma: " -> "con expresión serena"
+    # Collapse dangling speaking intro phrases like "diciendo con calma: " -> "hablando con naturalidad"
     cleaned = re.sub(
-        r"\b(?:diciendo|dice|dicen|diga|digan)\s*(?:con\s+voz\s+\w+|con\s+calma|con\s+firmeza|suavemente|firmemente)?\s*[:,]?\s*(?=[,.;]|$)",
+        r"\b(?:diciendo|dice|dicen|diga|digan)\s*(?:en\s+off|con\s+(?:una\s+)?(?:voz\s+\w+|sonrisa|calma|firmeza)|suavemente|firmemente)?\s*[:,]?\s*(?=[,.;]|$)",
         "hablando con naturalidad ",
         cleaned,
         flags=re.IGNORECASE,
@@ -150,7 +147,7 @@ def strip_spoken_dialogue_for_visuals(user_prompt: str) -> str:
     return cleaned if len(cleaned) >= 12 else raw
 
 
-def sanitize_visual_video_prompt(prompt: str, *, allow_text: bool = False) -> str:
+def sanitize_visual_video_prompt(prompt: str, *, allow_text: bool = False, include_no_text_clause: bool = True) -> str:
     """Remove embedded spoken quotes and frozen-droplet skin phrases from English visual prompts."""
     out = (prompt or "").strip()
     if not out:
@@ -166,7 +163,12 @@ def sanitize_visual_video_prompt(prompt: str, *, allow_text: bool = False) -> st
     )
     out = re.sub(r"\s*,\s*,+", ", ", out)
     out = re.sub(r"\s{2,}", " ", out).strip(" ,")
-    if not allow_text and "no subtitles" not in out.lower() and "no on-screen text" not in out.lower():
+    if (
+        not allow_text
+        and include_no_text_clause
+        and "no subtitles" not in out.lower()
+        and "no on-screen text" not in out.lower()
+    ):
         out = f"{out.rstrip('.')}. Clean cinematic frame with no subtitles, captions, or on-screen text."
     return out
 VIDEO_WIDE_NEGATIVE_GUARDS = (
@@ -1680,6 +1682,11 @@ class PromptTranslator:
         # Stage 1 (deterministic, < 1 ms): fix known Spanish typos & keyboard transpositions
         stage1_clean, _ = normalize_user_prompt(raw_clean)
 
+        overrides = param_overrides or {}
+        is_video_keyframe = bool(overrides.get("for_video_keyframe"))
+        if is_video_keyframe:
+            stage1_clean = strip_spoken_dialogue_for_visuals(stage1_clean)
+
         # Stage 2 (warm contextual LLM proofreader, ~0.6 s, 0 extra VRAM): resolve remaining
         # Spanish typos using full sentence context BEFORE profile routing, framing & English translation
         proofread_ms = 0
@@ -1695,8 +1702,6 @@ class PromptTranslator:
             if validated_es:
                 clean_spanish = validated_es
 
-        overrides = param_overrides or {}
-        is_video_keyframe = bool(overrides.get("for_video_keyframe"))
         if is_video_keyframe:
             clean_spanish = strip_spoken_dialogue_for_visuals(clean_spanish)
 
@@ -1923,6 +1928,7 @@ class PromptTranslator:
     ) -> PromptPlan:
         """Translate a Spanish/English video prompt (T2V or I2V) into a validated Wan 2.2 PromptPlan."""
         stage1_clean, _ = normalize_user_prompt(raw_clean)
+        stage1_clean = strip_spoken_dialogue_for_visuals(stage1_clean)
         proofread_ms = 0
         clean_spanish = stage1_clean
         if not looks_like_english_only(stage1_clean) and len(stage1_clean.split()) >= 2:
@@ -2015,7 +2021,7 @@ class PromptTranslator:
             positive = str(raw_obj.get("positive_prompt") or "").strip()
             if len(positive) < 12:
                 raise PromptTranslationError("Missing or too-short `positive_prompt` in video LLM JSON.")
-            allow_txt = any(cue in clean_spanish.lower() for cue in _EXPLICIT_VISIBLE_TEXT_CUES)
+            allow_txt = has_explicit_visible_text_request(clean_spanish)
             positive = sanitize_visual_video_prompt(positive, allow_text=allow_txt)
             lang_issue = validate_english_visual_prompt(positive)
             if lang_issue is not None:
@@ -2364,9 +2370,14 @@ class PromptTranslator:
 
         effective_has_mask = has_mask or is_auto_masked
         is_video_keyframe = bool(param_overrides.get("for_video_keyframe"))
-        allow_keyframe_text = any(cue in user_prompt.lower() for cue in _EXPLICIT_VISIBLE_TEXT_CUES)
+        allow_keyframe_text = has_explicit_visible_text_request(user_prompt)
         if is_video_keyframe:
-            positive = sanitize_visual_video_prompt(positive, allow_text=allow_keyframe_text)
+            # Z-Image-Turbo runs at CFG=1.0 (negative ignored), so avoid priming "subtitles/text" tokens in positive prompt
+            positive = sanitize_visual_video_prompt(
+                positive,
+                allow_text=allow_keyframe_text,
+                include_no_text_clause=(image_engine != "z_image_turbo"),
+            )
 
         # Posture-coherent reinforcement for full-body framing (front-loaded for CLIP-L)
         if is_full_body and not effective_has_mask:
