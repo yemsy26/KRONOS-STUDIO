@@ -25,6 +25,105 @@ def _resolve_non_overlapping_starts(lines: list[SynthesizedLine], min_gap_s: flo
     return placed
 
 
+def build_speech_track_wav(
+    *,
+    dialogue_lines: list[SynthesizedLine],
+    duration_s: float,
+    output_path: Path,
+    only_on_camera: bool = True,
+    sample_rate: int = 16000,
+    timeout_sec: float = 45.0,
+) -> dict[str, Any]:
+    """Render a clean mono 16 kHz PCM WAV aligned to the exact final mix timeline for Lip-Sync.
+
+    Computes non-overlapping timestamps across ALL valid lines first (matching `mix_audio_into_video`),
+    then keeps only `on_camera=True` lines padded with exact silence elsewhere so the mouth stays
+    naturally closed during pauses and off-screen narration.
+    """
+    valid_all = [
+        ln for ln in dialogue_lines if ln.wav_path.exists() and ln.wav_path.stat().st_size > 44
+    ]
+    if not valid_all:
+        return {"created": False, "on_camera_count": 0, "active_intervals": []}
+
+    placed_all = _resolve_non_overlapping_starts(valid_all)
+    selected = (
+        [(ln, start_s) for ln, start_s in placed_all if ln.on_camera]
+        if only_on_camera
+        else placed_all
+    )
+    if not selected:
+        return {"created": False, "on_camera_count": 0, "active_intervals": []}
+
+    dur = max(0.5, float(duration_s))
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_exe = find_ffmpeg_executable()
+
+    cmd: list[str] = [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-y"]
+    filter_parts: list[str] = []
+    labels: list[str] = []
+    active_intervals: list[tuple[float, float]] = []
+
+    for pos, (ln, start_s) in enumerate(selected):
+        cmd.extend(["-i", str(ln.wav_path)])
+        delay_ms = max(0, round(start_s * 1000))
+        lbl = f"s{pos}"
+        filter_parts.append(
+            f"[{pos}:a]aformat=sample_rates={sample_rate}:channel_layouts=mono,"
+            f"adelay={delay_ms}|{delay_ms}[{lbl}]"
+        )
+        labels.append(f"[{lbl}]")
+        end_s = min(dur, round(start_s + max(0.15, ln.duration_s), 3))
+        if start_s < dur:
+            active_intervals.append((round(start_s, 3), end_s))
+
+    if len(labels) == 1:
+        filter_parts.append(
+            f"{labels[0]}apad=whole_dur={dur:.3f},atrim=0:{dur:.3f}[out]"
+        )
+    else:
+        filter_parts.append(
+            f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:dropout_transition=0:normalize=0,"
+            f"apad=whole_dur={dur:.3f},atrim=0:{dur:.3f}[out]"
+        )
+
+    cmd.extend(
+        [
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            "[out]",
+            "-c:a",
+            "pcm_s16le",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            "1",
+            str(dest),
+        ]
+    )
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
+    except subprocess.TimeoutExpired as exc:
+        dest.unlink(missing_ok=True)
+        raise MediaEngineError("Tiempo agotado al construir pista de voz para Lip-Sync.") from exc
+
+    if proc.returncode != 0 or not dest.exists() or dest.stat().st_size <= 44:
+        dest.unlink(missing_ok=True)
+        err = (proc.stderr or proc.stdout or "sin salida válida").strip()
+        raise MediaEngineError(f"ffmpeg falló al construir pista de voz para Lip-Sync: {err}")
+
+    return {
+        "created": True,
+        "output_path": dest,
+        "on_camera_count": len(selected),
+        "speakers": sorted({ln.speaker_id for ln, _ in selected}),
+        "active_intervals": active_intervals,
+        "duration_s": round(dur, 3),
+    }
+
+
 def mix_audio_into_video(
     *,
     video_path: Path,

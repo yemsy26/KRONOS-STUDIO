@@ -11,8 +11,10 @@ from PIL import Image
 
 from backend.audio_engine import (
     AudioScript,
+    LocalLipSyncClient,
     LocalTTSClient,
     SynthesizedLine,
+    build_speech_track_wav,
     detect_audio_intent,
     has_audio_stream,
     mix_audio_into_video,
@@ -491,4 +493,365 @@ async def test_orchestrator_automatically_adds_multi_voice_and_foley_to_video(tm
     assert p["audio_has_foley"] is True
     assert p["audio_speakers"] == ["guerrera", "narrador"]
     assert p["audio_lufs"] == -14.0
+    assert list(settings.temp_dir.glob("audio_*")) == []
+
+
+async def test_lipsync_on_camera_intent_and_speech_track_builder(tmp_path: Path) -> None:
+    # 1. Pure off-camera narration must NOT trigger lip-sync
+    i_off = detect_audio_intent("un documental del espacio narrado por una voz en off épica")
+    assert i_off.wants_dialogue is True
+    assert i_off.wants_lipsync is False
+
+    # 2. On-camera talking character MUST trigger lip-sync
+    i_on = detect_audio_intent('una mujer mirando a la cámara diciendo "Bienvenidos a Kronos"')
+    assert i_on.wants_dialogue is True
+    assert i_on.wants_lipsync is True
+
+    # 3. Mixed cast: narrador forced off-camera, visible character stays on_camera=True
+    llm = ScriptedAudioLLM(
+        responses=[
+            (
+                '{"foley_prompt": "gentle wind across courtyard", '
+                '"cast": ['
+                '{"speaker_id": "narrador", "voice_description": "Deep Spanish male narrator voice in his 40s", "language": "Spanish"}, '
+                '{"speaker_id": "guerrera", "voice_description": "Strong young Spanish female voice in her 20s", "language": "Spanish"}'
+                '], '
+                '"dialogue_lines": ['
+                '{"speaker_id": "narrador", "text": "Todo comenzó al alba.", "start_s": 0.1, "emotion": "calm", "on_camera": true}, '
+                '{"speaker_id": "guerrera", "text": "Hoy cambiamos el destino.", "start_s": 0.4, "emotion": "determined", "on_camera": true}'
+                ']}'
+            )
+        ]
+    )
+    script = await plan_audio_script(
+        client=llm,
+        model_id="qwen3-vl:8b-instruct",
+        user_prompt="un narrador introduce la escena y la guerrera mirando a la cámara habla",
+        scene_context="Female warrior looking into camera in morning light.",
+        duration_s=3.0,
+        wants_dialogue=True,
+    )
+    by_speaker = {ln.speaker_id: ln for ln in script.dialogue_lines}
+    assert by_speaker["narrador"].on_camera is False
+    assert by_speaker["guerrera"].on_camera is True
+
+    # 4. build_speech_track_wav respects global non-overlapping timing while exporting ONLY on-camera audio
+    v_narr = tmp_path / "narr.wav"
+    v_char = tmp_path / "char.wav"
+    _make_wav_tone(v_narr, freq_hz=220, duration_s=0.8)
+    _make_wav_tone(v_char, freq_hz=440, duration_s=0.7)
+
+    lines = [
+        SynthesizedLine(
+            index=0, speaker_id="narrador", wav_path=v_narr, sample_rate=24000, duration_s=0.8, start_s=0.1, on_camera=False
+        ),
+        SynthesizedLine(
+            index=1, speaker_id="guerrera", wav_path=v_char, sample_rate=24000, duration_s=0.7, start_s=0.4, on_camera=True
+        ),
+    ]
+    out_wav = tmp_path / "on_cam_only.wav"
+    track = build_speech_track_wav(dialogue_lines=lines, duration_s=2.6, output_path=out_wav, only_on_camera=True)
+    assert track["created"] is True
+    assert track["on_camera_count"] == 1
+    assert track["speakers"] == ["guerrera"]
+    assert out_wav.exists() and out_wav.stat().st_size > 1000
+    # Guerrera's line requested 0.4s, pushed cleanly past narrador (0.1 + 0.8 + 0.14 = 1.04s)
+    assert len(track["active_intervals"]) == 1
+    t_start, t_end = track["active_intervals"][0]
+    assert t_start >= 1.0 and t_end > t_start
+
+    # Pure off-camera lines produce created=False
+    off_only = [lines[0]]
+    track_off = build_speech_track_wav(
+        dialogue_lines=off_only, duration_s=2.6, output_path=tmp_path / "none.wav", only_on_camera=True
+    )
+    assert track_off["created"] is False
+
+
+async def test_orchestrator_autonomous_lipsync_on_camera_vs_voiceover(tmp_path: Path) -> None:
+    mp4_fixture = tmp_path / "raw_talk.mp4"
+    _make_silent_mp4(mp4_fixture, duration_s=2.4)
+    v1_wav = tmp_path / "v1.wav"
+    v2_wav = tmp_path / "v2.wav"
+    foley_wav = tmp_path / "foley.wav"
+    _make_wav_tone(v1_wav, freq_hz=230, duration_s=0.6)
+    _make_wav_tone(v2_wav, freq_hz=460, duration_s=0.6)
+    _make_wav_tone(foley_wav, freq_hz=120, duration_s=2.4)
+
+    models_dir = tmp_path / "models"
+    for sub in (
+        "diffusion_models",
+        "loras",
+        "text_encoders",
+        "vae",
+        "lipsync/musetalk_v15/musetalkV15",
+        "lipsync/musetalk_v15/sd-vae-ft-mse",
+        "lipsync/musetalk_v15/whisper-tiny",
+        "ultralytics/bbox",
+    ):
+        (models_dir / sub).mkdir(parents=True, exist_ok=True)
+    fake_py = tmp_path / "python.exe"
+    fake_py.write_bytes(b"mock")
+    settings = Settings(
+        _env_file=None,
+        kronos_data_dir=tmp_path / "data",
+        comfyui_models_root=models_dir,
+        comfyui_python=fake_py,
+    )
+    settings.ensure_data_dirs()
+    for rel in (
+        f"diffusion_models/{settings.wan_a14b_i2v_high}",
+        f"diffusion_models/{settings.wan_a14b_i2v_low}",
+        f"loras/{settings.wan_a14b_i2v_lora_high}",
+        f"loras/{settings.wan_a14b_i2v_lora_low}",
+        f"text_encoders/{settings.wan_text_encoder}",
+        f"vae/{settings.wan_21_vae}",
+    ):
+        (models_dir / rel).write_bytes(b"mock")
+
+    # Capability probe: False before MuseTalk files exist, True once present
+    real_ls_probe = LocalLipSyncClient(settings)
+    assert real_ls_probe.detect_capabilities()["available"] is False
+    for rel in (
+        "lipsync/musetalk_v15/musetalkV15/unet.pth",
+        "lipsync/musetalk_v15/musetalkV15/musetalk.json",
+        "lipsync/musetalk_v15/sd-vae-ft-mse/diffusion_pytorch_model.safetensors",
+        "lipsync/musetalk_v15/whisper-tiny/model.safetensors",
+        "ultralytics/bbox/face_yolov8m.pt",
+    ):
+        (models_dir / rel).write_bytes(b"mock")
+    assert real_ls_probe.detect_capabilities()["available"] is True
+
+    db = Database(settings.db_path)
+    db.initialize()
+    repo = KronosRepository(db)
+    chat = repo.create_chat(
+        title="LipSync Test",
+        brain_provider="ollama",
+        brain_model="qwen3-vl:8b-instruct",
+        profile_id="auto",
+    )
+    start_img = settings.outputs_dir / "speaker.png"
+    Image.new("RGB", (320, 192), (90, 80, 110)).save(start_img)
+    sbytes = start_img.read_bytes()
+    start_asset = repo.create_asset(
+        chat_id=chat["id"],
+        role="output",
+        asset_type="image",
+        file_path="outputs/speaker.png",
+        original_filename="speaker.png",
+        mime_type="image/png",
+        width=320,
+        height=192,
+        size_bytes=len(sbytes),
+        sha256=hashlib.sha256(sbytes).hexdigest(),
+    )
+
+    class StubVideoEngine(BaseMediaEngine):
+        modality = "video"
+        engine_name = "comfyui_wan22_a14b"
+
+        async def health(self) -> EngineHealthStatus:
+            return EngineHealthStatus(
+                engine_name=self.engine_name,
+                modality="video",
+                online=True,
+                base_url="http://127.0.0.1:8188",
+            )
+
+        async def ensure_running(self) -> dict[str, Any]:
+            return {"started": False, "online": True}
+
+        async def execute(
+            self,
+            *,
+            plan: PromptPlan,
+            generation_id: str,
+            output_dir: Path,
+            input_image_path: Path | None = None,
+            mask_image_path: Path | None = None,
+            progress_callback: ProgressCallback | None = None,
+        ) -> MediaExecutionResult:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            out = output_dir / f"{generation_id}.mp4"
+            raw = mp4_fixture.read_bytes()
+            out.write_bytes(raw)
+            return MediaExecutionResult(
+                modality="video",
+                mode="video",
+                engine_name=self.engine_name,
+                checkpoint_name=plan.checkpoint_name,
+                output_path=out,
+                relative_path=f"outputs/{out.name}",
+                mime_type="video/mp4",
+                width=320,
+                height=192,
+                size_bytes=len(raw),
+                sha256=hashlib.sha256(raw).hexdigest(),
+                prompt_id="ls-001",
+                duration_ms=150,
+                duration_ms_media=2400,
+                fps=24,
+                frame_count=58,
+            )
+
+        async def get_audio_capabilities(self) -> dict[str, Any]:
+            return {"available": True}
+
+        async def generate_video_foley(
+            self,
+            *,
+            video_path: Path,
+            duration_s: float,
+            prompt: str,
+            negative_prompt: str,
+            output_path: Path,
+            seed: int = 42,
+        ) -> Path:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(foley_wav.read_bytes())
+            return output_path
+
+        async def interrupt(self) -> bool:
+            return True
+
+        async def free_memory(self) -> bool:
+            return True
+
+    class FakeTTS(LocalTTSClient):
+        def detect_capabilities(self) -> dict[str, Any]:
+            return {"available": True, "qwen3_voicedesign_ready": True}
+
+        async def synthesize_script(
+            self,
+            *,
+            script: AudioScript,
+            output_dir: Path,
+            timeout_sec: float = 240.0,
+        ) -> list[SynthesizedLine]:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            srcs = [v1_wav, v2_wav]
+            out: list[SynthesizedLine] = []
+            for idx, ln in enumerate(script.dialogue_lines):
+                dst = output_dir / f"v_{idx}.wav"
+                dst.write_bytes(srcs[idx % len(srcs)].read_bytes())
+                out.append(
+                    SynthesizedLine(
+                        index=idx,
+                        speaker_id=ln.speaker_id,
+                        wav_path=dst,
+                        sample_rate=24000,
+                        duration_s=0.6,
+                        start_s=ln.start_s,
+                        on_camera=ln.on_camera,
+                    )
+                )
+            return out
+
+    class FakeLipSync(LocalLipSyncClient):
+        def __init__(self, cfg: Settings) -> None:
+            super().__init__(cfg)
+            self.calls: list[dict[str, Any]] = []
+
+        def detect_capabilities(self) -> dict[str, Any]:
+            return {"available": True, "engine": "musetalk_v15"}
+
+        async def sync_video(
+            self,
+            *,
+            video_path: Path,
+            speech_wav_path: Path,
+            output_path: Path,
+            active_intervals: list[tuple[float, float]] | None = None,
+            batch_size: int = 8,
+            timeout_sec: float = 240.0,
+        ) -> dict[str, Any]:
+            self.calls.append(
+                {
+                    "speech_exists": speech_wav_path.exists(),
+                    "active_intervals": list(active_intervals or []),
+                }
+            )
+            output_path.write_bytes(video_path.read_bytes())
+            return {
+                "ok": True,
+                "synced": True,
+                "engine": "musetalk_v15",
+                "frames_synced": 22,
+                "faces_detected": 22,
+                "vram_peak_mb": 2450,
+            }
+
+    fake_ls = FakeLipSync(settings)
+    llm = ScriptedAudioLLM(
+        responses=[
+            # Run 1 (on-camera speaking character): motion plan + audio script
+            (
+                '{"scene_context": "A presenter looking into the camera in a bright studio.", '
+                '"positive_prompt": "The presenter smiles warmly and speaks naturally to camera with subtle head nods.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Speak to camera.", '
+                '"assistant_reply": "Animando presentadora con voz realista y lip-sync.", "reasoning": "Lip-sync."}'
+            ),
+            (
+                '{"foley_prompt": "subtle quiet studio room ambience", '
+                '"cast": [{"speaker_id": "presentadora", "voice_description": "Warm natural Spanish female presenter in her 30s", "language": "Spanish"}], '
+                '"dialogue_lines": [{"speaker_id": "presentadora", "text": "Bienvenidos a Kronos Studio.", "start_s": 0.2, "emotion": "warm", "on_camera": true}]}'
+            ),
+            # Run 2 (pure off-camera narrator): motion plan + audio script
+            (
+                '{"scene_context": "Wide mountain panorama at sunrise.", '
+                '"positive_prompt": "Slow cloud drift over mountain peaks at sunrise.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Drift clouds.", '
+                '"assistant_reply": "Animando paisaje con narración en off.", "reasoning": "Off-camera."}'
+            ),
+            (
+                '{"foley_prompt": "soft mountain wind breeze", '
+                '"cast": [{"speaker_id": "narrador", "voice_description": "Deep documentary Spanish male narrator in his 50s", "language": "Spanish"}], '
+                '"dialogue_lines": [{"speaker_id": "narrador", "text": "Al amanecer despierta la montaña.", "start_s": 0.2, "emotion": "calm", "on_camera": false}]}'
+            ),
+        ]
+    )
+    orch = KronosOrchestrator(
+        settings=settings,
+        repository=repo,
+        vram_manager=StubAudioVRAM(settings),
+        ollama_client=llm,
+        lmstudio_client=llm,
+        image_engine=StubVideoEngine(),
+        tts_client=FakeTTS(settings),
+        lipsync_client=fake_ls,
+    )
+
+    # Case A: On-camera speaker -> MuseTalk lip-sync triggers cleanly
+    res_on = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt='anima esta imagen con la mujer mirando a la cámara diciendo "Bienvenidos a Kronos Studio"',
+        modality="video",
+        video_engine="wan22_a14b_cine",
+        input_asset_id=start_asset["id"],
+        quality_preset="fast",
+    )
+    p_on = res_on.generation["params"]
+    assert p_on["audio_mixed"] is True
+    assert p_on["audio_lipsync"] is True
+    assert p_on["audio_lipsync_frames"] == 22
+    assert len(fake_ls.calls) == 1
+    assert fake_ls.calls[0]["speech_exists"] is True
+    assert len(fake_ls.calls[0]["active_intervals"]) == 1
+    assert has_audio_stream(settings.data_path / res_on.output_asset["file_path"]) is True
+
+    # Case B: Pure off-camera voiceover -> MuseTalk lip-sync MUST NOT run
+    res_off = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="anima esta imagen narrado por una voz en off documental",
+        modality="video",
+        video_engine="wan22_a14b_cine",
+        input_asset_id=start_asset["id"],
+        quality_preset="fast",
+    )
+    p_off = res_off.generation["params"]
+    assert p_off["audio_mixed"] is True
+    assert p_off["audio_has_dialogue"] is True
+    assert "audio_lipsync" not in p_off
+    assert len(fake_ls.calls) == 1
     assert list(settings.temp_dir.glob("audio_*")) == []

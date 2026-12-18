@@ -18,8 +18,10 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
 from backend.audio_engine import (
+    LocalLipSyncClient,
     LocalTTSClient,
     SynthesizedLine,
+    build_speech_track_wav,
     detect_audio_intent,
     mix_audio_into_video,
     plan_audio_script,
@@ -177,6 +179,7 @@ class KronosOrchestrator:
         prompt_translator: PromptTranslator | None = None,
         image_engine: BaseMediaEngine | None = None,
         tts_client: LocalTTSClient | None = None,
+        lipsync_client: LocalLipSyncClient | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.repo = repository
@@ -186,6 +189,7 @@ class KronosOrchestrator:
         self.translator = prompt_translator or PromptTranslator()
         self.image_engine: BaseMediaEngine = image_engine or ComfyUIClient(self.settings)
         self.tts_client: LocalTTSClient = tts_client or LocalTTSClient(self.settings)
+        self.lipsync_client: LocalLipSyncClient = lipsync_client or LocalLipSyncClient(self.settings)
 
         self._active_generation_id: str | None = None
         self._cancel_requested_for: set[str] = set()
@@ -322,6 +326,7 @@ class KronosOrchestrator:
                     scene_context=scene_context,
                     duration_s=duration_s,
                     wants_dialogue=can_tts,
+                    wants_lipsync=audio_intent.wants_lipsync,
                     wants_music=audio_intent.wants_music,
                     shot_actions=shot_actions,
                     context_length=self.settings.lmstudio_context_length,
@@ -374,6 +379,77 @@ class KronosOrchestrator:
                     )
                     synth_lines = []
 
+            # 2b. Autonomous Lip-Sync (MuseTalk 1.5 fp16 isolated GPU subprocess) ONLY for on-camera speakers
+            lipsync_applied = False
+            lipsync_frames = 0
+            lipsync_reason = ""
+            on_camera_lines = [ln for ln in synth_lines if ln.on_camera]
+            if on_camera_lines and self.lipsync_client.detect_capabilities().get("available"):
+                self._check_cancelled(gen_id)
+                st_ls = await begin_stage(
+                    "audio_lipsync",
+                    "Sincronizando labios con el diálogo en pantalla (MuseTalk 1.5)...",
+                )
+                try:
+                    track_info = await asyncio.to_thread(
+                        build_speech_track_wav,
+                        dialogue_lines=synth_lines,
+                        duration_s=duration_s,
+                        output_path=audio_tmp / "on_camera_speech.wav",
+                        only_on_camera=True,
+                    )
+                    if track_info.get("created"):
+                        lipsynced_mp4 = audio_tmp / "lipsynced.mp4"
+                        sync_res = await self.lipsync_client.sync_video(
+                            video_path=video_path,
+                            speech_wav_path=Path(track_info["output_path"]),
+                            output_path=lipsynced_mp4,
+                            active_intervals=track_info.get("active_intervals"),
+                        )
+                        if (
+                            sync_res.get("synced")
+                            and lipsynced_mp4.exists()
+                            and lipsynced_mp4.stat().st_size > 1024
+                        ):
+                            lipsynced_mp4.replace(video_path)
+                            lipsync_applied = True
+                            lipsync_frames = int(sync_res.get("frames_synced") or 0)
+                            await end_stage(
+                                st_ls,
+                                "audio_lipsync",
+                                f"Lip-Sync aplicado ({lipsync_frames} cuadros sincronizados con MuseTalk 1.5).",
+                                details={
+                                    "engine": "musetalk_v15",
+                                    "frames_synced": lipsync_frames,
+                                    "faces_detected": int(sync_res.get("faces_detected") or 0),
+                                    "vram_peak_mb": int(sync_res.get("vram_peak_mb") or 0),
+                                },
+                            )
+                        else:
+                            lipsync_reason = str(sync_res.get("reason") or "sin rostro visible")
+                            await end_stage(
+                                st_ls,
+                                "audio_lipsync",
+                                f"Lip-Sync omitido automáticamente ({lipsync_reason}).",
+                                status="skipped",
+                                details={"reason": lipsync_reason},
+                            )
+                    else:
+                        await end_stage(
+                            st_ls,
+                            "audio_lipsync",
+                            "Lip-Sync omitido (sin diálogo en pantalla activo).",
+                            status="skipped",
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    lipsync_reason = str(exc)
+                    await end_stage(
+                        st_ls,
+                        "audio_lipsync",
+                        f"Lip-Sync omitido de forma segura: {exc}",
+                        status="skipped",
+                    )
+
             # 3. Synchronized Video-to-Audio Foley/Ambience via ComfyUI-MMAudio
             foley_path: Path | None = None
             if can_foley and callable(foley_gen_fn):
@@ -425,6 +501,10 @@ class KronosOrchestrator:
                 target_lufs=-14.0,
             )
             mix_info["foley_prompt"] = script.foley_prompt
+            mix_info["lipsync_applied"] = lipsync_applied
+            mix_info["lipsync_frames"] = lipsync_frames
+            if lipsync_applied:
+                mix_info["lipsync_engine"] = "musetalk_v15"
             await end_stage(
                 st_mix,
                 "audio_mix",
@@ -1553,6 +1633,11 @@ class KronosOrchestrator:
                         if audio_mix_info.get("speakers"):
                             director_params["audio_speakers"] = audio_mix_info["speakers"]
                         director_params["audio_lufs"] = audio_mix_info.get("target_lufs", -14.0)
+                        if audio_mix_info.get("lipsync_applied"):
+                            director_params["audio_lipsync"] = True
+                            director_params["audio_lipsync_frames"] = int(
+                                audio_mix_info.get("lipsync_frames") or 0
+                            )
                     if auto_keyframe_t2v and keyframe_asset is not None:
                         director_params["auto_keyframe_t2v"] = True
                         director_params["keyframe_asset_id"] = keyframe_asset["id"]
@@ -2124,6 +2209,11 @@ class KronosOrchestrator:
                         if single_audio_info.get("speakers"):
                             final_params["audio_speakers"] = single_audio_info["speakers"]
                         final_params["audio_lufs"] = single_audio_info.get("target_lufs", -14.0)
+                        if single_audio_info.get("lipsync_applied"):
+                            final_params["audio_lipsync"] = True
+                            final_params["audio_lipsync_frames"] = int(
+                                single_audio_info.get("lipsync_frames") or 0
+                            )
                     if qc_metrics.analyzed:
                         final_params["qc_motion_score"] = qc_metrics.motion_score
                         final_params["qc_color_drift"] = qc_metrics.color_drift

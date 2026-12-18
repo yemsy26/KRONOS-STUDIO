@@ -67,6 +67,75 @@ DIALOGUE_INTENT_CUES: tuple[str, ...] = (
     "saying",
     "talking",
 )
+OFF_CAMERA_NARRATION_CUES: tuple[str, ...] = (
+    "voz en off",
+    "voiceover",
+    "voice over",
+    "narrado",
+    "narrador",
+    "narradora",
+    "narración",
+    "narracion",
+    "locutor",
+    "locutora",
+    "narrator",
+    "announcer",
+)
+ON_CAMERA_SPEECH_CUES: tuple[str, ...] = (
+    "mirando a la cámara",
+    "mirando a la camara",
+    "a cámara",
+    "a camara",
+    "hablando",
+    "habla ",
+    "hablan ",
+    "diciendo",
+    "dice ",
+    "dicen ",
+    "diga ",
+    "digan ",
+    "conversación",
+    "conversacion",
+    "conversan",
+    "conversando",
+    "diálogo",
+    "dialogo",
+    "charlan",
+    "responde",
+    "pregunta",
+    "susurra",
+    "susurrando",
+    "grita",
+    "gritando",
+    "exclama",
+    "cantando",
+    "canta ",
+    "sincronizando labios",
+    "lip sync",
+    "lipsync",
+    "boca moviéndose",
+    "boca moviendose",
+    "mueve los labios",
+    "speaking to camera",
+    "talking to camera",
+    "talking",
+    "speaking",
+    "saying",
+)
+OFF_CAMERA_SPEAKER_IDS: frozenset[str] = frozenset(
+    {
+        "narrador",
+        "narradora",
+        "narrator",
+        "voz_en_off",
+        "voiceover",
+        "voice_over",
+        "locutor",
+        "locutora",
+        "announcer",
+        "off",
+    }
+)
 MUSIC_INTENT_CUES: tuple[str, ...] = (
     "música",
     "musica",
@@ -87,11 +156,12 @@ _QUOTED_SPEECH_RE = re.compile(r'(?:"[^"]{4,}"|«[^»]{4,}»|“[^”]{4,}”)')
 
 
 class AudioIntent(BaseModel):
-    """Autonomous decision on whether a video needs ambient Foley and/or multi-voice speech."""
+    """Autonomous decision on whether a video needs ambient Foley, multi-voice speech, and lip-sync."""
 
     enabled: bool = True
     wants_foley: bool = True
     wants_dialogue: bool = False
+    wants_lipsync: bool = False
     wants_music: bool = False
     reason: str = ""
 
@@ -111,6 +181,7 @@ class DialogueLine(BaseModel):
     text: str = Field(min_length=2, max_length=420)
     start_s: float = Field(default=0.2, ge=0.0)
     emotion: str = "natural"
+    on_camera: bool = False
 
 
 class AudioScript(BaseModel):
@@ -142,15 +213,24 @@ def detect_audio_intent(user_prompt: str) -> AudioIntent:
         _QUOTED_SPEECH_RE.search(raw)
     )
     wants_music = any(cue in low for cue in MUSIC_INTENT_CUES)
-    reason = (
-        "Voces realistas + Foley sincronizado"
-        if wants_dialogue
-        else ("Foley ambiental + música" if wants_music else "Foley ambiental sincronizado")
-    )
+    has_off_camera_cue = any(cue in low for cue in OFF_CAMERA_NARRATION_CUES)
+    has_on_camera_cue = any(cue in low for cue in ON_CAMERA_SPEECH_CUES)
+    # Trigger lip-sync when a visible character speaks on screen; keep OFF for pure off-screen narration/voiceover.
+    wants_lipsync = bool(wants_dialogue and (has_on_camera_cue or not has_off_camera_cue))
+
+    if wants_dialogue and wants_lipsync:
+        reason = "Voces realistas + Lip-Sync + Foley sincronizado"
+    elif wants_dialogue:
+        reason = "Narración realista en off + Foley sincronizado"
+    elif wants_music:
+        reason = "Foley ambiental + música"
+    else:
+        reason = "Foley ambiental sincronizado"
     return AudioIntent(
         enabled=True,
         wants_foley=True,
         wants_dialogue=wants_dialogue,
+        wants_lipsync=wants_lipsync,
         wants_music=wants_music,
         reason=reason,
     )
@@ -173,6 +253,7 @@ async def plan_audio_script(
     scene_context: str,
     duration_s: float,
     wants_dialogue: bool,
+    wants_lipsync: bool | None = None,
     wants_music: bool = False,
     shot_actions: list[str] | None = None,
     context_length: int | None = None,
@@ -180,6 +261,16 @@ async def plan_audio_script(
     """Plan realistic Foley soundscape and (when requested) timed multi-voice Spanish dialogue."""
     dur = max(2.0, round(float(duration_s), 1))
     default_neg = _default_foley_negative(wants_dialogue=wants_dialogue, wants_music=wants_music)
+    default_on_camera = (
+        bool(wants_lipsync)
+        if wants_lipsync is not None
+        else detect_audio_intent(user_prompt).wants_lipsync
+    )
+    prompt_low = f" {(user_prompt or '').lower()} "
+    narrator_explicitly_on_camera = any(
+        cue in prompt_low
+        for cue in ("narrador en cámara", "narrador en camara", "narrador mirando", "presentador mirando")
+    )
 
     # Fast deterministic path for short ambient-only clips without dialogue if LLM fails or as baseline
     max_words_total = max(6, int(dur * 2.2))
@@ -195,6 +286,7 @@ async def plan_audio_script(
         "  * For each character's `voice_description`, write a rich natural English acoustic description "
         "(age, gender, vocal timbre, pitch, neutral Latin American Spanish or Spain Spanish accent, natural human breathing and pacing — NEVER robotic).\n"
         "  * Write natural, emotionally authentic `dialogue_lines` in Spanish (matching the user's language) with realistic `start_s` timestamps strictly inside `[0.1, duration - 0.8]`.\n"
+        "  * For each line set `on_camera` to `true` ONLY when a visible character on screen physically speaks that line (enables automatic lip-sync), and `false` for off-screen narrators / voiceover.\n"
         "  * Preserve any exact quoted lines the user wrote.\n"
         if wants_dialogue
         else "- NO SPOKEN DIALOGUE requested: set `cast` to `[]` and `dialogue_lines` to `[]`.\n"
@@ -214,7 +306,7 @@ async def plan_audio_script(
         "- Return ONLY ONE strict JSON object with NO markdown fences:\n"
         '{"foley_prompt":"<concise English diegetic SFX & ambience>",'
         '"cast":[{"speaker_id":"narrador","voice_description":"<rich English voice timbre/age/pacing description>","language":"Spanish"}],'
-        '"dialogue_lines":[{"speaker_id":"narrador","text":"<natural Spanish spoken line>","start_s":0.2,"emotion":"calm"}]}'
+        '"dialogue_lines":[{"speaker_id":"narrador","text":"<natural Spanish spoken line>","start_s":0.2,"emotion":"calm","on_camera":false}]}'
     )
     user_msg = (
         f"User request: {user_prompt}\n"
@@ -284,8 +376,22 @@ async def plan_audio_script(
             except (TypeError, ValueError):
                 start_s = 0.2
             emotion = str(item.get("emotion") or "natural").strip()[:40]
+            raw_on_cam = item.get("on_camera")
+            is_off_speaker = sid in OFF_CAMERA_SPEAKER_IDS and not narrator_explicitly_on_camera
+            if is_off_speaker:
+                on_camera = False
+            elif isinstance(raw_on_cam, bool):
+                on_camera = raw_on_cam
+            else:
+                on_camera = default_on_camera
             dialogue_lines.append(
-                DialogueLine(speaker_id=sid, text=txt[:400], start_s=round(start_s, 2), emotion=emotion)
+                DialogueLine(
+                    speaker_id=sid,
+                    text=txt[:400],
+                    start_s=round(start_s, 2),
+                    emotion=emotion,
+                    on_camera=on_camera,
+                )
             )
         dialogue_lines.sort(key=lambda ln: ln.start_s)
 
