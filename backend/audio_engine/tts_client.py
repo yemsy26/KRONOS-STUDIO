@@ -45,19 +45,36 @@ class LocalTTSClient:
         return self.settings.comfyui_models_root / "tts" / "qwen3_tts_voicedesign"
 
     @property
+    def f5_spanish_dir(self) -> Path:
+        return self.settings.comfyui_models_root / "tts" / "f5_spanish"
+
+    @property
     def f5_spanish_ckpt(self) -> Path:
-        return self.settings.comfyui_models_root / "tts" / "f5_spanish" / "model_1250000.safetensors"
+        return self.f5_spanish_dir / "model_1250000.safetensors"
+
+    @property
+    def f5_spanish_vocab(self) -> Path:
+        return self.f5_spanish_dir / "vocab.txt"
+
+    @property
+    def f5_vocos_dir(self) -> Path:
+        return self.f5_spanish_dir / "vocos"
 
     def detect_capabilities(self) -> dict[str, Any]:
         py_ok = self.runtime_python.exists()
         qwen_ready = py_ok and (self.qwen_tts_dir / "model.safetensors").exists()
-        f5_ready = py_ok and self.f5_spanish_ckpt.exists()
+        vocos_ok = self.f5_vocos_dir.exists() and (
+            (self.f5_vocos_dir / "pytorch_model.bin").exists()
+            or (self.f5_vocos_dir / "model.safetensors").exists()
+        )
+        f5_ready = py_ok and self.f5_spanish_ckpt.exists() and self.f5_spanish_vocab.exists() and vocos_ok
         return {
-            "available": qwen_ready,
+            "available": qwen_ready or f5_ready,
             "qwen3_voicedesign_ready": qwen_ready,
             "f5_spanish_ready": f5_ready,
             "runtime_python": str(self.runtime_python),
             "qwen_tts_dir": str(self.qwen_tts_dir),
+            "f5_spanish_dir": str(self.f5_spanish_dir),
         }
 
     async def synthesize_script(
@@ -65,6 +82,7 @@ class LocalTTSClient:
         *,
         script: AudioScript,
         output_dir: Path,
+        voice_references: dict[str, dict[str, str]] | None = None,
         timeout_sec: float = 240.0,
     ) -> list[SynthesizedLine]:
         """Synthesize all dialogue lines in `script` into WAV files inside `output_dir`."""
@@ -96,6 +114,10 @@ class LocalTTSClient:
 
             job_payload = {
                 "qwen_model_dir": str(self.qwen_tts_dir),
+                "f5_spanish_ckpt": str(self.f5_spanish_ckpt),
+                "f5_spanish_vocab": str(self.f5_spanish_vocab),
+                "f5_vocos_dir": str(self.f5_vocos_dir),
+                "voice_references": voice_references or {},
                 "cast": [c.model_dump() for c in script.cast],
                 "lines": lines_payload,
             }

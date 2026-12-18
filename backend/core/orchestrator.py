@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from backend.audio_engine import (
     AudioIntent,
+    ChatVoiceBank,
     LocalLipSyncClient,
     LocalMusicClient,
     LocalTTSClient,
@@ -201,6 +202,7 @@ class KronosOrchestrator:
         lipsync_client: LocalLipSyncClient | None = None,
         music_client: LocalMusicClient | None = None,
         upscaler_client: LocalVideoUpscalerClient | None = None,
+        voice_bank: ChatVoiceBank | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.repo = repository
@@ -214,6 +216,9 @@ class KronosOrchestrator:
         self.music_client: LocalMusicClient = music_client or LocalMusicClient(self.settings)
         self.upscaler_client: LocalVideoUpscalerClient = upscaler_client or LocalVideoUpscalerClient(
             self.settings
+        )
+        self.voice_bank: ChatVoiceBank = voice_bank or ChatVoiceBank(
+            self.settings.data_path / "voices"
         )
 
         self._active_generation_id: str | None = None
@@ -398,6 +403,8 @@ class KronosOrchestrator:
         height: int | None = None,
         allow_upscale: bool = True,
         audio_intent_override: AudioIntent | None = None,
+        chat_id: str | None = None,
+        allow_voice_clone: bool = True,
         begin_stage: Any,
         end_stage: Any,
     ) -> dict[str, Any]:
@@ -441,12 +448,17 @@ class KronosOrchestrator:
                 "audio_plan",
                 f"Diseñando audio autónomo ({audio_intent.reason})...",
             )
+            effective_scene_context = scene_context
+            if chat_id and allow_voice_clone and can_tts:
+                cast_hint = self.voice_bank.format_cast_prompt_hint(chat_id)
+                if cast_hint:
+                    effective_scene_context = f"{cast_hint}\n{scene_context}".strip()
             try:
                 script = await plan_audio_script(
                     client=llm_client,
                     model_id=model_id,
                     user_prompt=user_prompt,
-                    scene_context=scene_context,
+                    scene_context=effective_scene_context,
                     duration_s=duration_s,
                     wants_dialogue=can_tts,
                     wants_lipsync=audio_intent.wants_lipsync,
@@ -479,25 +491,75 @@ class KronosOrchestrator:
             )
 
             # 2. Multi-voice realistic Spanish TTS in isolated GPU subprocess (0 VRAM leak on exit)
+            # Reuses persisted chat voice references via F5-TTS Spanish zero-shot cloning across scenes.
             synth_lines: list[SynthesizedLine] = []
+            cloned_speakers: list[str] = []
             if can_tts and script.dialogue_lines:
                 self._check_cancelled(gen_id)
+                voice_refs: dict[str, dict[str, str]] = (
+                    self.voice_bank.resolve_references_for_script(
+                        chat_id=chat_id,
+                        script=script,
+                        allow_single_fallback=True,
+                    )
+                    if (chat_id and allow_voice_clone)
+                    else {}
+                )
+                tts_engine_label = (
+                    "F5-TTS Spanish (clonación consistente) + Qwen3-TTS"
+                    if voice_refs
+                    else "Qwen3-TTS"
+                )
                 st_tts = await begin_stage(
                     "audio_tts",
-                    f"Sintetizando {len(script.dialogue_lines)} líneas con {len(script.cast)} voces realistas (Qwen3-TTS)...",
+                    f"Sintetizando {len(script.dialogue_lines)} líneas con {len(script.cast)} voces realistas ({tts_engine_label})...",
                 )
                 try:
-                    synth_lines = await self.tts_client.synthesize_script(
-                        script=script,
-                        output_dir=audio_tmp / "voices",
+                    tts_kwargs: dict[str, Any] = {
+                        "script": script,
+                        "output_dir": audio_tmp / "voices",
+                    }
+                    if "voice_references" in inspect.signature(self.tts_client.synthesize_script).parameters:
+                        tts_kwargs["voice_references"] = voice_refs
+                    synth_lines = await self.tts_client.synthesize_script(**tts_kwargs)
+                    cloned_speakers = sorted(
+                        {
+                            ln.speaker_id
+                            for ln in synth_lines
+                            if ln.engine == "f5_tts_spanish_clone"
+                        }
                     )
+                    if chat_id and synth_lines:
+                        cast_desc_map = {c.speaker_id: c.voice_description for c in script.cast}
+                        registered_now: set[str] = set()
+                        for ln in synth_lines:
+                            if ln.speaker_id in registered_now:
+                                continue
+                            if ln.engine == "qwen3_tts_voicedesign" or not allow_voice_clone:
+                                prof = self.voice_bank.register_voice(
+                                    chat_id=chat_id,
+                                    speaker_id=ln.speaker_id,
+                                    source_wav=ln.wav_path,
+                                    ref_text=ln.text,
+                                    voice_description=cast_desc_map.get(ln.speaker_id, ""),
+                                    duration_s=ln.duration_s,
+                                    sample_rate=ln.sample_rate,
+                                    overwrite=(not allow_voice_clone),
+                                )
+                                if prof is not None:
+                                    registered_now.add(ln.speaker_id)
                     await end_stage(
                         st_tts,
                         "audio_tts",
-                        f"Voces sintetizadas ({len(synth_lines)} pistas realistas).",
+                        (
+                            f"Voces sintetizadas ({len(synth_lines)} pistas · consistencia F5-TTS en {', '.join(cloned_speakers)})."
+                            if cloned_speakers
+                            else f"Voces sintetizadas ({len(synth_lines)} pistas realistas)."
+                        ),
                         details={
                             "dialogue_count": len(synth_lines),
                             "speakers": [c.speaker_id for c in script.cast],
+                            "voice_cloned_speakers": cloned_speakers,
                         },
                     )
                 except Exception as exc:  # noqa: BLE001
@@ -706,6 +768,8 @@ class KronosOrchestrator:
             mix_info["foley_prompt"] = script.foley_prompt
             if music_path is not None and script.music_prompt:
                 mix_info["music_prompt"] = script.music_prompt
+            if cloned_speakers:
+                mix_info["voice_cloned_speakers"] = cloned_speakers
             mix_info["lipsync_applied"] = lipsync_applied
             mix_info["lipsync_frames"] = lipsync_frames
             if lipsync_applied:
@@ -1096,6 +1160,8 @@ class KronosOrchestrator:
                             height=cur_h,
                             allow_upscale=False,
                             audio_intent_override=override_intent,
+                            chat_id=chat_id,
+                            allow_voice_clone=(not post_edit.wants_voice_change),
                             begin_stage=begin_stage,
                             end_stage=end_stage,
                         )
@@ -1286,6 +1352,8 @@ class KronosOrchestrator:
                         post_params["audio_music_prompt"] = redub_info["music_prompt"]
                     if redub_info.get("speakers"):
                         post_params["audio_speakers"] = redub_info["speakers"]
+                    if redub_info.get("voice_cloned_speakers"):
+                        post_params["audio_voice_cloned_speakers"] = redub_info["voice_cloned_speakers"]
                     post_params["audio_lufs"] = redub_info.get("target_lufs", -14.0)
                     if redub_info.get("lipsync_applied"):
                         post_params["audio_lipsync"] = True
@@ -2483,6 +2551,7 @@ class KronosOrchestrator:
                         shot_actions=[s.action_es for s in storyboard.shots],
                         width=out_w,
                         height=out_h,
+                        chat_id=chat_id,
                         begin_stage=begin_stage,
                         end_stage=end_stage,
                     )
@@ -2569,6 +2638,10 @@ class KronosOrchestrator:
                             director_params["audio_music_prompt"] = audio_mix_info["music_prompt"]
                         if audio_mix_info.get("speakers"):
                             director_params["audio_speakers"] = audio_mix_info["speakers"]
+                        if audio_mix_info.get("voice_cloned_speakers"):
+                            director_params["audio_voice_cloned_speakers"] = audio_mix_info[
+                                "voice_cloned_speakers"
+                            ]
                         if audio_mix_info.get("dialogue_timeline"):
                             director_params["audio_dialogue_lines"] = audio_mix_info["dialogue_timeline"]
                         director_params["audio_lufs"] = audio_mix_info.get("target_lufs", -14.0)
@@ -3022,6 +3095,7 @@ class KronosOrchestrator:
                         model_id=model_id,
                         width=exec_result.width,
                         height=exec_result.height,
+                        chat_id=chat_id,
                         begin_stage=begin_stage,
                         end_stage=end_stage,
                     )
@@ -3183,6 +3257,10 @@ class KronosOrchestrator:
                             final_params["audio_music_prompt"] = single_audio_info["music_prompt"]
                         if single_audio_info.get("speakers"):
                             final_params["audio_speakers"] = single_audio_info["speakers"]
+                        if single_audio_info.get("voice_cloned_speakers"):
+                            final_params["audio_voice_cloned_speakers"] = single_audio_info[
+                                "voice_cloned_speakers"
+                            ]
                         if single_audio_info.get("dialogue_timeline"):
                             final_params["audio_dialogue_lines"] = single_audio_info["dialogue_timeline"]
                         final_params["audio_lufs"] = single_audio_info.get("target_lufs", -14.0)
