@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import io
@@ -15,6 +16,7 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
 from backend.config import Settings, get_settings
+from backend.core.profiles import get_sdxl_recipe
 from backend.core.vram_manager import InsufficientMemoryError, VRAMManager
 from backend.db.repository import KronosRepository
 from backend.image_engine.base import (
@@ -24,6 +26,7 @@ from backend.image_engine.base import (
     ProgressCallback,
 )
 from backend.image_engine.comfyui_client import ComfyUIClient
+from backend.image_engine.mask_utils import temporary_auto_mask
 from backend.image_engine.video_utils import extract_last_frame, stitch_video_clips
 from backend.llm.agent_guard import (
     AUTO_PROFILE_ID,
@@ -386,6 +389,7 @@ class KronosOrchestrator:
                 flux_turbo_available=bool(fast_loras_probe.get("flux_turbo_available")),
                 quality_preset=quality_preset or "fast",
                 default_provider=self.settings.default_brain_provider,
+                source_scene_prompt=source_scene_prompt,
             )
             modality = route.modality
             provider = route.brain_provider
@@ -909,8 +913,58 @@ class KronosOrchestrator:
                     quality_preset=quality_preset,
                     context_length=self.settings.lmstudio_context_length,
                 )
+                # Upgrade unmasked localized edits cleanly to surgical SDXL Masked Inpainting
+                # whenever the VLM returned verified bounding boxes and an SDXL checkpoint is installed.
+                used_auto_mask = False
+                if (
+                    not is_video
+                    and plan.mode == "edit"
+                    and mask_image_path is None
+                    and plan.auto_mask_boxes
+                    and effective_input_image_path is not None
+                    and self.settings.list_local_sdxl_checkpoints()
+                ):
+                    used_auto_mask = True
+                    sdxl_ckpts = self.settings.list_local_sdxl_checkpoints()
+                    target_sdxl_ckpt = (
+                        resolved_checkpoint
+                        if effective_image_engine == "sdxl_checkpoint" and resolved_checkpoint
+                        else (
+                            self.settings.sdxl_default_checkpoint
+                            if self.settings.sdxl_default_checkpoint in sdxl_ckpts
+                            else sdxl_ckpts[0]
+                        )
+                    )
+                    if plan.image_engine != "sdxl_checkpoint":
+                        sdxl_recipe = get_sdxl_recipe(quality_preset, use_fast_lora=False)
+                        plan.image_engine = "sdxl_checkpoint"
+                        plan.checkpoint_name = target_sdxl_ckpt
+                        plan.params.steps = int(effective_overrides.get("steps") or sdxl_recipe.steps)
+                        plan.params.guidance = float(
+                            effective_overrides.get("guidance") or sdxl_recipe.cfg
+                        )
+                        plan.params.sampler_name = str(
+                            effective_overrides.get("sampler_name") or sdxl_recipe.sampler_name
+                        )
+                        plan.params.scheduler = str(
+                            effective_overrides.get("scheduler") or sdxl_recipe.scheduler
+                        )
+                        plan.params.pag_scale = float(
+                            effective_overrides.get("pag_scale", sdxl_recipe.pag_scale)
+                        )
+                        plan.params.use_fast_lora = False
+                        plan.params.hires_polish = False
+                    effective_image_engine = "sdxl_checkpoint"
+                    resolved_checkpoint = target_sdxl_ckpt
+
                 initial_params = plan.params.model_dump()
                 initial_params["modality"] = modality
+                if used_auto_mask:
+                    initial_params["masked_inpaint"] = True
+                    initial_params["auto_masked"] = True
+                    initial_params["auto_mask_boxes"] = plan.auto_mask_boxes
+                    if plan.auto_mask_label:
+                        initial_params["auto_mask_label"] = plan.auto_mask_label
                 if plan.video_mode:
                     initial_params["video_mode"] = (
                         "t2v_keyframe" if auto_keyframe_t2v else plan.video_mode
@@ -1034,26 +1088,42 @@ class KronosOrchestrator:
                         )
                         if is_video
                         else (
-                            "Ejecutando Z-Image-Turbo (6B · 8p) en ComfyUI..."
-                            if effective_image_engine == "z_image_turbo"
+                            f"Inpainting quirúrgico automático ({plan.auto_mask_label or 'región'}) en SDXL 1024 px..."
+                            if used_auto_mask
                             else (
-                                f"Ejecutando SDXL ({resolved_checkpoint}) en ComfyUI..."
-                                if effective_image_engine == "sdxl_checkpoint"
-                                else "Ejecutando FLUX.1 Kontext Dev en ComfyUI..."
+                                "Ejecutando Z-Image-Turbo (6B · 8p) en ComfyUI..."
+                                if effective_image_engine == "z_image_turbo"
+                                else (
+                                    f"Ejecutando SDXL ({resolved_checkpoint}) en ComfyUI..."
+                                    if effective_image_engine == "sdxl_checkpoint"
+                                    else "Ejecutando FLUX.1 Kontext Dev en ComfyUI..."
+                                )
                             )
                         )
                     ),
                 )
 
                 self.settings.ensure_data_dirs()
-                exec_result = await self.image_engine.execute(
-                    plan=plan,
-                    generation_id=gen_id,
-                    output_dir=self.settings.outputs_dir,
-                    input_image_path=effective_input_image_path,
-                    mask_image_path=mask_image_path,
-                    progress_callback=forward_comfy_progress,
-                )
+                with contextlib.ExitStack() as mask_stack:
+                    effective_mask_path = mask_image_path
+                    if used_auto_mask and effective_input_image_path is not None:
+                        with Image.open(effective_input_image_path) as src_img_meta:
+                            src_size = src_img_meta.size
+                        effective_mask_path = mask_stack.enter_context(
+                            temporary_auto_mask(
+                                plan.auto_mask_boxes,
+                                image_size=src_size,
+                                temp_dir=self.settings.temp_dir,
+                            )
+                        )
+                    exec_result = await self.image_engine.execute(
+                        plan=plan,
+                        generation_id=gen_id,
+                        output_dir=self.settings.outputs_dir,
+                        input_image_path=effective_input_image_path,
+                        mask_image_path=effective_mask_path,
+                        progress_callback=forward_comfy_progress,
+                    )
 
                 output_asset = self.repo.create_asset(
                     chat_id=chat_id,
@@ -1174,7 +1244,12 @@ class KronosOrchestrator:
                             else effective_image_engine
                         )
                     )
-                    final_params["masked_inpaint"] = mask_image_path is not None
+                    final_params["masked_inpaint"] = (mask_image_path is not None) or used_auto_mask
+                    if used_auto_mask:
+                        final_params["auto_masked"] = True
+                        final_params["auto_mask_boxes"] = plan.auto_mask_boxes
+                        if plan.auto_mask_label:
+                            final_params["auto_mask_label"] = plan.auto_mask_label
                     final_params["requested_profile"] = requested_profile
                     final_params["detailer_auto"] = plan.detailer_auto
                     if plan.anatomy_guards:

@@ -158,6 +158,8 @@ class PromptPlan(BaseModel):
     detailer_auto: bool = False
     anatomy_guards: list[str] = Field(default_factory=list)
     auto_detailer_reason: str = ""
+    auto_mask_boxes: list[list[int]] = Field(default_factory=list)
+    auto_mask_label: str = ""
     used_vision: bool = False
     brain_provider: Literal["lmstudio", "ollama"]
     brain_model: str

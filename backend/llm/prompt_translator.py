@@ -30,6 +30,7 @@ from backend.core.profiles import (
     snap_video_dimension,
     snap_video_frames,
 )
+from backend.image_engine.mask_utils import validate_auto_mask_boxes
 from backend.llm.agent_guard import (
     AUTO_PROFILE_ID,
     SINGLE_SUBJECT_NEGATIVE_GUARDS,
@@ -40,6 +41,7 @@ from backend.llm.agent_guard import (
     audit_video_scene_coherence,
     detect_llm_refusal,
     detect_scene_effects,
+    is_global_image_edit,
     looks_like_english_only,
     normalize_user_prompt,
     resolve_auto_anatomy_plan,
@@ -1047,6 +1049,12 @@ class PromptTranslator:
                 else "FLUX.1 Kontext Dev"
             )
         )
+        allow_auto_mask = (
+            mode == "edit"
+            and not has_mask
+            and has_vision
+            and not is_global_image_edit(intent.normalized_prompt if intent else "")
+        )
         if mode == "edit" and has_mask:
             mode_instructions = (
                 f"MODE: MASKED LOCAL INPAINTING ({engine_label}).\n"
@@ -1065,10 +1073,37 @@ class PromptTranslator:
                 "- Populate `edit_instruction` with a 1-sentence ENGLISH summary of the masked edit.\n"
             )
         elif mode == "edit":
+            kontext_preservation = (
+                "- FLUX.1 KONTEXT PRESERVATION SYNTAX: Begin `positive_prompt` with explicit preservation "
+                "('Keep the exact same subject, identity, pose, and all unedited elements completely unchanged; "
+                "ONLY ...') followed strictly by the requested addition/modification.\n"
+                if image_engine == "flux_kontext"
+                else ""
+            )
+            auto_mask_block = (
+                "- AUTO-LOCALIZATION SURGICAL MASK PROTOCOL (HIGHEST PRIORITY FOR LOCALIZED EDITS):\n"
+                "  If the user asks to repair, modify, add, or remove something ONLY inside specific localized "
+                "region(s) of the attached image (e.g. feet/toes, hands/fingers, eyes/face, jewelry/glasses/watch, "
+                "a single garment, or a specific object), you MUST also populate:\n"
+                "  * `edit_region_boxes`: array of tight bounding boxes `[[x1, y1, x2, y2], ...]` on normalized "
+                "0..1000 integer scale ((0,0)=top-left, (1000,1000)=bottom-right) covering ONLY the target "
+                "region(s) so 100% of the rest of the image stays untouched. IMPORTANT: include EVERY visible "
+                "instance of plural targets (e.g., BOTH left and right feet for 'pies/feet', BOTH hands for "
+                "'manos/hands', BOTH ears for 'aretes/earrings').\n"
+                "  * `edit_region_label`: short 1-3 word English target name (e.g. 'feet and toes', 'left hand', 'sunglasses').\n"
+                "  * `edit_region_prompt`: tight 15-35 word ENGLISH description of ONLY what belongs inside that "
+                "cropped patch, matching the image's real lighting, skin tone, and surface texture — NEVER describe "
+                "the whole person, face, head, or room inside `edit_region_prompt` unless editing the face/head itself!\n"
+                "  If the request genuinely requires changing the entire image globally, set `edit_region_boxes` to `[]`, "
+                "`edit_region_label` to `\"\"`, and `edit_region_prompt` to `\"\"`.\n"
+                if allow_auto_mask
+                else ""
+            )
             mode_instructions = (
                 f"MODE: IMAGE EDIT / TRANSFORMATION ({engine_label}).\n"
                 "- MODE CAPABILITY ALIGNMENT: Targeted static image edit anchored strictly to the existing "
-                "frame's composition — avoid abrupt scene resets or disconnected elements.\n"
+                "frame's composition — NEVER redraw, reimagine, or replace the entire image when the user "
+                "only asked to fix, add, or modify a specific detail.\n"
                 "- EXISTING SCENE COHERENCE PROTOCOL:\n"
                 "  1. First summarize the existing image in `scene_context` (subject, materials/clothing, "
                 "visible objects, framing, background, current lighting).\n"
@@ -1076,7 +1111,10 @@ class PromptTranslator:
                 "requested change or effect AND how any new light/effect (such as flames, reflections, wet "
                 "sheen, or energy glow) physically illuminates and reflects on existing surfaces.\n"
                 "  3. Explicitly lock what stays strictly unchanged (subject identity, proportions, base "
-                "pose, camera framing, and background layout) — NEVER hallucinate unrelated props or locations.\n"
+                "pose, camera framing, and background layout) — STRICTLY FORBIDDEN to invent new windows, "
+                "trees, furniture, props, or locations not present in the original image.\n"
+                f"{kontext_preservation}"
+                f"{auto_mask_block}"
                 "- Populate `edit_instruction` with a concise 1-sentence ENGLISH summary of the exact edit.\n"
                 + (
                     "- An input image is attached. Inspect it carefully and anchor `scene_context` and "
@@ -1215,6 +1253,20 @@ class PromptTranslator:
             "- Keep `positive_prompt` concrete and visual (50–100 words, 100% English).\n"
         )
 
+        json_format_block = (
+            '{"scene_context":"<concise English scene/blueprint anchor>",'
+            '"positive_prompt":"<direct English visual description>","negative_prompt":"<English avoid list>",'
+            '"edit_instruction":"<English edit summary or empty string>",'
+            '"edit_region_boxes":[[x1,y1,x2,y2]],"edit_region_label":"<short English label or empty>",'
+            '"edit_region_prompt":"<15-35 word patch-only English prompt or empty>",'
+            '"assistant_reply":"<1 Spanish sentence>","reasoning":"<1 short Spanish sentence>"}'
+            if allow_auto_mask
+            else '{"scene_context":"<concise English scene/blueprint anchor>",'
+            '"positive_prompt":"<direct English visual description>","negative_prompt":"<English avoid list>",'
+            '"edit_instruction":"<English edit summary or empty string>","assistant_reply":"<1 Spanish sentence>",'
+            '"reasoning":"<1 short Spanish sentence>"}'
+        )
+
         return (
             "You are the Lead Visual Prompt Engineer inside KRONOS STUDIO.\n"
             f"Translate the user's request into ONE strict JSON object for ComfyUI running {engine_label}.\n"
@@ -1239,10 +1291,7 @@ class PromptTranslator:
             "5. `reasoning` MUST be 1 short Spanish sentence explaining visual choices.\n"
             "6. Output ONLY a single valid JSON object with NO markdown fences and NO extra text.\n\n"
             "REQUIRED JSON FORMAT:\n"
-            '{"scene_context":"<concise English scene/blueprint anchor>",'
-            '"positive_prompt":"<direct English visual description>","negative_prompt":"<English avoid list>",'
-            '"edit_instruction":"<English edit summary or empty string>","assistant_reply":"<1 Spanish sentence>",'
-            '"reasoning":"<1 short Spanish sentence>"}'
+            f"{json_format_block}"
         )
 
     def build_video_system_prompt(
@@ -2159,15 +2208,44 @@ class PromptTranslator:
                     "Hallucination guard rejected prompt: " + " | ".join(audit_issues)
                 )
 
+        # Check for VLM automatic localized surgical mask (when user did NOT paint a manual mask)
+        auto_mask_boxes: list[list[int]] = []
+        auto_mask_label = ""
+        is_auto_masked = False
+        if (
+            mode == "edit"
+            and not has_mask
+            and has_vision
+            and not is_global_image_edit(user_prompt)
+        ):
+            raw_boxes = raw_obj.get("edit_region_boxes") or raw_obj.get("boxes")
+            raw_region_prompt = str(
+                raw_obj.get("edit_region_prompt") or raw_obj.get("patch_prompt") or ""
+            ).strip()
+            candidate_boxes = validate_auto_mask_boxes(raw_boxes)
+            if (
+                candidate_boxes
+                and len(raw_region_prompt) >= 12
+                and validate_english_visual_prompt(raw_region_prompt) is None
+            ):
+                auto_mask_boxes = candidate_boxes
+                auto_mask_label = str(
+                    raw_obj.get("edit_region_label") or raw_obj.get("target_label") or ""
+                ).strip()[:60]
+                positive = raw_region_prompt
+                is_auto_masked = True
+
+        effective_has_mask = has_mask or is_auto_masked
+
         # Posture-coherent reinforcement for full-body framing (front-loaded for CLIP-L)
-        if is_full_body:
+        if is_full_body and not effective_has_mask:
             # Telephoto portrait lenses (85mm+) and shallow DoF fight full-body framing in SDXL/DiT
             positive = FULL_BODY_PORTRAIT_LENS_RE.sub("28mm wide-angle lens", positive)
             positive = FULL_BODY_SHALLOW_DOF_RE.sub("natural deep focus", positive)
         lowered_pos = positive.lower()
         effective_posture = posture if posture != "standing" else detect_posture(positive)
         first_chunk = " ".join(lowered_pos.split()[:22])
-        if is_full_body:
+        if is_full_body and not effective_has_mask:
             has_front_wide = any(cue in first_chunk for cue in FULL_BODY_FRONT_CUES)
             has_floor_feet = any(cue in lowered_pos for cue in FLOOR_FEET_CUES)
             if effective_posture == "lying":
@@ -2229,7 +2307,7 @@ class PromptTranslator:
             quality_preset=preset_id,
             is_full_body=is_full_body,
             posture=effective_posture,
-            has_mask=has_mask,
+            has_mask=effective_has_mask,
             subject_count=intent.subject_count if intent is not None else "unspecified",
             mentions_hands=mentions_hands,
             mentions_feet=mentions_feet,
@@ -2255,7 +2333,7 @@ class PromptTranslator:
         if (
             intent is not None
             and intent.subject_count == "single"
-            and not has_mask
+            and not effective_has_mask
             and not any(tok in lowered_pos for tok in ("solo", "single person", "single subject", "1girl", "1boy"))
         ):
             positive = f"{positive.rstrip('.')}, solo single person."
@@ -2271,13 +2349,13 @@ class PromptTranslator:
 
         negative = str(raw_obj.get("negative_prompt") or "").strip() or profile.negative_directives
         extra_neg_guards: list[str] = []
-        if image_engine == "sdxl_checkpoint":
+        if image_engine == "sdxl_checkpoint" or is_auto_masked:
             extra_neg_guards.extend(SDXL_UNIVERSAL_NEGATIVE_GUARDS)
-            if is_full_body:
+            if is_full_body and not effective_has_mask:
                 extra_neg_guards.extend(SDXL_FULL_BODY_NEGATIVE_GUARDS)
-            if intent is not None and intent.subject_count == "single" and not has_mask:
+            if intent is not None and intent.subject_count == "single" and not effective_has_mask:
                 extra_neg_guards.extend(SINGLE_SUBJECT_NEGATIVE_GUARDS)
-            if has_mask and not any(k in lowered_user for k in ("cara", "rostro", "cabeza", "pelo", "cabello", "ojos", "face", "head", "hair")):
+            if effective_has_mask and not any(k in lowered_user for k in ("cara", "rostro", "cabeza", "pelo", "cabello", "ojos", "face", "head", "hair")):
                 extra_neg_guards.extend(
                     ("extra head", "second face", "miniature person", "double head", "duplicate face")
                 )
@@ -2342,7 +2420,7 @@ class PromptTranslator:
         use_fast_lora = (
             bool(param_overrides.get("use_fast_lora"))
             and preset_id == "fast"
-            and not has_mask
+            and not effective_has_mask
             and not is_z_image
         )
         default_shift: float | None = None
@@ -2365,7 +2443,7 @@ class PromptTranslator:
             default_denoise = profile.defaults.sdxl_img2img_denoise if mode == "edit" else 1.0
             # Masked local inpainting with DifferentialDiffusion works cleanly at 0.78-0.82
             # inside the crop (color/garment/toe swaps) while unmasked pixels stay 100% locked.
-            if mode == "edit" and has_mask:
+            if mode == "edit" and effective_has_mask:
                 default_denoise = (
                     0.82
                     if (mentions_feet or mentions_deformity or (intent and intent.wants_nude_or_undress))
@@ -2390,7 +2468,15 @@ class PromptTranslator:
             )
             default_sampler = profile.defaults.sampler_name
             default_scheduler = profile.defaults.scheduler
-            default_denoise = profile.defaults.denoise
+            default_denoise = (
+                (
+                    0.82
+                    if (mentions_feet or mentions_deformity or (intent and intent.wants_nude_or_undress))
+                    else 0.78
+                )
+                if is_auto_masked
+                else profile.defaults.denoise
+            )
             default_pag_scale = 0.0
             default_hires_polish = False
 
@@ -2399,8 +2485,8 @@ class PromptTranslator:
         # - Intelligent 'auto' mode delegates to `anatomy_plan.detailer_mode` (context-aware).
         # - Omitted (legacy/direct API): 'off' by default except surgical SDXL enhance_fix edits.
         resolved_detailer: DetailerMode = "off"
-        if is_z_image:
-            # Z-Image-Turbo uses AuraFlow cfg=1.0 (not SDXL/FLUX FaceDetailer) and renders faces/hands natively
+        if is_z_image or is_auto_masked:
+            # Z-Image-Turbo and 1024px auto-masked local crop inpainting do not need extra YOLO passes
             resolved_detailer = "off"
         elif raw_detailer in ("face", "face_hands"):
             resolved_detailer = raw_detailer  # type: ignore[assignment]
@@ -2442,6 +2528,12 @@ class PromptTranslator:
         interpreted_spanish = "" if looks_like_english_only(user_prompt) else user_prompt
         scene_context = str(raw_obj.get("scene_context") or "").strip()[:320]
 
+        auto_reason = (
+            f"Auto: máscara quirúrgica VLM ({auto_mask_label or 'región'}) · 1024 px (resto 100% intacto)"
+            if is_auto_masked
+            else (anatomy_plan.reason if is_auto_detailer else "")
+        )
+
         return PromptPlan(
             mode=mode,
             profile_id=profile.id,
@@ -2457,7 +2549,9 @@ class PromptTranslator:
             params=params,
             detailer_auto=is_auto_detailer,
             anatomy_guards=final_anatomy_guards,
-            auto_detailer_reason=anatomy_plan.reason if is_auto_detailer else "",
+            auto_detailer_reason=auto_reason,
+            auto_mask_boxes=auto_mask_boxes,
+            auto_mask_label=auto_mask_label,
             used_vision=has_vision,
             brain_provider=client_provider,
             brain_model=model_id,

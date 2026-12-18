@@ -10,6 +10,11 @@ from backend.image_engine.base import (
     ProgressCallback,
 )
 from backend.image_engine.comfyui_client import ComfyUIClient
+from backend.image_engine.mask_utils import (
+    render_auto_mask_png,
+    temporary_auto_mask,
+    validate_auto_mask_boxes,
+)
 from backend.image_engine.video_utils import (
     extract_last_frame,
     find_ffmpeg_executable,
@@ -36,6 +41,9 @@ __all__ = [
     "extract_last_frame",
     "find_ffmpeg_executable",
     "probe_video_metadata",
+    "render_auto_mask_png",
     "stitch_video_clips",
+    "temporary_auto_mask",
     "temporary_last_frame",
+    "validate_auto_mask_boxes",
 ]

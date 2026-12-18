@@ -25,6 +25,8 @@ from backend.image_engine import (
     MediaExecutionResult,
     ProgressCallback,
     find_ffmpeg_executable,
+    temporary_auto_mask,
+    validate_auto_mask_boxes,
 )
 from backend.llm import (
     BaseLLMClient,
@@ -37,7 +39,9 @@ from backend.llm import (
 )
 from backend.llm.agent_guard import (
     detect_scene_effects,
+    is_global_image_edit,
     normalize_user_prompt,
+    resolve_autonomous_route,
     resolve_recognizable_concept_hints,
 )
 from backend.llm.prompt_translator import (
@@ -953,5 +957,305 @@ async def test_video_continuation_flight_uses_scene_context_unlocks_motion_and_e
     assert "locked-off static camera" not in pos_low
     assert "flames" not in pos_low
     assert result.generation["params"]["is_continuation"] is True
+
+
+def test_auto_mask_box_validation_rendering_and_global_edit_detection(tmp_path: Path) -> None:
+    # 1. Valid localized boxes (including Qwen-VL dict format) accepted; full-frame & specks rejected
+    feet_boxes = validate_auto_mask_boxes([[84, 670, 290, 823], [98, 785, 290, 967]])
+    assert feet_boxes == [[84, 670, 290, 823], [98, 785, 290, 967]]
+    assert validate_auto_mask_boxes([{"bbox_2d": [450, 128, 607, 259]}]) == [[450, 128, 607, 259]]
+    assert validate_auto_mask_boxes([[0, 0, 990, 990]]) == []  # >48% whole-image mask rejected
+    assert validate_auto_mask_boxes([[10, 10, 18, 18]]) == []  # tiny degenerate speck rejected
+
+    # 2. Temporary mask PNG matches exact original dimensions, locks unmasked area to black, and cleans up
+    temp_dir = tmp_path / "temp_masks"
+    seen_path: Path | None = None
+    with temporary_auto_mask(feet_boxes, image_size=(1600, 1120), temp_dir=temp_dir) as mask_path:
+        seen_path = mask_path
+        assert mask_path.exists()
+        with Image.open(mask_path) as m_img:
+            assert m_img.size == (1600, 1120)
+            # Inside foot box -> white (255, 255, 255)
+            assert m_img.getpixel((300, 840)) == (255, 255, 255)
+            # Far outside foot box (face/upper right) -> black (0, 0, 0)
+            assert m_img.getpixel((1200, 250)) == (0, 0, 0)
+    assert seen_path is not None and not seen_path.exists()
+
+    # 3. Global vs localized edit classification
+    assert is_global_image_edit("los dedos de pies saliern deforme") is False
+    assert is_global_image_edit("agrega unos lentes de sol negros") is False
+    assert is_global_image_edit("quita el vaso de la mesa") is False
+    assert is_global_image_edit("cambia el fondo a una playa al atardecer") is True
+    assert is_global_image_edit("que se prenda en llamas") is True
+    assert is_global_image_edit("hazlo de noche con lluvia") is True
+    assert is_global_image_edit("conviértela en estilo anime") is True
+
+    # 4. Router recognizes nude source scene lineage even if follow-up only says 'los dedos de pies salieron deformes'
+    ollama_models = [
+        {"id": "qwen3-vl:8b-instruct", "supports_vision": True, "size_bytes": 6_200_000_000},
+        {"id": "huihui_ai/qwen3-abliterated:8b", "supports_vision": False, "size_bytes": 5_000_000_000},
+    ]
+    route = resolve_autonomous_route(
+        user_prompt="los dedos de pies saliern deforme",
+        has_input_image=True,
+        input_is_video=False,
+        has_mask=False,
+        explicit_video_requested=False,
+        ollama_models=ollama_models,
+        lmstudio_models=[],
+        preferred_ollama_model="qwen3-vl:8b-instruct",
+        z_image_available=True,
+        flux_available=True,
+        sdxl_available=True,
+        wan14b_available=True,
+        wan5b_available=False,
+        source_scene_prompt="Full-length Asian woman reclining nude on a bare mattress in a simple bedroom.",
+    )
+    assert route.image_engine == "sdxl_checkpoint"
+    assert route.brain_model == "qwen3-vl:8b-instruct"
+    assert route.fallback_brain_model == "huihui_ai/qwen3-abliterated:8b"
+    assert "quirúrgico VLM" in route.reason
+
+
+async def test_vlm_auto_mask_surgical_inpaint_preserves_image_and_upgrades_engine(
+    tmp_path: Path,
+) -> None:
+    models_dir = tmp_path / "models"
+    for sub in ("checkpoints", "unet", "diffusion_models", "text_encoders", "vae", "loras"):
+        (models_dir / sub).mkdir(parents=True, exist_ok=True)
+    settings = Settings(
+        _env_file=None,
+        kronos_data_dir=tmp_path / "data",
+        comfyui_models_root=models_dir,
+        default_brain_provider="ollama",
+        ollama_default_model="qwen3-vl:8b-instruct",
+        sdxl_default_checkpoint="photoreal.safetensors",
+    )
+    settings.ensure_data_dirs()
+    (models_dir / "checkpoints" / "photoreal.safetensors").write_bytes(b"sdxl")
+    (models_dir / "unet" / settings.flux_kontext_unet).write_bytes(b"flux")
+
+    db = Database(settings.db_path)
+    db.initialize()
+    repo = KronosRepository(db)
+    vram = FakeVRAM(settings)
+    chat = repo.create_chat(
+        title="Surgical Auto-Mask Edit",
+        brain_provider="ollama",
+        brain_model="qwen3-vl:8b-instruct",
+        profile_id="auto",
+    )
+
+    # Seed a 1600x1120 parent image (nude reclining figure)
+    src_path = settings.outputs_dir / "nude_1600x1120.png"
+    Image.new("RGB", (1600, 1120), (210, 195, 180)).save(src_path)
+    src_bytes = src_path.read_bytes()
+    src_asset = repo.create_asset(
+        chat_id=chat["id"],
+        role="output",
+        asset_type="image",
+        file_path="outputs/nude_1600x1120.png",
+        original_filename="nude_1600x1120.png",
+        mime_type="image/png",
+        width=1600,
+        height=1120,
+        size_bytes=len(src_bytes),
+        sha256=hashlib.sha256(src_bytes).hexdigest(),
+    )
+    um0 = repo.add_message(chat_id=chat["id"], role="user", content="mujer cuerpo completo desnuda")
+    am0 = repo.add_message(chat_id=chat["id"], role="assistant", content="Imagen generada.")
+    g0 = repo.create_generation(
+        chat_id=chat["id"],
+        user_message_id=um0["id"],
+        modality="image",
+        mode="t2i",
+        brain_provider="ollama",
+        brain_model="huihui_ai/qwen3-abliterated:8b",
+        profile_id="realism",
+        engine_name="comfyui_sdxl",
+    )
+    repo.update_generation(
+        g0["id"],
+        status="completed",
+        assistant_message_id=am0["id"],
+        positive_prompt="Full-length Asian woman reclining nude on a bare mattress in a simple bedroom.",
+        output_asset_id=src_asset["id"],
+        params={"width": 1280, "height": 896, "actual_width": 1600, "actual_height": 1120},
+        completed=True,
+    )
+
+    class AutoMaskSpyEngine(BaseMediaEngine):
+        modality = "image"
+        engine_name = "comfyui_sdxl"
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[PromptPlan, Path | None, tuple[int, int] | None]] = []
+
+        async def health(self) -> EngineHealthStatus:
+            return EngineHealthStatus(
+                engine_name=self.engine_name,
+                modality="image",
+                online=True,
+                base_url="http://127.0.0.1:8188",
+            )
+
+        async def ensure_running(self) -> dict[str, Any]:
+            return {"started": False, "online": True}
+
+        async def execute(
+            self,
+            *,
+            plan: PromptPlan,
+            generation_id: str,
+            output_dir: Path,
+            input_image_path: Path | None = None,
+            mask_image_path: Path | None = None,
+            progress_callback: ProgressCallback | None = None,
+        ) -> MediaExecutionResult:
+            mask_size: tuple[int, int] | None = None
+            if mask_image_path is not None:
+                assert mask_image_path.exists()
+                with Image.open(mask_image_path) as m:
+                    mask_size = m.size
+            self.calls.append((plan, mask_image_path, mask_size))
+            out_w, out_h = (1600, 1120) if mask_size == (1600, 1120) else (1024, 1024)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            out = output_dir / f"{generation_id}.png"
+            Image.new("RGB", (out_w, out_h), (210, 195, 180)).save(out)
+            raw = out.read_bytes()
+            return MediaExecutionResult(
+                modality="image",
+                mode="edit",
+                engine_name="comfyui_sdxl" if plan.image_engine == "sdxl_checkpoint" else "comfyui_flux_kontext",
+                checkpoint_name=plan.checkpoint_name,
+                output_path=out,
+                relative_path=f"outputs/{out.name}",
+                mime_type="image/png",
+                width=out_w,
+                height=out_h,
+                size_bytes=len(raw),
+                sha256=hashlib.sha256(raw).hexdigest(),
+                prompt_id="automask-001",
+                duration_ms=250,
+            )
+
+        async def interrupt(self) -> bool:
+            return True
+
+        async def free_memory(self) -> bool:
+            return True
+
+    class VisionEditLLM(ScriptedLLM):
+        async def list_models(self) -> list[LLMModelInfo]:
+            return [
+                LLMModelInfo(
+                    id="qwen3-vl:8b-instruct",
+                    provider="ollama",
+                    display_name="qwen3-vl:8b-instruct",
+                    supports_vision=True,
+                )
+            ]
+
+    # Case A: Unmasked feet repair -> VLM auto-mask -> SDXL Masked Inpaint at 1600x1120 (0% drift outside mask!)
+    # Case B: Unmasked SFW sunglasses addition -> initially routed to FLUX Kontext -> VLM returns localized box ->
+    #         upgraded seamlessly to SDXL Masked Inpaint with full SDXL CFG 5.5 recipe!
+    llm = VisionEditLLM(
+        responses=[
+            (
+                '{"scene_context": "Asian woman reclining nude on a white mattress in a minimalist bedroom.", '
+                '"positive_prompt": "Keep the exact woman and bedroom unchanged; fix both bare feet cleanly.", '
+                '"negative_prompt": "blurry", '
+                '"edit_instruction": "Repair deformed toes on both bare feet.", '
+                '"edit_region_boxes": [[84, 670, 290, 823], [98, 785, 290, 967]], '
+                '"edit_region_label": "feet and toes", '
+                '"edit_region_prompt": "Realistic bare Asian woman feet with five natural well-proportioned toes '
+                'per foot resting on white mattress under soft window daylight, matching skin tone.", '
+                '"assistant_reply": "Corrigiendo únicamente los dedos de los pies manteniendo el resto intacto.", '
+                '"reasoning": "Máscara automática sobre ambos pies."}'
+            ),
+            (
+                '{"scene_context": "Portrait of a woman standing in a bright courtyard.", '
+                '"positive_prompt": "Keep the exact same woman and background unchanged; add black sunglasses.", '
+                '"negative_prompt": "blurry", '
+                '"edit_instruction": "Add sleek black sunglasses over her eyes.", '
+                '"edit_region_boxes": [[450, 128, 607, 259]], '
+                '"edit_region_label": "sunglasses", '
+                '"edit_region_prompt": "Sleek black aviator sunglasses with thin metallic frames resting naturally '
+                'on the bridge of her nose, soft daylight reflections on lenses.", '
+                '"assistant_reply": "Agregando lentes de sol negros únicamente sobre los ojos.", '
+                '"reasoning": "Máscara automática sobre ojos y nariz."}'
+            ),
+        ],
+        supports_vision=True,
+    )
+    spy = AutoMaskSpyEngine()
+    orch = KronosOrchestrator(
+        repository=repo,
+        settings=settings,
+        vram_manager=vram,
+        ollama_client=llm,
+        lmstudio_client=llm,
+        image_engine=spy,
+    )
+
+    res_feet = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="los dedos de pies saliern deforme",
+        input_asset_id=src_asset["id"],
+        auto_route=True,
+        quality_preset="quality",
+    )
+    plan_a, mask_path_a, mask_size_a = spy.calls[0]
+    assert mask_path_a is not None
+    assert not mask_path_a.exists()  # temp auto-mask cleaned up automatically!
+    assert mask_size_a == (1600, 1120)
+    assert plan_a.image_engine == "sdxl_checkpoint"
+    assert plan_a.params.denoise == 0.82
+    assert plan_a.params.detailer_mode == "off"
+    assert plan_a.params.use_fast_lora is False
+    assert "five natural well-proportioned toes" in plan_a.positive_prompt.lower()
+    assert "solo single person" not in plan_a.positive_prompt.lower()
+    assert "extra head" in plan_a.negative_prompt.lower()
+    assert "polydactyly" in plan_a.negative_prompt.lower()
+    assert res_feet.generation["params"]["auto_masked"] is True
+    assert res_feet.generation["params"]["masked_inpaint"] is True
+    assert res_feet.generation["params"]["auto_mask_label"] == "feet and toes"
+    assert (res_feet.output_asset["width"], res_feet.output_asset["height"]) == (1600, 1120)
+
+    # Case B: SFW asset without nude context starts on FLUX Kontext, upgrades cleanly to SDXL Masked Inpaint!
+    sfw_path = settings.outputs_dir / "sfw_1024.png"
+    Image.new("RGB", (1024, 1024), (120, 140, 160)).save(sfw_path)
+    sfw_bytes = sfw_path.read_bytes()
+    sfw_asset = repo.create_asset(
+        chat_id=chat["id"],
+        role="output",
+        asset_type="image",
+        file_path="outputs/sfw_1024.png",
+        original_filename="sfw_1024.png",
+        mime_type="image/png",
+        width=1024,
+        height=1024,
+        size_bytes=len(sfw_bytes),
+        sha256=hashlib.sha256(sfw_bytes).hexdigest(),
+    )
+    res_glasses = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="agrega unos lentes de sol negros",
+        input_asset_id=sfw_asset["id"],
+        auto_route=True,
+        quality_preset="fast",
+    )
+    plan_b, mask_path_b, mask_size_b = spy.calls[1]
+    assert mask_path_b is not None and not mask_path_b.exists()
+    assert mask_size_b == (1024, 1024)
+    assert plan_b.image_engine == "sdxl_checkpoint"
+    assert plan_b.params.guidance == 5.5
+    assert plan_b.params.sampler_name == "dpmpp_2m"
+    assert plan_b.params.denoise == 0.78
+    assert plan_b.params.use_fast_lora is False
+    assert "sunglasses" in plan_b.positive_prompt.lower()
+    assert res_glasses.generation["params"]["auto_masked"] is True
+    assert list(settings.temp_dir.glob("kronos_automask_*.png")) == []
+
 
 

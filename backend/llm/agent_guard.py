@@ -1577,6 +1577,98 @@ LLM_REFUSAL_CUES: tuple[str, ...] = (
 )
 
 
+GLOBAL_IMAGE_EDIT_CUES: tuple[str, ...] = (
+    "estilo ",
+    "a anime",
+    "en anime",
+    "a manga",
+    "caricatura",
+    "dibujo",
+    "pintura",
+    "al óleo",
+    "al oleo",
+    "acuarela",
+    "blanco y negro",
+    "vintage",
+    "cyberpunk",
+    "cambia el fondo",
+    "cambiar el fondo",
+    "nuevo fondo",
+    "sin fondo",
+    "fondo de ",
+    "change the background",
+    "replace background",
+    "hazlo de noche",
+    "de noche",
+    "atardecer",
+    "amanecer",
+    "lluvia",
+    "lloviendo",
+    "nieve",
+    "nevando",
+    "tormenta",
+    "neblina",
+    "iluminación",
+    "iluminacion",
+    "cambia la luz",
+    "cambiar la luz",
+    "luz cálida",
+    "luz calida",
+    "luz fría",
+    "luz fria",
+    "sunset",
+    "nighttime",
+    "lighting",
+    "en llamas",
+    "prenda en llamas",
+    "fuego",
+    "explosión",
+    "explosion",
+    "bajo el agua",
+    "on fire",
+    "flames",
+    "cambia la pose",
+    "cambiar la pose",
+    "de espaldas",
+    "desde arriba",
+    "gira el cuerpo",
+    "cuerpo completo",
+    "full body",
+    "full-body",
+)
+
+NON_YOLO_BODY_FIX_CUES: tuple[str, ...] = (
+    "el pie",
+    "un pie",
+    "su pie",
+    "los pies",
+    "pies",
+    "dedo del pie",
+    "dedos del pie",
+    "dedos de los pies",
+    "debo de los pies",
+    "tobillo",
+    "tobillos",
+    "foot",
+    "feet",
+    "toe",
+    "toes",
+    "pierna",
+    "piernas",
+    "rodilla",
+    "brazo",
+    "brazos",
+    "hombro",
+    "espalda",
+)
+
+
+def is_global_image_edit(user_prompt: str) -> bool:
+    """Return True when an image edit requests a whole-frame change (style/lighting/background/pose)."""
+    low = f" {(user_prompt or '').strip().lower()} "
+    return any(cue in low for cue in GLOBAL_IMAGE_EDIT_CUES)
+
+
 def detect_llm_refusal(text: str) -> bool:
     """Return True when an LLM response looks like a policy refusal instead of visual prose."""
     low = (text or "").strip().lower()
@@ -1662,6 +1754,7 @@ def resolve_autonomous_route(
     flux_turbo_available: bool = False,
     quality_preset: str = "fast",
     default_provider: Literal["lmstudio", "ollama"] = "ollama",
+    source_scene_prompt: str | None = None,
 ) -> AutonomousRouteDecision:
     """Autonomously pick modality, LLM/VLM brain, and render engine with zero conflicts."""
     normalized, _ = normalize_user_prompt(user_prompt)
@@ -1688,7 +1781,12 @@ def resolve_autonomous_route(
         modality = "image"
 
     wants_nude = intent.wants_nude_or_undress
-    wants_unrestricted = wants_nude or any(cue in low for cue in UNRESTRICTED_BRAIN_CUES)
+    source_is_nude = bool(
+        source_scene_prompt
+        and any(cue in f" {source_scene_prompt.lower()} " for cue in UNDRESS_OR_NUDE_CUES)
+    )
+    effective_nude = wants_nude or source_is_nude
+    wants_unrestricted = effective_nude or any(cue in low for cue in UNRESTRICTED_BRAIN_CUES)
 
     # Pick available local LLM provider (never land on an empty provider)
     if default_provider == "ollama":
@@ -1703,6 +1801,10 @@ def resolve_autonomous_route(
         preferred_model=preferred_ollama_model if provider == "ollama" else "",
         needs_vision=needs_vision,
         wants_unrestricted=wants_unrestricted,
+    )
+    selected_has_vision = any(
+        str(m.get("id")) == brain_model and bool(m.get("supports_vision"))
+        for m in active_models
     )
 
     resolved_profile = (
@@ -1723,7 +1825,7 @@ def resolve_autonomous_route(
 
     if modality == "video":
         # Keyframe engine hint for T2V-via-keyframe when no starting image is attached
-        if wants_nude and sdxl_available:
+        if effective_nude and sdxl_available:
             image_engine = "sdxl_checkpoint"
         elif z_image_available:
             image_engine = "z_image_turbo"
@@ -1746,12 +1848,26 @@ def resolve_autonomous_route(
         image_engine = "sdxl_checkpoint" if sdxl_available else "flux_kontext"
         reason = f"Auto: SDXL Inpainting local (máscara bloqueada) + {brain_model}"
     elif has_input_image:
-        if wants_nude and sdxl_available:
+        targets_non_yolo_fix = any(cue in f" {low} " for cue in NON_YOLO_BODY_FIX_CUES)
+        if effective_nude and sdxl_available:
             image_engine = "sdxl_checkpoint"
-            reason = f"Auto: SDXL Img2Img (edición anatómica CFG 5.5) + {brain_model}"
+            reason = (
+                f"Auto: SDXL Inpainting quirúrgico VLM (anatomía sin restricciones) + {brain_model}"
+                if selected_has_vision
+                else f"Auto: SDXL Img2Img (edición anatómica CFG 5.5) + {brain_model}"
+            )
         elif resolved_profile == "enhance_fix" and sdxl_available:
-            image_engine = "sdxl_checkpoint"
-            reason = f"Auto: SDXL Detailer quirúrgico + {brain_model}"
+            if targets_non_yolo_fix and not selected_has_vision and flux_available:
+                image_engine = "flux_kontext"
+                use_fast_lora = quality_preset == "fast" and flux_turbo_available
+                reason = f"Auto: FLUX.1 Kontext (edición preservando escena) + {brain_model}"
+            else:
+                image_engine = "sdxl_checkpoint"
+                reason = (
+                    f"Auto: SDXL Inpainting quirúrgico VLM (1024 px) + {brain_model}"
+                    if (targets_non_yolo_fix and selected_has_vision)
+                    else f"Auto: SDXL Detailer quirúrgico + {brain_model}"
+                )
         elif flux_available:
             image_engine = "flux_kontext"
             use_fast_lora = quality_preset == "fast" and flux_turbo_available
