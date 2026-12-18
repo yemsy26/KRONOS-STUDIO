@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import inspect
 import io
+import secrets
 import time
 import uuid
 from pathlib import Path
@@ -27,7 +28,17 @@ from backend.image_engine.base import (
 )
 from backend.image_engine.comfyui_client import ComfyUIClient
 from backend.image_engine.mask_utils import temporary_auto_mask
-from backend.image_engine.video_utils import extract_last_frame, stitch_video_clips
+from backend.image_engine.video_qc import (
+    VideoQCMetrics,
+    VideoVLMAudit,
+    analyze_video_quality,
+    audit_video_filmstrip_with_vlm,
+)
+from backend.image_engine.video_utils import (
+    apply_cinematic_video_finish,
+    extract_last_frame,
+    stitch_video_clips,
+)
 from backend.llm.agent_guard import (
     AUTO_PROFILE_ID,
     analyze_prompt_intent,
@@ -497,9 +508,15 @@ class KronosOrchestrator:
                 or origin_params.get("height")
             )
             parent_engine = origin_params.get("video_engine") or "wan22_ti2v_5b"
-            parent_fps = origin_params.get("fps") or (
-                16 if effective_video_engine == "wan22_a14b_cine" else 24
+            parent_fps = (
+                origin_params.get("base_fps")
+                or origin_params.get("fps")
+                or (16 if effective_video_engine == "wan22_a14b_cine" else 24)
             )
+            # Wan 2.2 Cine 14B natively generates at 16 fps base (RIFE interpolates to 32 fps);
+            # prevent double-multiplying fps when chaining post-RIFE 32 fps clips!
+            if effective_video_engine == "wan22_a14b_cine" and int(parent_fps) > 20:
+                parent_fps = 16
             effective_overrides.pop("aspect_ratio", None)
             if parent_w and "width" not in effective_overrides:
                 effective_overrides["width"] = int(parent_w)
@@ -1125,6 +1142,143 @@ class KronosOrchestrator:
                         progress_callback=forward_comfy_progress,
                     )
 
+                # ── Stage 5b: Video Realism QC Gate + Self-Correction Retry + Cinematic Finish ─
+                qc_metrics = VideoQCMetrics()
+                vlm_audit = VideoVLMAudit()
+                qc_retried = False
+                cinematic_finish_applied = False
+                comfy_already_released = False
+
+                if is_video and exec_result.output_path.exists():
+                    qc_metrics = await asyncio.to_thread(
+                        analyze_video_quality,
+                        exec_result.output_path,
+                        temp_dir=self.settings.temp_dir,
+                    )
+                    if qc_metrics.analyzed:
+                        need_retry = not qc_metrics.passed_numeric
+                        retry_reason = (
+                            "clip casi congelado"
+                            if qc_metrics.is_frozen
+                            else ("caos temporal detectado" if qc_metrics.is_chaotic else "")
+                        )
+                        retry_adjustment = (
+                            "vivid energetic continuous natural motion at real-time speed"
+                            if qc_metrics.is_frozen
+                            else "stable anatomically coherent motion with smooth controlled pacing"
+                        )
+
+                        # When numeric motion looks alive and a vision brain is active, inspect a
+                        # 3-frame [START|MID|END] filmstrip to catch ignored actions or severe melts.
+                        if (not need_retry) and plan.used_vision:
+                            st_qc = await begin_stage(
+                                "video_qc",
+                                "Auditando fidelidad de movimiento y anatomía del clip (Guardián VLM)...",
+                            )
+                            await self.vram.release_comfyui(free_memory=True)
+                            comfy_already_released = True
+                            await self.vram.prepare_for_llm(provider)
+                            try:
+                                vlm_audit = await audit_video_filmstrip_with_vlm(
+                                    client=llm_client,
+                                    model_id=model_id,
+                                    video_path=exec_result.output_path,
+                                    user_prompt=plan.interpreted_spanish or user_prompt,
+                                    positive_prompt=plan.positive_prompt,
+                                    temp_dir=self.settings.temp_dir,
+                                    context_length=self.settings.lmstudio_context_length,
+                                )
+                            finally:
+                                await llm_client.unload_all()
+                            if vlm_audit.audited and not vlm_audit.passed:
+                                need_retry = True
+                                retry_reason = vlm_audit.issue or "acción no ejecutada o deformación severa"
+                                if vlm_audit.prompt_adjustment:
+                                    retry_adjustment = vlm_audit.prompt_adjustment
+                            await end_stage(
+                                st_qc,
+                                "video_qc",
+                                (
+                                    f"QC aprobado ({qc_metrics.summary})."
+                                    if not need_retry
+                                    else f"Guardián QC detectó '{retry_reason}' → reintentando automáticamente."
+                                ),
+                                details={
+                                    "motion_score": qc_metrics.motion_score,
+                                    "color_drift": qc_metrics.color_drift,
+                                    "vlm_passed": vlm_audit.passed,
+                                    "vlm_issue": vlm_audit.issue,
+                                },
+                            )
+
+                        if need_retry:
+                            self._check_cancelled(gen_id)
+                            qc_retried = True
+                            st_retry = await begin_stage(
+                                "video_qc_retry",
+                                f"Reintentando clip automáticamente ({retry_reason or 'refuerzo QC'})...",
+                            )
+                            retry_plan = plan.model_copy(deep=True)
+                            retry_plan.params.seed = secrets.randbelow(9_007_199_254_740_990) + 1
+                            if retry_adjustment and retry_adjustment.lower() not in retry_plan.positive_prompt.lower():
+                                retry_plan.positive_prompt = (
+                                    f"{retry_adjustment.rstrip('.')}, {retry_plan.positive_prompt}"
+                                )
+                            await self.vram.prepare_for_comfyui(enforce_thresholds=True)
+                            comfy_already_released = False
+                            retry_exec = await self.image_engine.execute(
+                                plan=retry_plan,
+                                generation_id=f"{gen_id}_r1",
+                                output_dir=self.settings.outputs_dir,
+                                input_image_path=effective_input_image_path,
+                                mask_image_path=None,
+                                progress_callback=forward_comfy_progress,
+                            )
+                            retry_qc = await asyncio.to_thread(
+                                analyze_video_quality,
+                                retry_exec.output_path,
+                                temp_dir=self.settings.temp_dir,
+                            )
+                            keep_retry = (
+                                (vlm_audit.audited and not vlm_audit.passed and retry_qc.passed_numeric)
+                                or (retry_qc.passed_numeric and not qc_metrics.passed_numeric)
+                                or (retry_qc.motion_score > qc_metrics.motion_score and not retry_qc.is_chaotic)
+                            )
+                            if keep_retry:
+                                old_path = exec_result.output_path
+                                retry_exec.output_path.replace(old_path)
+                                retry_exec.output_path = old_path
+                                retry_exec.relative_path = f"outputs/{old_path.name}"
+                                exec_result = retry_exec
+                                qc_metrics = retry_qc
+                                plan = retry_plan
+                                self.repo.update_generation(
+                                    gen_id,
+                                    positive_prompt=plan.positive_prompt,
+                                )
+                            else:
+                                retry_exec.output_path.unlink(missing_ok=True)
+                            await end_stage(
+                                st_retry,
+                                "video_qc_retry",
+                                f"Reintento QC completado ({qc_metrics.summary}).",
+                                details={
+                                    "kept_retry": keep_retry,
+                                    "motion_score": qc_metrics.motion_score,
+                                    "color_drift": qc_metrics.color_drift,
+                                },
+                            )
+
+                        # Subtle photographic film grain + luma micro-detail finish (removes plastic AI sheen)
+                        cinematic_finish_applied = await asyncio.to_thread(
+                            apply_cinematic_video_finish,
+                            exec_result.output_path,
+                        )
+                        if cinematic_finish_applied:
+                            finished_bytes = exec_result.output_path.read_bytes()
+                            exec_result.size_bytes = len(finished_bytes)
+                            exec_result.sha256 = hashlib.sha256(finished_bytes).hexdigest()
+
                 output_asset = self.repo.create_asset(
                     chat_id=chat_id,
                     role="output",
@@ -1170,13 +1324,20 @@ class KronosOrchestrator:
                 if self.settings.comfyui_free_after_generation:
                     # Always purge RAM cache after video (~9-20 GB Wan2.2 + UMT5 + VAE) or LM Studio
                     purge_ram = (provider == "lmstudio") or is_video
-                    clean_res = await self.vram.release_comfyui(free_memory=purge_ram)
+                    if comfy_already_released:
+                        snap_now = await self.vram.get_snapshot()
+                        clean_details: dict[str, Any] = {"already_released_before_qc": True}
+                        ram_after_mb = snap_now.ram.ram_used_mb
+                    else:
+                        clean_res = await self.vram.release_comfyui(free_memory=purge_ram)
+                        clean_details = dict(clean_res.details)
+                        ram_after_mb = clean_res.after.ram.ram_used_mb
                     recycled_ram = False
                     if is_video and isinstance(self.image_engine, ComfyUIClient):
                         recycled_ram = await self.image_engine.recycle_if_ram_high(
-                            ram_used_mb=clean_res.after.ram.ram_used_mb
+                            ram_used_mb=ram_after_mb
                         )
-                    cleanup_details = {**clean_res.details, "comfyui_recycled": recycled_ram}
+                    cleanup_details = {**clean_details, "comfyui_recycled": recycled_ram}
                     await end_stage(
                         st6,
                         "post_cleanup",
@@ -1228,9 +1389,25 @@ class KronosOrchestrator:
                         final_params["is_continuation"] = True
                         final_params["source_video_asset_id"] = input_asset_id
                     final_params["frames"] = exec_result.frame_count or plan.params.frames
-                    final_params["fps"] = exec_result.fps or plan.params.fps or (
+                    final_params["base_fps"] = plan.params.fps or (
                         16 if effective_video_engine == "wan22_a14b_cine" else 24
                     )
+                    final_params["fps"] = exec_result.fps or final_params["base_fps"]
+                    final_params["rife_interpolated"] = bool(
+                        (final_params["fps"] or 0) > (final_params["base_fps"] or 0)
+                    )
+                    if cinematic_finish_applied:
+                        final_params["cinematic_finish"] = True
+                    if qc_metrics.analyzed:
+                        final_params["qc_motion_score"] = qc_metrics.motion_score
+                        final_params["qc_color_drift"] = qc_metrics.color_drift
+                        final_params["qc_retried"] = qc_retried
+                        if qc_metrics.summary:
+                            final_params["qc_summary"] = qc_metrics.summary
+                        if vlm_audit.audited:
+                            final_params["qc_vlm_passed"] = vlm_audit.passed
+                            if vlm_audit.issue:
+                                final_params["qc_vlm_issue"] = vlm_audit.issue
                     final_params["duration_s"] = round(
                         (exec_result.duration_ms_media or 0) / 1000.0, 2
                     )

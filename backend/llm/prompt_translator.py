@@ -1450,7 +1450,12 @@ class PromptTranslator:
                     "while walls, furniture, floor, horizon, and background stay completely frozen.\n"
                 )
 
-        speed_and_locomotion_block = ""
+        speed_and_locomotion_block = (
+            "\nNATURAL REAL-WORLD PHYSICS & CINEMA MOTION RULE:\n"
+            "- Make every movement look filmed by a real cinema camera, NOT artificial AI gliding: include "
+            "natural body weight shift, authentic momentum/inertia in hair, fabric, and limbs, subtle "
+            "organic breathing/blinking/micro-expressions, and realistic lighting continuity across moving surfaces.\n"
+        )
         if not wants_slow_motion:
             speed_and_locomotion_block += (
                 "\nMANDATORY REAL-TIME SPEED RULE:\n"

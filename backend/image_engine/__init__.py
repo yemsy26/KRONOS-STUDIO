@@ -15,7 +15,16 @@ from backend.image_engine.mask_utils import (
     temporary_auto_mask,
     validate_auto_mask_boxes,
 )
+from backend.image_engine.video_qc import (
+    VideoQCMetrics,
+    VideoVLMAudit,
+    analyze_video_quality,
+    audit_video_filmstrip_with_vlm,
+    build_video_filmstrip,
+    extract_sample_frames,
+)
 from backend.image_engine.video_utils import (
+    apply_cinematic_video_finish,
     extract_last_frame,
     find_ffmpeg_executable,
     probe_video_metadata,
@@ -37,8 +46,15 @@ __all__ = [
     "MediaGenerationCancelledError",
     "PipelineProgressEvent",
     "ProgressCallback",
+    "VideoQCMetrics",
+    "VideoVLMAudit",
     "WorkflowValidationError",
+    "analyze_video_quality",
+    "apply_cinematic_video_finish",
+    "audit_video_filmstrip_with_vlm",
+    "build_video_filmstrip",
     "extract_last_frame",
+    "extract_sample_frames",
     "find_ffmpeg_executable",
     "probe_video_metadata",
     "render_auto_mask_png",

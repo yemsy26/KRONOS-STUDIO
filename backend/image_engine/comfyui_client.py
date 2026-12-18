@@ -434,12 +434,13 @@ class ComfyUIClient(BaseMediaEngine):
             return {"available": False, "face_ready": False, "hand_ready": False, "bbox_models": []}
 
     async def get_video_capabilities(self) -> dict[str, Any]:
-        """Query live ComfyUI `/object_info` for Wan 2.2 TI2V 5B + VHS_VideoCombine availability."""
+        """Query live ComfyUI `/object_info` for Wan 2.2 + VHS_VideoCombine + RIFE VFI availability."""
         try:
             async with httpx.AsyncClient(timeout=4.0) as client:
                 wan_resp = await client.get(f"{self.base_url}/object_info/Wan22ImageToVideoLatent")
                 vhs_resp = await client.get(f"{self.base_url}/object_info/VHS_VideoCombine")
                 unet_resp = await client.get(f"{self.base_url}/object_info/UnetLoaderGGUF")
+                rife_resp = await client.get(f"{self.base_url}/object_info/RIFE%20VFI")
             has_wan_node = wan_resp.status_code == 200 and "Wan22ImageToVideoLatent" in wan_resp.json()
             has_vhs = vhs_resp.status_code == 200 and "VHS_VideoCombine" in vhs_resp.json()
             unet_models: list[str] = []
@@ -453,12 +454,35 @@ class ComfyUIClient(BaseMediaEngine):
                 )
                 if raw_unets and isinstance(raw_unets[0], list):
                     unet_models = list(raw_unets[0])
+            has_rife = False
+            rife_ckpt = "rife49.pth"
+            if rife_resp.status_code == 200:
+                rife_payload = rife_resp.json()
+                if "RIFE VFI" in rife_payload:
+                    has_rife = True
+                    raw_rife_ckpts = (
+                        rife_payload.get("RIFE VFI", {})
+                        .get("input", {})
+                        .get("required", {})
+                        .get("ckpt_name", [[]])
+                    )
+                    if raw_rife_ckpts and isinstance(raw_rife_ckpts[0], list):
+                        available_rife = list(raw_rife_ckpts[0])
+                        for pref in ("rife49.pth", "rife47.pth"):
+                            if pref in available_rife:
+                                rife_ckpt = pref
+                                break
+                        else:
+                            if available_rife:
+                                rife_ckpt = str(available_rife[0])
             has_wan_model = self.settings.wan_video_unet in unet_models
             return {
                 "available": has_wan_node and has_wan_model,
                 "has_wan_node": has_wan_node,
                 "has_wan_model": has_wan_model,
                 "use_vhs": has_vhs,
+                "has_rife": has_rife,
+                "rife_ckpt": rife_ckpt,
             }
         except (httpx.HTTPError, ValueError, KeyError, IndexError):
             return {
@@ -466,6 +490,8 @@ class ComfyUIClient(BaseMediaEngine):
                 "has_wan_node": False,
                 "has_wan_model": False,
                 "use_vhs": True,
+                "has_rife": False,
+                "rife_ckpt": "rife49.pth",
             }
 
     @staticmethod
@@ -486,6 +512,8 @@ class ComfyUIClient(BaseMediaEngine):
                     return "Wan 2.2 Cine Low-Noise"
                 if node_id == "15":
                     return "Decodificando VAE"
+                if node_id == "17":
+                    return "Interpolando movimiento RIFE 32 fps"
                 if node_id == "16":
                     return "Codificando MP4 frame"
                 return "Generando video Wan 2.2 Cine"
@@ -547,9 +575,12 @@ class ComfyUIClient(BaseMediaEngine):
             or (is_masked and bool(self.settings.list_local_sdxl_checkpoints()))
         )
         is_a14b = is_video and plan.video_engine == "wan22_a14b_cine"
+        rife_multiplier_used = 1
         if is_video:
             video_caps = await self.get_video_capabilities()
             use_vhs = bool(video_caps.get("use_vhs", True))
+            use_rife = bool(video_caps.get("has_rife")) and is_a14b and int(plan.params.fps or 16) <= 20
+            rife_ckpt = str(video_caps.get("rife_ckpt") or "rife49.pth")
             uploaded_start: str | None = None
             if input_image_path is not None:
                 uploaded_start = await self.upload_image(input_image_path)
@@ -561,13 +592,19 @@ class ComfyUIClient(BaseMediaEngine):
                     if uploaded_start
                     else self.settings.wan_a14b_t2v_high
                 )
+                rife_multiplier_used = 2 if use_rife else 1
                 workflow = self.workflow_builder.build_wan22_a14b_video(
                     plan=plan,
                     comfy_input_image=uploaded_start,
                     filename_prefix=f"kronos_wan22_cine_{mode_tag}_{short_id}",
                     use_vhs=use_vhs,
+                    use_rife=use_rife,
+                    rife_multiplier=rife_multiplier_used,
+                    rife_ckpt=rife_ckpt,
                 )
                 sampler_node_ids = {"13", "14"}
+                if use_rife:
+                    sampler_node_ids.add("17")
             else:
                 active_engine_name = "comfyui_wan22"
                 active_checkpoint = self.settings.wan_video_unet
@@ -839,9 +876,15 @@ class ComfyUIClient(BaseMediaEngine):
         if is_video:
             width = snap_video_dimension(int(plan.params.width))
             height = snap_video_dimension(int(plan.params.height))
-            out_frames = snap_video_frames(int(plan.params.frames or 49))
-            out_fps = max(8, min(60, int(plan.params.fps or 24)))
-            duration_ms_media = round((out_frames / out_fps) * 1000)
+            base_frames = snap_video_frames(int(plan.params.frames or 49))
+            base_fps = max(8, min(60, int(plan.params.fps or 24)))
+            out_frames = (
+                (base_frames - 1) * rife_multiplier_used + 1
+                if rife_multiplier_used > 1
+                else base_frames
+            )
+            out_fps = min(60, base_fps * rife_multiplier_used)
+            duration_ms_media = round((base_frames / base_fps) * 1000)
         else:
             with Image.open(dest_path) as img:
                 width, height = img.size

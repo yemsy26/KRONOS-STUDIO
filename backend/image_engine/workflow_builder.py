@@ -725,12 +725,17 @@ class FluxKontextWorkflowBuilder:
         comfy_input_image: str | None = None,
         filename_prefix: str = "kronos_wan22_a14b",
         use_vhs: bool = True,
+        use_rife: bool = False,
+        rife_multiplier: int = 2,
+        rife_ckpt: str = "rife49.pth",
     ) -> dict[str, Any]:
-        """Build official dual-expert Wan 2.2 A14B MoE + LightX2V 4-step graph for 8 GB VRAM + 32 GB RAM.
+        """Build official dual-expert Wan 2.2 A14B MoE + LightX2V graph for 8 GB VRAM + 32 GB RAM.
 
-        Wires High-Noise + Low-Noise GGUF experts with matched LightX2V LoRAs, `ModelSamplingSD3(5.0)`,
+        Wires High-Noise + Low-Noise GGUF experts with matched LightX2V LoRAs (asymmetric 0.85 High /
+        1.0 Low strength at >=6 steps for more organic body physics), `ModelSamplingSD3(5.0)`,
         16-ch `wan_2.1_vae.safetensors`, `WanImageToVideo` (I2V) or `EmptyHunyuanLatentVideo` (T2V),
-        split `KSamplerAdvanced` passes (`cfg=1.0`, `euler/simple`), `VAEDecodeTiled`, and `VHS_VideoCombine`.
+        split `KSamplerAdvanced` passes (`cfg=1.0`, `euler/simple`), `VAEDecodeTiled`, optional
+        `RIFE VFI` 2x frame interpolation (`16 -> 32 fps`), and `VHS_VideoCombine`.
         """
         is_i2v = bool(comfy_input_image and comfy_input_image.strip())
         width = snap_video_dimension(int(plan.params.width))
@@ -744,6 +749,8 @@ class FluxKontextWorkflowBuilder:
         sampler_name = plan.params.sampler_name or "euler"
         scheduler = plan.params.scheduler or "simple"
         seed = int(plan.params.seed)
+        # Lighter LightX2V strength on High-Noise at 6-8 steps preserves organic macro physics/inertia
+        high_lora_strength = 0.85 if total_steps >= 6 else 1.0
 
         high_unet = self.settings.wan_a14b_i2v_high if is_i2v else self.settings.wan_a14b_t2v_high
         low_unet = self.settings.wan_a14b_i2v_low if is_i2v else self.settings.wan_a14b_t2v_low
@@ -762,7 +769,11 @@ class FluxKontextWorkflowBuilder:
             },
             "2": {
                 "class_type": "LoraLoaderModelOnly",
-                "inputs": {"model": ["1", 0], "lora_name": high_lora, "strength_model": 1.0},
+                "inputs": {
+                    "model": ["1", 0],
+                    "lora_name": high_lora,
+                    "strength_model": high_lora_strength,
+                },
                 "_meta": {"title": "LightX2V 4-Step LoRA (High-Noise)"},
             },
             "3": {
@@ -910,17 +921,43 @@ class FluxKontextWorkflowBuilder:
             "_meta": {"title": "VAE Decode Tiled (8 GB VRAM Safe)"},
         }
 
+        images_out_ref: list[Any] = ["15", 0]
+        output_fps = float(fps)
+        effective_mult = max(2, min(4, int(rife_multiplier))) if use_rife else 1
+        if use_rife:
+            output_fps = float(min(60, fps * effective_mult))
+            wf["17"] = {
+                "class_type": "RIFE VFI",
+                "inputs": {
+                    "ckpt_name": rife_ckpt,
+                    "frames": ["15", 0],
+                    "clear_cache_after_n_frames": 10,
+                    "multiplier": effective_mult,
+                    "fast_mode": True,
+                    "ensemble": True,
+                    "scale_factor": 1.0,
+                    "dtype": "bfloat16",
+                    "torch_compile": False,
+                    "batch_size": 1,
+                },
+                "_meta": {
+                    "title": f"RIFE VFI {effective_mult}x Smooth Motion ({int(output_fps)} fps)"
+                },
+            }
+            images_out_ref = ["17", 0]
+            required.add("RIFE VFI")
+
         if use_vhs:
             wf["16"] = {
                 "class_type": "VHS_VideoCombine",
                 "inputs": {
-                    "images": ["15", 0],
-                    "frame_rate": float(fps),
+                    "images": images_out_ref,
+                    "frame_rate": output_fps,
                     "loop_count": 0,
                     "filename_prefix": filename_prefix,
                     "format": "video/h264-mp4",
                     "pix_fmt": "yuv420p",
-                    "crf": 19,
+                    "crf": 18,
                     "save_metadata": True,
                     "trim_to_audio": False,
                     "pingpong": False,
@@ -932,7 +969,7 @@ class FluxKontextWorkflowBuilder:
         else:
             wf["16"] = {
                 "class_type": "CreateVideo",
-                "inputs": {"images": ["15", 0], "fps": float(fps)},
+                "inputs": {"images": images_out_ref, "fps": output_fps},
                 "_meta": {"title": "Create Video (Native ComfyUI)"},
             }
             wf["17"] = {

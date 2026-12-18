@@ -30,6 +30,10 @@ from backend.image_engine import (
     FluxKontextWorkflowBuilder,
     MediaExecutionResult,
     ProgressCallback,
+    analyze_video_quality,
+    apply_cinematic_video_finish,
+    build_video_filmstrip,
+    extract_sample_frames,
     find_ffmpeg_executable,
     probe_video_metadata,
     stitch_video_clips,
@@ -37,6 +41,7 @@ from backend.image_engine import (
 from backend.llm import (
     BaseLLMClient,
     ChatMessageInput,
+    GenerationParams,
     LLMHealthStatus,
     LLMModelInfo,
     LLMResponse,
@@ -1324,3 +1329,271 @@ async def test_autonomous_router_specialists_refusal_fallback_and_sdxl_cfg_guard
     assert res.generation["params"]["auto_routed"] is True
     assert "respaldo" in res.generation["params"]["auto_route_reason"]
     assert spy_eng.plans[0].image_engine == "z_image_turbo"
+
+
+def test_wan22_a14b_workflow_wires_rife_32fps_and_asymmetric_high_noise_lora() -> None:
+    builder = FluxKontextWorkflowBuilder(Settings())
+
+    # 1. Fast (4 steps) + RIFE 2x: High-Noise keeps 1.0, RIFE Node 17 wired at bfloat16 -> 32 fps output
+    plan_fast = PromptPlan(
+        modality="video",
+        mode="video",
+        video_mode="i2v",
+        profile_id="video_wan22",
+        video_engine="wan22_a14b_cine",
+        checkpoint_name="wan2.2_i2v_high_noise_14B_Q4_K_S.gguf",
+        positive_prompt="Natural walking motion at real-time speed.",
+        negative_prompt="static image, blurry",
+        params=GenerationParams(
+            width=768,
+            height=448,
+            steps=4,
+            guidance=1.0,
+            seed=12345,
+            sampler_name="euler",
+            scheduler="simple",
+            frames=49,
+            fps=16,
+            shift=5.0,
+        ),
+        brain_provider="ollama",
+        brain_model="qwen3-vl:8b-instruct",
+    )
+    wf_rife = builder.build_wan22_a14b_video(
+        plan=plan_fast,
+        comfy_input_image="start.png",
+        use_vhs=True,
+        use_rife=True,
+        rife_multiplier=2,
+        rife_ckpt="rife49.pth",
+    )
+    assert wf_rife["2"]["inputs"]["strength_model"] == 1.0
+    assert wf_rife["5"]["inputs"]["strength_model"] == 1.0
+    assert wf_rife["17"]["class_type"] == "RIFE VFI"
+    assert wf_rife["17"]["inputs"]["ckpt_name"] == "rife49.pth"
+    assert wf_rife["17"]["inputs"]["frames"] == ["15", 0]
+    assert wf_rife["17"]["inputs"]["multiplier"] == 2
+    assert wf_rife["17"]["inputs"]["dtype"] == "bfloat16"
+    assert wf_rife["16"]["inputs"]["images"] == ["17", 0]
+    assert wf_rife["16"]["inputs"]["frame_rate"] == 32.0
+    assert wf_rife["16"]["inputs"]["crf"] == 18
+
+    # 2. Balanced/Quality (>=6 steps): High-Noise LightX2V softens to 0.85 for organic macro physics
+    plan_bal = plan_fast.model_copy(deep=True)
+    plan_bal.params.steps = 6
+    wf_bal = builder.build_wan22_a14b_video(
+        plan=plan_bal,
+        comfy_input_image="start.png",
+        use_vhs=True,
+        use_rife=True,
+    )
+    assert wf_bal["2"]["inputs"]["strength_model"] == 0.85
+    assert wf_bal["5"]["inputs"]["strength_model"] == 1.0
+
+    # 3. Graceful fallback when RIFE is unavailable -> 16 fps direct from VAEDecodeTiled ("15")
+    wf_no_rife = builder.build_wan22_a14b_video(
+        plan=plan_fast,
+        comfy_input_image="start.png",
+        use_vhs=True,
+        use_rife=False,
+    )
+    assert "17" not in wf_no_rife
+    assert wf_no_rife["16"]["inputs"]["images"] == ["15", 0]
+    assert wf_no_rife["16"]["inputs"]["frame_rate"] == 16.0
+
+
+async def test_video_qc_detects_frozen_applies_cinematic_finish_retries_and_keeps_base_fps(
+    tmp_path: Path,
+) -> None:
+    ffmpeg = find_ffmpeg_executable()
+
+    def _make_clip(dest: Path, *, moving: bool) -> None:
+        src_filter = (
+            "testsrc2=size=320x192:rate=32:duration=0.8"
+            if moving
+            else "color=c=0x446688:size=320x192:rate=32:duration=0.8"
+        )
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                src_filter,
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                str(dest),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    frozen_mp4 = tmp_path / "frozen.mp4"
+    moving_mp4 = tmp_path / "moving.mp4"
+    _make_clip(frozen_mp4, moving=False)
+    _make_clip(moving_mp4, moving=True)
+
+    # 1. Numeric QC accurately separates frozen vs moving clips + builds 3-panel filmstrip
+    qc_frozen = analyze_video_quality(frozen_mp4, temp_dir=tmp_path)
+    qc_moving = analyze_video_quality(moving_mp4, temp_dir=tmp_path)
+    assert qc_frozen.analyzed is True and qc_frozen.is_frozen is True and qc_frozen.passed_numeric is False
+    assert qc_moving.analyzed is True and qc_moving.is_frozen is False and qc_moving.passed_numeric is True
+    assert qc_moving.motion_score > qc_frozen.motion_score
+
+    samples = extract_sample_frames(moving_mp4, count=5, temp_dir=tmp_path / "qc_frames")
+    strip = build_video_filmstrip(samples, tmp_path / "strip.jpg")
+    assert strip is not None and strip.exists()
+    with Image.open(strip) as s_im:
+        assert s_im.width > s_im.height * 2  # 3 horizontal panels stitched cleanly
+
+    # 2. Cinematic finishing pass succeeds and keeps playable MP4 geometry
+    finish_copy = tmp_path / "finish_test.mp4"
+    finish_copy.write_bytes(moving_mp4.read_bytes())
+    assert apply_cinematic_video_finish(finish_copy) is True
+    fin_meta = probe_video_metadata(finish_copy)
+    assert (fin_meta["width"], fin_meta["height"], fin_meta["fps"]) == (320, 192, 32)
+
+    # 3. End-to-end Orchestrator: frozen attempt #1 triggers 1 automatic QC retry -> moving attempt #2 kept
+    #    + cinematic finish applied + continuation preserves base_fps=16 (never double-multiplies to 64!)
+    models_dir = tmp_path / "models"
+    for sub in ("diffusion_models", "loras", "text_encoders", "vae"):
+        (models_dir / sub).mkdir(parents=True, exist_ok=True)
+    settings = Settings(
+        _env_file=None,
+        kronos_data_dir=tmp_path / "data",
+        comfyui_models_root=models_dir,
+    )
+    settings.ensure_data_dirs()
+    for rel in (
+        f"diffusion_models/{settings.wan_a14b_i2v_high}",
+        f"diffusion_models/{settings.wan_a14b_i2v_low}",
+        f"loras/{settings.wan_a14b_i2v_lora_high}",
+        f"loras/{settings.wan_a14b_i2v_lora_low}",
+        f"text_encoders/{settings.wan_text_encoder}",
+        f"vae/{settings.wan_21_vae}",
+    ):
+        (models_dir / rel).write_bytes(b"mock")
+
+    db = Database(settings.db_path)
+    db.initialize()
+    repo = KronosRepository(db)
+    chat = repo.create_chat(
+        title="Video QC Retry",
+        brain_provider="ollama",
+        brain_model="dummy-llm",
+        profile_id="auto",
+    )
+    start_img = settings.outputs_dir / "start.png"
+    Image.new("RGB", (320, 192), (90, 110, 130)).save(start_img)
+    start_bytes = start_img.read_bytes()
+    start_asset = repo.create_asset(
+        chat_id=chat["id"],
+        role="output",
+        asset_type="image",
+        file_path="outputs/start.png",
+        original_filename="start.png",
+        mime_type="image/png",
+        width=320,
+        height=192,
+        size_bytes=len(start_bytes),
+        sha256=hashlib.sha256(start_bytes).hexdigest(),
+    )
+
+    class RetryVideoEngine(DummyEngine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempt = 0
+
+        async def execute(
+            self,
+            *,
+            plan: PromptPlan,
+            generation_id: str,
+            output_dir: Path,
+            input_image_path: Path | None = None,
+            mask_image_path: Path | None = None,
+            progress_callback: ProgressCallback | None = None,
+        ) -> MediaExecutionResult:
+            self.attempt += 1
+            self.plans.append(plan)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            out = output_dir / f"{generation_id}.mp4"
+            # Attempt 1 returns frozen clip; Attempts 2 & 3 return moving 32fps RIFE clip
+            src_clip = frozen_mp4 if self.attempt == 1 else moving_mp4
+            raw = src_clip.read_bytes()
+            out.write_bytes(raw)
+            return MediaExecutionResult(
+                modality="video",
+                mode="video",
+                engine_name="comfyui_wan22_a14b",
+                checkpoint_name=plan.checkpoint_name,
+                output_path=out,
+                relative_path=f"outputs/{out.name}",
+                mime_type="video/mp4",
+                width=320,
+                height=192,
+                size_bytes=len(raw),
+                sha256=hashlib.sha256(raw).hexdigest(),
+                prompt_id=f"qc-{self.attempt}",
+                duration_ms=250,
+                duration_ms_media=800,
+                fps=32,
+                frame_count=97,
+            )
+
+    llm = DummyLLM(
+        '{"scene_context": "Character standing on sunlit stone courtyard.", '
+        '"positive_prompt": "The character walks forward briskly at natural real-time speed with organic weight shift.", '
+        '"negative_prompt": "blurry", "edit_instruction": "Walk forward briskly.", '
+        '"assistant_reply": "Animando escena.", "reasoning": "Movimiento orgánico."}'
+    )
+    spy = RetryVideoEngine()
+    orch = KronosOrchestrator(
+        settings=settings,
+        repository=repo,
+        vram_manager=DummyVRAM(settings),
+        ollama_client=llm,
+        lmstudio_client=llm,
+        image_engine=spy,
+    )
+
+    res1 = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="camina hacia adelante sonriendo",
+        modality="video",
+        video_engine="wan22_a14b_cine",
+        input_asset_id=start_asset["id"],
+        quality_preset="fast",
+    )
+    assert spy.attempt == 2  # Auto-retried once after frozen attempt #1!
+    assert spy.plans[1].params.seed != spy.plans[0].params.seed
+    assert "vivid energetic continuous natural motion" in spy.plans[1].positive_prompt.lower()
+    p1 = res1.generation["params"]
+    assert p1["qc_retried"] is True
+    assert p1["cinematic_finish"] is True
+    assert p1["base_fps"] == 16
+    assert p1["fps"] == 32
+    assert p1["rife_interpolated"] is True
+    assert p1["qc_motion_score"] > 5.0
+
+    # Continuation from the 32fps RIFE clip MUST keep base_fps=16 in Plan (never 32*2=64fps!)
+    res2 = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="sigue caminando hacia la puerta",
+        modality="video",
+        video_engine="wan22_a14b_cine",
+        input_asset_id=res1.output_asset["id"],
+        quality_preset="fast",
+    )
+    assert spy.plans[2].params.fps == 16
+    assert res2.generation["params"]["base_fps"] == 16
+    assert res2.generation["params"]["fps"] == 32
+

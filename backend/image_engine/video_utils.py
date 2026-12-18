@@ -321,3 +321,67 @@ def stitch_video_clips(
         "fps": out_meta.get("fps") or first_fps or 16,
         "duration_ms": out_meta.get("duration_ms"),
     }
+
+
+def apply_cinematic_video_finish(
+    video_path: Path,
+    *,
+    grain_strength: int = 4,
+    sharpen_amount: float = 0.35,
+    timeout_sec: float = 60.0,
+) -> bool:
+    """Apply subtle photographic grain + luma micro-sharpen in-place to remove plastic AI sheen.
+
+    Safe no-op (returns False) on tiny synthetic stubs or if `ffmpeg` fails, never corrupting `video_path`.
+    """
+    src = Path(video_path)
+    if not src.exists() or not src.is_file() or src.stat().st_size < 2048:
+        return False
+    ffmpeg_exe = shutil.which("ffmpeg")
+    if not ffmpeg_exe:
+        return False
+
+    tmp_out = src.with_name(f"{src.stem}_cine_{uuid.uuid4().hex[:8]}{src.suffix}")
+    vf_chain = (
+        f"unsharp=3:3:{sharpen_amount:.2f}:3:3:0.0,"
+        f"noise=alls={max(1, min(12, int(grain_strength)))}:allf=t+u"
+    )
+    cmd = [
+        ffmpeg_exe,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(src),
+        "-vf",
+        vf_chain,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(tmp_out),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if proc.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size < 1024:
+            tmp_out.unlink(missing_ok=True)
+            return False
+        tmp_out.replace(src)
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        tmp_out.unlink(missing_ok=True)
+        return False
+
