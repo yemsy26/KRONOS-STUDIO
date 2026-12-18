@@ -15,9 +15,11 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 
 SPANISH_PROOFREAD_SYSTEM_PROMPT = (
-    "Eres un corrector ortográfico estricto de español para un estudio de generación de imágenes. "
-    "Corrige ÚNICAMENTE errores de escritura, letras faltantes, sobrantes o intercambiadas en la frase del usuario. "
-    "NO inventes objetos, NO agregues descripciones nuevas, NO cambies el significado ni traduzcas al inglés. "
+    "Eres un corrector ortográfico estricto de español para un estudio de generación de imágenes y video. "
+    "Corrige ÚNICAMENTE errores reales de escritura y confusiones fonéticas evidentes (b/v, s/c/z, ll/y, h, "
+    "letras faltantes o intercambiadas; ej.: 'bolando'->'volando', 'sintura'->'cintura', 'abaja'->'agacha', 'cuermpo'->'cuerpo'). "
+    "NUNCA cambies una palabra válida en español por otra de distinto significado (ej.: 'abriendo' debe quedar 'abriendo', nunca 'ardiendo'). "
+    "NO inventes objetos, NO agregues descripciones nuevas ni traduzcas al inglés. "
     "Devuelve SOLO la frase corregida en español en una sola línea, sin comillas ni explicaciones."
 )
 

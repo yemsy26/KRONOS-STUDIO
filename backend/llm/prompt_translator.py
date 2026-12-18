@@ -379,6 +379,69 @@ VIDEO_DYNAMIC_BACKGROUND_PATTERNS = (
     "walking along",
     "running through",
 )
+VIDEO_EXPLICIT_SLOWMO_PATTERNS = (
+    "cámara lenta",
+    "camara lenta",
+    "movimiento lento",
+    "muy lento",
+    "muy lenta",
+    "lentamente",
+    "en ralentí",
+    "ralentí",
+    "ralenti",
+    "slow motion",
+    "slow-motion",
+    "slowmo",
+    "slow mo",
+)
+VIDEO_UNSOLICITED_SLOWMO_RE = re.compile(
+    r"\b(?:(?:moving|moves|gliding|glides|rising|rises|flowing|flows|unfolding)\s+)?"
+    r"(?:in\s+)?slow[\s-]+motion(?:\s+(?:elegance|grace|style|pace|effect|sweep|drift))?\b",
+    re.IGNORECASE,
+)
+VIDEO_DYNAMIC_LOCOMOTION_PATTERNS = (
+    "volando",
+    "volar",
+    "sale volando",
+    "salga volando",
+    "salir volando",
+    "echa a volar",
+    "emprende el vuelo",
+    "levanta vuelo",
+    "levantando vuelo",
+    "alza el vuelo",
+    "alzando el vuelo",
+    "despega",
+    "despegando",
+    "despegar",
+    "hacia el cielo",
+    "al cielo",
+    "elevándose",
+    "elevandose",
+    "se eleva",
+    "elevarse",
+    "sale corriendo",
+    "salga corriendo",
+    "corriendo rápido",
+    "corriendo rapido",
+    "echa a correr",
+    "se aleja volando",
+    "se aleja corriendo",
+    "flying",
+    "flies away",
+    "flies up",
+    "fly away",
+    "fly up",
+    "takes off",
+    "take off",
+    "taking off",
+    "soaring",
+    "lifts off",
+    "lifting off",
+    "ascends into the sky",
+    "running away",
+    "sprints away",
+)
 VIDEO_EXPLICIT_ZOOM_PATTERNS = (
     "acercamiento",
     "acercándose",
@@ -402,11 +465,15 @@ VIDEO_UNSOLICITED_ZOOM_RE = re.compile(
     re.IGNORECASE,
 )
 VIDEO_UNSOLICITED_CAMERA_MOTION_RE = re.compile(
-    r"\b(?:(?:slow(?:ly)?|gentle|smooth(?:ly)?|subtle|dynamic|continuous|cinematic)\s+){0,2}"
-    r"(?:(?:handheld|tracking|dolly|drone|orbit(?:ing)?|crane|panning|tilting)\s+)?"
-    r"(?:camera\s+(?:drift|pan(?:ning)?|tilt(?:ing)?|push(?:\s+in)?|pull(?:\s+back|\s+out)?|"
-    r"orbit(?:ing)?|movement|motion|tracking|glide|sweep)|"
-    r"(?:tracking|dolly[\s-]*(?:in|out|back)?|panning|orbit(?:ing)?|drone|crane|handheld)\s+"
+    r"(?<!no )(?<!zero )\b(?:(?:slow(?:ly)?|gentle|gently|smooth(?:ly)?|subtle|dynamic|continuous|cinematic)\s+){0,2}"
+    r"(?:(?:handheld|tracking|dolly|drone|orbit(?:ing)?|circling|crane|panning|tilting|rotating)\s+)?"
+    r"(?:(?:the\s+)?camera\s+(?:(?:slowly|gently|smoothly|gradually|steadily)\s+)?"
+    r"(?:drift(?:s|ing)?|pan(?:s|ning)?|tilt(?:s|ing)?|push(?:es|ing)?(?:\s+in)?|"
+    r"pull(?:s|ing)?(?:\s+back|\s+out)?|orbit(?:s|ing)?(?:\s+around(?:\s+[\w'-]+){0,3})?|"
+    r"circle(?:s|d)?(?:\s+around(?:\s+[\w'-]+){0,3})?|circling(?:\s+around(?:\s+[\w'-]+){0,3})?|"
+    r"revolve(?:s|ing)?(?:\s+around(?:\s+[\w'-]+){0,3})?|rotate(?:s|ing)?|"
+    r"move(?:s|ment|ing)?|motion|track(?:s|ing)?|follow(?:s|ing)?|glide(?:s|ing)?|sweep(?:s|ing)?)|"
+    r"(?:tracking|dolly[\s-]*(?:in|out|back)?|panning|orbit(?:ing)?|circling|drone|crane|handheld)\s+"
     r"(?:shot|motion|movement|camera)|"
     r"handheld\s+motion)\b",
     re.IGNORECASE,
@@ -763,12 +830,24 @@ def detect_framing_intent(user_prompt: str) -> tuple[AspectKind, bool]:
     return "square", False
 
 
+def detect_video_dynamic_locomotion(user_prompt: str) -> bool:
+    """Return True when the user requests large spatial displacement (flight, takeoff, running away)."""
+    lowered = user_prompt.lower()
+    return any(p in lowered for p in VIDEO_DYNAMIC_LOCOMOTION_PATTERNS)
+
+
+def detect_video_slow_motion(user_prompt: str) -> bool:
+    """Return True only when the user explicitly requests slow-motion pacing."""
+    lowered = user_prompt.lower()
+    return any(p in lowered for p in VIDEO_EXPLICIT_SLOWMO_PATTERNS)
+
+
 def detect_video_motion_isolation(user_prompt: str) -> tuple[bool, bool, bool]:
     """Return `(wants_camera_motion, lock_static_camera, lock_static_background)` for video prompts.
 
     Defaults to locked-off static camera + completely static background (motion isolated to the
-    subject and requested effect) unless the user explicitly asks for camera motion or a naturally
-    dynamic moving background.
+    subject and requested effect) unless the user explicitly asks for camera motion, a naturally
+    dynamic moving background, or large spatial locomotion (e.g. taking off / flying into the sky).
     """
     lowered = user_prompt.lower()
     explicit_static_cam = any(p in lowered for p in VIDEO_NO_ZOOM_PATTERNS)
@@ -785,8 +864,15 @@ def detect_video_motion_isolation(user_prompt: str) -> tuple[bool, bool, bool]:
     has_dynamic_background = (not explicit_static_bg) and any(
         p in cleaned for p in VIDEO_DYNAMIC_BACKGROUND_PATTERNS
     )
-    lock_static_camera = not wants_camera_motion
-    lock_static_background = (not wants_camera_motion) and (not has_dynamic_background)
+    wants_dynamic_locomotion = detect_video_dynamic_locomotion(cleaned)
+    lock_static_camera = explicit_static_cam or (
+        (not wants_camera_motion) and (not wants_dynamic_locomotion)
+    )
+    lock_static_background = explicit_static_bg or (
+        (not wants_camera_motion)
+        and (not has_dynamic_background)
+        and (not wants_dynamic_locomotion)
+    )
     return wants_camera_motion, lock_static_camera, lock_static_background
 
 
@@ -1173,6 +1259,8 @@ class PromptTranslator:
         block_unsolicited_zoom: bool = False,
         lock_static_camera: bool = False,
         lock_static_background: bool = False,
+        wants_slow_motion: bool = False,
+        wants_dynamic_locomotion: bool = False,
         is_continuation: bool = False,
         concept_hints: list[tuple[str, str]] | None = None,
         requested_effects: list[SceneEffectSpec] | None = None,
@@ -1183,6 +1271,10 @@ class PromptTranslator:
             mode_block = (
                 "MODE: SEAMLESS SCENE CONTINUATION (Wan 2.2 TI2V 5B — Frame 0 is the EXACT FINAL FRAME "
                 "extracted from the previous video clip).\n"
+                "- PRIORITY #1 — EXECUTE THE USER'S NEW NEXT ACTION IMMEDIATELY FROM FRAME 0:\n"
+                "  Make the user's newly requested action the unmistakable, dominant physical motion starting "
+                "immediately from Frame 0. NEVER repeat, linger on, or recycle finished actions, gestures, "
+                "or old elemental effects (such as flames/fire) from the previous clip unless explicitly requested.\n"
                 f"- MODE CAPABILITY ALIGNMENT (SHORT VIDEO CONTINUATION, ~{duration_s}s): Plan ONE smooth, "
                 "physically coherent progression directly from Frame 0 achievable inside ~"
                 f"{duration_s}s — NEVER describe jump cuts, camera angle teleports, scene resets, or "
@@ -1309,12 +1401,38 @@ class PromptTranslator:
                     "while walls, furniture, floor, horizon, and background stay completely frozen.\n"
                 )
 
+        speed_and_locomotion_block = ""
+        if not wants_slow_motion:
+            speed_and_locomotion_block += (
+                "\nMANDATORY REAL-TIME SPEED RULE:\n"
+                "- Describe crisp, natural, real-time physical motion ('at natural real-time speed').\n"
+                "- STRICTLY FORBIDDEN: Do NOT add 'slow-motion', 'slow motion', 'in slow-motion elegance', "
+                "or sluggish dreamy pacing unless the user explicitly asked for slow motion.\n"
+            )
+        if wants_dynamic_locomotion:
+            speed_and_locomotion_block += (
+                "\nMANDATORY DYNAMIC LOCOMOTION / FLIGHT ACTION RULE:\n"
+                "- The user requested bold physical displacement (taking off, flying into the sky, soaring, "
+                "or running away). Make this action unmistakable and physically decisive from Frame 0.\n"
+                "- Describe concrete propulsion and spatial travel (e.g. vigorous wingbeats, feet lifting "
+                "completely off the ground, body rising rapidly into the air/sky) — NEVER downgrade flight "
+                "or takeoff into idle walking, standing, talking, or subtle swaying in place.\n"
+                "- Allow smooth upward/following camera tracking if needed so the subject remains framed "
+                "while lifting off or moving across the scene.\n"
+            )
+
         scene_memory_block = ""
         if video_mode == "i2v" and source_scene_prompt:
+            continuation_clause = (
+                " Use this ONLY to preserve visual identity, outfit, and setting — DO NOT repeat finished "
+                "actions or old effects from the prior clip; execute ONLY the user's NEW requested action."
+                if is_continuation
+                else ""
+            )
             scene_memory_block = (
                 "\nSTARTING SUBJECT CONTEXT (verified studio scene lineage — anchor `scene_context` and "
                 "your motion/effect directly to this exact subject, material/clothing, framing, and setting; "
-                "DO NOT copy it as a static photo and DO NOT replace its setting):\n"
+                f"DO NOT copy it as a static photo and DO NOT replace its setting.{continuation_clause}):\n"
                 f"{source_scene_prompt[:650]}\n"
             )
 
@@ -1341,6 +1459,7 @@ class PromptTranslator:
             f"{mode_block}"
             f"{framing_guard_block}"
             f"{static_lock_block}"
+            f"{speed_and_locomotion_block}"
             f"{scene_memory_block}"
             f"{concept_reference_block}"
             f"{effect_guidance_block}\n"
@@ -1653,6 +1772,8 @@ class PromptTranslator:
             clean_spanish
         )
         _, lock_static_camera, lock_static_background = detect_video_motion_isolation(clean_spanish)
+        wants_slow_motion = detect_video_slow_motion(clean_spanish)
+        wants_dynamic_locomotion = detect_video_dynamic_locomotion(clean_spanish)
         aspect = detect_video_aspect(
             clean_spanish,
             input_image_path=input_image_path,
@@ -1684,6 +1805,8 @@ class PromptTranslator:
             block_unsolicited_zoom=block_unsolicited_zoom,
             lock_static_camera=lock_static_camera,
             lock_static_background=lock_static_background,
+            wants_slow_motion=wants_slow_motion,
+            wants_dynamic_locomotion=wants_dynamic_locomotion,
             is_continuation=is_continuation,
             concept_hints=concept_hints,
             requested_effects=requested_effects,
@@ -1731,6 +1854,11 @@ class PromptTranslator:
                 raise PromptTranslationError(
                     "Scene coherence guard rejected video prompt: " + " | ".join(coherence_issues)
                 )
+
+            # Strip unsolicited slow-motion wording so clips play at natural real-time speed
+            if not wants_slow_motion:
+                positive = VIDEO_UNSOLICITED_SLOWMO_RE.sub("at natural real-time speed", positive)
+                positive = re.sub(r"\s{2,}", " ", positive).strip(" ,")
 
             # Enforce no-zoom guard deterministically if LLM sneaked in zooming in / close-up
             if block_unsolicited_zoom:
@@ -1782,12 +1910,16 @@ class PromptTranslator:
                         "consistent framing and environment."
                     )
                     pos_low_now = positive.lower()
-                if wants_active_motion_i2v and "stable facial features" not in pos_low_now:
+                if (
+                    wants_active_motion_i2v
+                    and not wants_dynamic_locomotion
+                    and "stable facial features" not in pos_low_now
+                ):
                     positive = (
                         f"{positive.rstrip('.')}, subtle rhythmic body sway, gentle arm motion, "
                         "stable facial features, consistent character design and proportions."
                     )
-                elif is_character_i2v and "stable facial features" not in pos_low_now:
+                elif (is_character_i2v or wants_dynamic_locomotion) and "stable facial features" not in pos_low_now:
                     positive = (
                         f"{positive.rstrip('.')}, stable facial features, "
                         "consistent character design and proportions."
@@ -1832,6 +1964,8 @@ class PromptTranslator:
                 required_video_negs.extend(VIDEO_WIDE_NEGATIVE_GUARDS)
             if block_unsolicited_zoom:
                 required_video_negs.append("zooming in")
+            if not wants_slow_motion:
+                required_video_negs.extend(("slow motion", "sluggish movement"))
             extra_video_negs = [tok for tok in required_video_negs if tok not in neg_low]
             if extra_video_negs:
                 negative = f"{negative.rstrip(', ')}, {', '.join(extra_video_negs)}"
@@ -1944,8 +2078,9 @@ class PromptTranslator:
                         "Generate ONE strictly valid JSON object with keys: "
                         "scene_context, positive_prompt, negative_prompt, edit_instruction, assistant_reply, reasoning. "
                         "CRITICAL: `positive_prompt` MUST be 45-95 words of vivid 100% ENGLISH video motion "
-                        "and camera description anchored to the existing scene and requested effects "
-                        "(no Spanish words, no static-photo phrasing). "
+                        "and camera description anchored to the existing scene and the user's EXACT requested "
+                        "action/effects at natural real-time speed (no Spanish words, no static-photo phrasing, "
+                        "no unrequested flames/fire, and no unrequested slow-motion). "
                         "Return ONLY the raw JSON object."
                     ),
                 ),

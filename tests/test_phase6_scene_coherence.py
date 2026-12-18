@@ -40,7 +40,11 @@ from backend.llm.agent_guard import (
     normalize_user_prompt,
     resolve_recognizable_concept_hints,
 )
-from backend.llm.prompt_translator import detect_video_motion_isolation
+from backend.llm.prompt_translator import (
+    detect_video_dynamic_locomotion,
+    detect_video_motion_isolation,
+    detect_video_slow_motion,
+)
 
 
 class ScriptedLLM(BaseLLMClient):
@@ -674,4 +678,280 @@ async def test_video_isolates_subject_motion_with_static_camera_and_respects_exp
     assert "moving background" not in neg_moving
     assert "camera movement" not in neg_moving
     assert "panning" not in neg_moving
+
+
+def test_spanish_video_typo_correction_preserves_abriendo_and_fixes_bolando() -> None:
+    # 1. Exact Clip 1 regression: 'abriendo' must NEVER be fuzzy-rewritten to 'ardiendo'
+    cleaned_clip1, _ = normalize_user_prompt(
+        "hacer que se levante moviendo las ala al aire y sonriendo y abriendo las manos"
+    )
+    assert "abriendo las manos" in cleaned_clip1.lower()
+    assert "ardiendo" not in cleaned_clip1.lower()
+    assert "las alas" in cleaned_clip1.lower()
+
+    # 2. Exact Clip 2 regression: phonetic Spanish typos for flight/posture normalize cleanly
+    cleaned_fly, _ = normalize_user_prompt("ahora sale bolando")
+    assert cleaned_fly.lower() == "ahora sale volando"
+    cleaned_mangled, _ = normalize_user_prompt("ahora sale boliendo")
+    assert cleaned_mangled.lower() == "ahora sale volando"
+    cleaned_pose, _ = normalize_user_prompt("se abaja moviendo la sintura")
+    assert "agacha" in cleaned_pose.lower()
+    assert "cintura" in cleaned_pose.lower()
+
+    # 3. Dynamic flight unlocks static camera & background unless user explicitly locks them
+    assert detect_video_dynamic_locomotion("ahora sale volando") is True
+    assert detect_video_motion_isolation("ahora sale volando") == (False, False, False)
+    assert detect_video_motion_isolation("ahora sale volando con cámara fija y fondo estático") == (
+        False,
+        True,
+        True,
+    )
+    assert detect_video_slow_motion("ahora sale volando") is False
+    assert detect_video_slow_motion("ahora sale volando en cámara lenta") is True
+
+
+async def test_video_strips_unsolicited_slowmo_circling_camera_and_rejects_hallucinated_flames(
+    tmp_path: Path,
+) -> None:
+    translator = PromptTranslator()
+    src_img = tmp_path / "fairy.png"
+    Image.new("RGB", (768, 1344), (160, 130, 145)).save(src_img)
+
+    # Pass 1 hallucinates unrequested flames from palms -> rejected by coherence guard;
+    # Pass 2 fixes hands/wings but sneaks in 'in slow-motion elegance' and 'camera slowly circles around her waist level'
+    llm = ScriptedLLM(
+        responses=[
+            (
+                '{"scene_context": "Barefoot woman with translucent pink wings on cobblestone courtyard.", '
+                '"positive_prompt": "She rises gracefully as radiant orange flames erupt vividly from both '
+                'palms while her pink wings flutter gently.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Flames from hands.", '
+                '"assistant_reply": "Animando.", "reasoning": "Bad hallucination."}'
+            ),
+            (
+                '{"scene_context": "Barefoot woman with translucent pink wings on cobblestone courtyard.", '
+                '"positive_prompt": "She rises gracefully in slow-motion elegance, spreading her translucent '
+                'pink wings wide and opening both hands warmly with a joyful smile while camera slowly circles '
+                'around her waist level.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Rise spreading wings and opening hands.", '
+                '"assistant_reply": "Animando la escena.", "reasoning": "Movimiento fiel al pedido."}'
+            ),
+        ]
+    )
+    plan = await translator.translate(
+        client=llm,
+        model_id="mock-coherence-llm",
+        user_prompt="hacer que se levante moviendo las ala al aire y sonriendo y abriendo las manos",
+        profile_id="auto",
+        modality="video",
+        input_image_path=src_img,
+        source_scene_prompt="Full-body portrait of a barefoot woman with translucent pink wings on cobblestone courtyard.",
+        quality_preset="fast",
+    )
+
+    assert len(llm.calls) == 2  # Pass 1 rejected for unrequested flames
+    assert "abriendo las manos" in plan.interpreted_spanish.lower()
+    assert "ardiendo" not in plan.interpreted_spanish.lower()
+
+    pos_low = plan.positive_prompt.lower()
+    neg_low = plan.negative_prompt.lower()
+    assert "flames erupt" not in pos_low
+    assert "slow-motion" not in pos_low
+    assert "at natural real-time speed" in pos_low
+    assert "circles around" not in pos_low
+    assert "locked-off static camera" in pos_low
+    assert "slow motion" in neg_low
+    assert "sluggish movement" in neg_low
+
+    # Explicit slow-motion request MUST be preserved (not stripped and not put in negative prompt)
+    llm_slowmo = ScriptedLLM(
+        responses=[
+            (
+                '{"scene_context": "Barefoot woman with pink wings on cobblestone courtyard.", '
+                '"positive_prompt": "She opens both hands and spreads her translucent pink wings in '
+                'slow-motion elegance as gentle sunlight glints off the feathers.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Slow-motion wing spread.", '
+                '"assistant_reply": "Animando en cámara lenta.", "reasoning": "Cámara lenta explícita."}'
+            )
+        ]
+    )
+    plan_slowmo = await translator.translate(
+        client=llm_slowmo,
+        model_id="mock-coherence-llm",
+        user_prompt="abriendo las manos y moviendo las alas en cámara lenta",
+        profile_id="auto",
+        modality="video",
+        input_image_path=src_img,
+        quality_preset="fast",
+    )
+    assert "slow-motion" in plan_slowmo.positive_prompt.lower()
+    assert "slow motion" not in plan_slowmo.negative_prompt.lower()
+
+
+async def test_video_continuation_flight_uses_scene_context_unlocks_motion_and_enforces_takeoff(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(kronos_data_dir=tmp_path / "data")
+    settings.ensure_data_dirs()
+    db = Database(settings.db_path)
+    db.initialize()
+    repo = KronosRepository(db)
+    vram = FakeVRAM(settings)
+    chat = repo.create_chat(
+        title="Flight Continuation Fidelity",
+        brain_provider="ollama",
+        brain_model="mock-coherence-llm",
+        profile_id="auto",
+    )
+
+    # Hop 1: Base image of fairy character on courtyard
+    img_path = settings.outputs_dir / "fairy_base.png"
+    Image.new("RGB", (448, 768), (150, 120, 140)).save(img_path)
+    img_bytes = img_path.read_bytes()
+    img_asset = repo.create_asset(
+        chat_id=chat["id"],
+        role="output",
+        asset_type="image",
+        file_path="outputs/fairy_base.png",
+        original_filename="fairy_base.png",
+        mime_type="image/png",
+        width=448,
+        height=768,
+        size_bytes=len(img_bytes),
+        sha256=hashlib.sha256(img_bytes).hexdigest(),
+    )
+    um1 = repo.add_message(chat_id=chat["id"], role="user", content="mujer hada de cuerpo completo")
+    am1 = repo.add_message(chat_id=chat["id"], role="assistant", content="Imagen lista.")
+    g1 = repo.create_generation(
+        chat_id=chat["id"],
+        user_message_id=um1["id"],
+        modality="image",
+        mode="t2i",
+        brain_provider="ollama",
+        brain_model="mock-coherence-llm",
+        profile_id="auto",
+        engine_name="comfyui_z_image",
+    )
+    repo.update_generation(
+        g1["id"],
+        status="completed",
+        assistant_message_id=am1["id"],
+        positive_prompt="Full-body portrait of a barefoot woman with translucent pink wings on a sunlit stone courtyard.",
+        output_asset_id=img_asset["id"],
+        params={"width": 448, "height": 768},
+        completed=True,
+    )
+
+    # Hop 2: Clip 1 whose positive_prompt had old fire action, while params.scene_context stores static identity/setting
+    clip1_path = settings.outputs_dir / "fairy_clip1.mp4"
+    _make_mini_mp4(clip1_path, width=448, height=768, fps=16)
+    clip1_bytes = clip1_path.read_bytes()
+    clip1_asset = repo.create_asset(
+        chat_id=chat["id"],
+        role="output",
+        asset_type="video",
+        file_path="outputs/fairy_clip1.mp4",
+        original_filename="fairy_clip1.mp4",
+        mime_type="video/mp4",
+        width=448,
+        height=768,
+        duration_ms=500,
+        size_bytes=len(clip1_bytes),
+        sha256=hashlib.sha256(clip1_bytes).hexdigest(),
+    )
+    um2 = repo.add_message(chat_id=chat["id"], role="user", content="se levanta abriendo las manos", input_asset_id=img_asset["id"])
+    am2 = repo.add_message(chat_id=chat["id"], role="assistant", content="Clip 1 listo.")
+    g2 = repo.create_generation(
+        chat_id=chat["id"],
+        user_message_id=um2["id"],
+        modality="video",
+        mode="video",
+        brain_provider="ollama",
+        brain_model="mock-coherence-llm",
+        profile_id="video_wan22",
+        engine_name="comfyui_wan22_a14b",
+        input_asset_id=img_asset["id"],
+    )
+    repo.update_generation(
+        g2["id"],
+        status="completed",
+        assistant_message_id=am2["id"],
+        positive_prompt="Radiant orange flames erupt vividly from both palms as she stands smiling on the stones.",
+        output_asset_id=clip1_asset["id"],
+        params={
+            "modality": "video",
+            "video_mode": "i2v",
+            "width": 448,
+            "height": 768,
+            "fps": 16,
+            "frames": 49,
+            "scene_context": "Barefoot woman with translucent pink wings standing on a sunlit cobblestone courtyard.",
+        },
+        completed=True,
+    )
+
+    # Lineage for video continuation MUST use Clip 1's clean scene_context, NEVER its old flames action!
+    lineage = repo.get_asset_scene_lineage(clip1_asset["id"])
+    combined_ctx = lineage["combined_scene_prompt"] or ""
+    assert "LATEST VISUAL STATE (identity & setting only)" in combined_ctx
+    assert "translucent pink wings" in combined_ctx
+    assert "radiant orange flames" not in combined_ctx.lower()
+
+    # Hop 3: Continuation with typo 'ahora sale bolando'
+    # Pass 1 ignores flying (walking/talking) -> rejected by flight coherence guard!
+    # Pass 2 renders decisive real-time takeoff into the sky -> accepted cleanly!
+    llm = ScriptedLLM(
+        responses=[
+            (
+                '{"scene_context": "Barefoot woman with translucent pink wings on sunlit courtyard.", '
+                '"positive_prompt": "She walks forward calmly along the stone courtyard speaking softly with a warm smile.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Walking and talking.", '
+                '"assistant_reply": "Continuando.", "reasoning": "No vuela."}'
+            ),
+            (
+                '{"scene_context": "Barefoot woman with translucent pink wings on sunlit courtyard.", '
+                '"positive_prompt": "With vigorous wingbeats at natural real-time speed, the barefoot woman '
+                'pushes off the cobblestones, lifts off the ground completely, and takes off soaring upward '
+                'into the sunlit sky as the camera tilts up smoothly to follow her flight.", '
+                '"negative_prompt": "blurry", "edit_instruction": "Take off flying rapidly upward into the sky.", '
+                '"assistant_reply": "Continuando escena: el personaje despega volando hacia el cielo.", '
+                '"reasoning": "Despegue energético en tiempo real sin bloquear fondo ni cámara."}'
+            ),
+        ],
+        supports_vision=False,
+    )
+    engine = StubVideoEngine()
+    orch = KronosOrchestrator(
+        repository=repo,
+        settings=settings,
+        vram_manager=vram,
+        ollama_client=llm,
+        image_engine=engine,
+    )
+
+    result = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="ahora sale bolando",
+        modality="video",
+        input_asset_id=clip1_asset["id"],
+        quality_preset="fast",
+    )
+
+    assert len(llm.calls) == 2  # Pass 1 lacked flying cues -> automatically repaired!
+    sys_prompt = llm.calls[0][0].content
+    assert "PRIORITY #1 — EXECUTE THE USER'S NEW NEXT ACTION" in sys_prompt
+    assert "MANDATORY DYNAMIC LOCOMOTION / FLIGHT ACTION RULE" in sys_prompt
+    assert "MANDATORY REAL-TIME SPEED RULE" in sys_prompt
+    assert "radiant orange flames" not in sys_prompt.lower()
+
+    executed_plan = engine.plans[0]
+    assert executed_plan.interpreted_spanish.lower() == "ahora sale volando"
+    pos_low = executed_plan.positive_prompt.lower()
+    assert "takes off" in pos_low and "into the sunlit sky" in pos_low
+    assert "subtle rhythmic body sway" not in pos_low
+    assert "completely static background" not in pos_low
+    assert "locked-off static camera" not in pos_low
+    assert "flames" not in pos_low
+    assert result.generation["params"]["is_continuation"] is True
+
 

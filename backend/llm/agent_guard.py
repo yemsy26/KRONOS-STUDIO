@@ -64,6 +64,17 @@ TYPO_CORRECTIONS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"\bpiertas\b", re.IGNORECASE), "piernas", "piertas -> piernas"),
     (re.compile(r"\biamgen\b", re.IGNORECASE), "imagen", "iamgen -> imagen"),
     (re.compile(r"\bpallaso\b", re.IGNORECASE), "payaso", "pallaso -> payaso"),
+    (re.compile(r"\bbolando\b", re.IGNORECASE), "volando", "bolando -> volando"),
+    (re.compile(r"\bvolnado\b", re.IGNORECASE), "volando", "volnado -> volando"),
+    (re.compile(r"\bbolar\b", re.IGNORECASE), "volar", "bolar -> volar"),
+    (re.compile(r"\b(sale|salga|salir|va|esta|está)\s+boliendo\b", re.IGNORECASE), r"\1 volando", "boliendo -> volando"),
+    (re.compile(r"\bsintura\b", re.IGNORECASE), "cintura", "sintura -> cintura"),
+    (re.compile(r"\bse\s+abaja\b", re.IGNORECASE), "se agacha", "se abaja -> se agacha"),
+    (re.compile(r"\babajarse\b", re.IGNORECASE), "agacharse", "abajarse -> agacharse"),
+    (re.compile(r"\byuvia\b", re.IGNORECASE), "lluvia", "yuvia -> lluvia"),
+    (re.compile(r"\bvajo\b", re.IGNORECASE), "bajo", "vajo -> bajo"),
+    (re.compile(r"\blas\s+ala\b", re.IGNORECASE), "las alas", "las ala -> las alas"),
+    (re.compile(r"\bmoviendose\b", re.IGNORECASE), "moviéndose", "moviendose -> moviéndose"),
 )
 
 # High-frequency Spanish visual vocabulary for conservative fuzzy typo correction (1-edit / transposition)
@@ -80,6 +91,9 @@ SPANISH_VISUAL_VOCAB: frozenset[str] = frozenset(
         "retrato", "primer", "plano", "vertical", "horizontal", "video", "short", "reel",
         "acostada", "acostado", "recostada", "recostado", "sentada", "sentado", "arrodillada",
         "parada", "parado", "caminando", "corriendo", "sonriendo", "mirando", "espaldas",
+        "abriendo", "cerrando", "volando", "volar", "despegando", "despegar", "levantando",
+        "levante", "levantarse", "elevando", "saltando", "girando", "flotando", "saludando",
+        "agachando", "agacha", "hablando", "moviendo", "alas", "cielo", "aire", "cintura",
         "desnuda", "desnudo", "completamente", "delgada", "delgado", "atlética", "atletica",
         "rostro", "cabeza", "ojos", "boca", "labios", "cabello", "pelo", "largo", "corto",
         "manos", "mano", "dedos", "dedo", "pies", "piernas", "brazos", "hombros", "espalda",
@@ -228,9 +242,9 @@ def _fuzzy_correct_spanish_tokens(text: str) -> tuple[str, list[str]]:
                 return raw_word
 
             dist = _damerau_levenshtein(low, candidate)
-            if dist > 2:
-                continue
-            if dist == 2 and (len(low) < 8 or len(candidate) < 8):
+            # Restrict fuzzy matching strictly to 1-edit typos (omissions, insertions, adjacent swaps).
+            # 2-edit rewrites corrupt valid Spanish verbs (e.g. 'abriendo' -> 'ardiendo').
+            if dist > 1:
                 continue
             # For <= 7-char words at dist == 1, reject same-length substitutions (prevents valid
             # Spanish minimal pairs like plaza/playa, plato/plano, falta/falda, manera/madera,
@@ -1149,6 +1163,65 @@ def audit_video_scene_coherence(
                 f"User explicitly requested a '{effect.effect_id}' effect, but video `positive_prompt` "
                 "omitted it. Anchor the physical effect and its lighting interaction directly onto the scene."
             )
+
+    # Action fidelity: flight / takeoff MUST produce actual flying/ascending cues in English
+    flight_user_cues = (
+        "volando",
+        "volar",
+        "despega",
+        "despegando",
+        "despegar",
+        "al cielo",
+        "hacia el cielo",
+        "sale volando",
+        "flying",
+        "take off",
+        "takes off",
+        "fly away",
+        "soaring",
+    )
+    flight_output_cues = (
+        "fly",
+        "flying",
+        "flies",
+        "take off",
+        "takes off",
+        "taking off",
+        "takeoff",
+        "takes flight",
+        "soar",
+        "soaring",
+        "soars",
+        "ascend",
+        "ascending",
+        "ascends",
+        "lifts off",
+        "lifting off",
+        "into the air",
+        "into the sky",
+        "airborne",
+        "rises into",
+        "rising into",
+    )
+    if any(c in user_low for c in flight_user_cues) and not any(
+        c in pos_low for c in flight_output_cues
+    ):
+        issues.append(
+            "User explicitly asked for the subject to fly / take off into the air, but `positive_prompt` "
+            "omitted actual flight/takeoff motion. Clearly describe the subject lifting off the ground, "
+            "flapping wings or launching upward, and flying away into the air/sky at natural real-time speed."
+        )
+
+    # Guard against hallucinated fire/flames when the user did NOT request fire (e.g. 'abriendo las manos')
+    has_fire_request = any(eff.effect_id == "fire" for eff in requested_effects)
+    if not has_fire_request and any(
+        bad_fire in pos_low
+        for bad_fire in ("flames erupt", "fire erupts", "burning hands", "engulfed in flames", "orange flames")
+    ):
+        issues.append(
+            "User did NOT ask for fire or flames, but `positive_prompt` hallucinated flames. "
+            "Remove all fire/flames and depict strictly the user's requested action."
+        )
 
     return issues
 

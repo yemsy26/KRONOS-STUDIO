@@ -228,7 +228,16 @@ class KronosRepository:
             }
 
         origin_gen = chain[0]
-        recent_prompt = str(origin_gen.get("positive_prompt") or "").strip() or None
+        origin_params = origin_gen.get("params") or {}
+        origin_scene_ctx = str(origin_params.get("scene_context") or "").strip()
+        used_video_scene_ctx = (
+            origin_gen.get("modality") == "video" and bool(origin_scene_ctx)
+        )
+        recent_prompt = (
+            origin_scene_ctx
+            if used_video_scene_ctx
+            else (str(origin_gen.get("positive_prompt") or "").strip() or None)
+        )
 
         # Prefer the earliest unmasked visual scene (t2i / t2v / unmasked edit) as the foundational anchor
         base_prompt: str | None = None
@@ -248,9 +257,14 @@ class KronosRepository:
             base_prompt = recent_prompt
 
         if base_prompt and recent_prompt and base_prompt != recent_prompt:
+            recent_label = (
+                "LATEST VISUAL STATE (identity & setting only)"
+                if used_video_scene_ctx
+                else "LATEST APPLIED ACTION/EDIT"
+            )
             combined_prompt: str | None = (
                 f"BASE VISUAL SCENE: {base_prompt[:380]}\n"
-                f"LATEST APPLIED ACTION/EDIT: {recent_prompt[:240]}"
+                f"{recent_label}: {recent_prompt[:240]}"
             )
         else:
             combined_prompt = recent_prompt or base_prompt
