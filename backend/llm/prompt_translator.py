@@ -115,9 +115,19 @@ _ASPECT_OVERRIDE_MAP: dict[str, Literal["square", "portrait", "landscape"]] = {
 }
 
 
+_NEGATED_VISIBLE_TEXT_RE = re.compile(
+    r"\b(?:sin|no|ning[uú]n|without|never|avoid)\s+(?:ning[uú]n\s+|any\s+)?"
+    r"(?:texto\s+en\s+pantalla|texto|t[íi]tulo(?:s)?(?:\s+en\s+pantalla)?|"
+    r"subt[íi]tulos?|letreros?|carteles?|"
+    r"on-screen\s+text|text\s+overlay|subtitles?|captions?|bokeh\s+blur\s+or\s+text\s+overlay)\b",
+    re.IGNORECASE,
+)
+
+
 def has_explicit_visible_text_request(user_prompt: str) -> bool:
     """Return True only when the user explicitly requests visible signs/logos/subtitles on screen."""
-    return bool(_EXPLICIT_VISIBLE_TEXT_RE.search(user_prompt or ""))
+    cleaned = _NEGATED_VISIBLE_TEXT_RE.sub(" ", user_prompt or "")
+    return bool(_EXPLICIT_VISIBLE_TEXT_RE.search(cleaned))
 
 
 def strip_spoken_dialogue_for_visuals(user_prompt: str) -> str:
@@ -131,7 +141,8 @@ def strip_spoken_dialogue_for_visuals(user_prompt: str) -> str:
         return raw
     if has_explicit_visible_text_request(raw):
         return raw
-    cleaned = _QUOTED_DIALOGUE_RE.sub("", raw)
+    cleaned = _NEGATED_VISIBLE_TEXT_RE.sub("", raw)
+    cleaned = _QUOTED_DIALOGUE_RE.sub("", cleaned)
     cleaned = _NARRATOR_CLAUSE_RE.sub("", cleaned)
     # Collapse dangling speaking intro phrases like "diciendo con calma: " -> "hablando con naturalidad"
     cleaned = re.sub(
@@ -157,6 +168,9 @@ def sanitize_visual_video_prompt(prompt: str, *, allow_text: bool = False, inclu
         out = _QUOTED_DIALOGUE_RE.sub("", out)
         # Also remove single-quoted speech clauses like `: 'Ya estoy aquí...'`
         out = re.sub(r":\s*'[^'\n]{3,}'", "", out)
+        if not include_no_text_clause:
+            # Z-Image-Turbo runs at CFG=1.0: even negated "no text overlay / no subtitles" primes text tokens!
+            out = _NEGATED_VISIBLE_TEXT_RE.sub("", out)
     out = _FROZEN_DROPLETS_RE.sub(
         "light falling rain streaks in the air, naturally damp hair and wet reflective pavement",
         out,
@@ -1791,10 +1805,11 @@ class PromptTranslator:
             if overrides.get("for_talking_character") and not is_full_body:
                 user_instruction += (
                     "\n[CRITICAL FRAMING FOR ON-CAMERA DIALOGUE: frame the speaking character in a "
-                    "cinematic MEDIUM CLOSE-UP from the chest/shoulders up (85mm portrait lens, "
+                    "cinematic MEDIUM CLOSE-UP from the chest/shoulders up (35mm-50mm cinema lens, "
                     "subject's face large, prominent, and sharply focused filling ~30% of the frame "
-                    "height, shallow depth-of-field background). NEVER frame as a distant wide shot "
-                    "or head-to-toe full-body shot, because small faces lose detail during video animation.]"
+                    "height, with natural balanced depth of field so the surrounding environment "
+                    "remains crisp and clearly legible — NEVER excessive heavy bokeh blur). NEVER "
+                    "frame as a distant wide shot or head-to-toe full-body shot.]"
                 )
         if mode == "t2i" and profile.recommended_mode == "edit":
             user_instruction += (
@@ -2400,8 +2415,8 @@ class PromptTranslator:
                     for cue in ("chest-up", "chest up", "shoulders up", "head and shoulders")
                 ):
                     positive = (
-                        "Cinematic medium close-up film still framed from the chest up, 85mm portrait lens, "
-                        "subject's face large and sharply focused in the foreground with shallow depth-of-field background, "
+                        "Cinematic medium close-up film still framed from the chest up, 50mm cinema lens, "
+                        "subject's face large and sharply focused with natural balanced depth of field keeping the surrounding environment clearly legible, "
                         f"{positive}"
                     )
 

@@ -472,13 +472,27 @@ async def test_orchestrator_maintains_voice_across_scenes_and_updates_on_voice_c
 
 
 async def test_talking_video_keyframe_anchors_chest_up_medium_closeup_and_16_9() -> None:
-    from backend.llm.prompt_translator import PromptTranslator
+    from backend.llm.prompt_translator import (
+        PromptTranslator,
+        has_explicit_visible_text_request,
+        strip_spoken_dialogue_for_visuals,
+    )
+
+    # Negated text phrases MUST NEVER count as requesting visible text!
+    assert has_explicit_visible_text_request('Una detective dice "Hola". Sin texto en pantalla.') is False
+    assert has_explicit_visible_text_request("Video sin subtítulos ni texto") is False
+    assert has_explicit_visible_text_request("Un cartel luminoso con texto en pantalla") is True
+    stripped = strip_spoken_dialogue_for_visuals(
+        'Ella dice: "Esta ciudad guarda secretos." Sin texto en pantalla.'
+    )
+    assert "Esta ciudad guarda secretos" not in stripped
+    assert "texto en pantalla" not in stripped.lower()
 
     llm = ScriptedLLM(
         [
             (
                 '{"scene_context": "Female detective in trench coat on rainy street at night.", '
-                '"positive_prompt": "Wide shot of a young female detective in a dark trench coat standing on wet cobblestones under a streetlamp at night in light rain.", '
+                '"positive_prompt": "Wide shot of a young female detective in a dark trench coat standing on wet cobblestones under a streetlamp at night in light rain, no text overlay.", '
                 '"negative_prompt": "blurry", "edit_instruction": "", '
                 '"assistant_reply": "Fotograma listo.", "reasoning": "ok"}'
             )
@@ -488,7 +502,7 @@ async def test_talking_video_keyframe_anchors_chest_up_medium_closeup_and_16_9()
     plan = await translator.translate(
         client=llm,
         model_id="qwen3-vl:8b-instruct",
-        user_prompt="Plano medio de una detective joven bajo la lluvia mirando a cámara diciendo algo.",
+        user_prompt='Plano medio de una detective joven bajo la lluvia mirando a cámara diciendo "Hola". Sin texto en pantalla.',
         profile_id="realism",
         modality="image",
         image_engine="z_image_turbo",
@@ -506,4 +520,6 @@ async def test_talking_video_keyframe_anchors_chest_up_medium_closeup_and_16_9()
     assert "medium close-up" in low_pos
     assert "chest up" in low_pos
     assert "wide shot" not in low_pos
+    assert "text overlay" not in low_pos
+    assert "shallow depth-of-field" not in low_pos
 
