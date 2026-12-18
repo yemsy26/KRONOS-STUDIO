@@ -524,6 +524,33 @@ class ComfyUIClient(BaseMediaEngine):
         except (httpx.HTTPError, ValueError, KeyError, IndexError):
             return {"available": False, "models": []}
 
+    async def get_acceleration_capabilities(self) -> dict[str, bool]:
+        """Probe live ComfyUI `/object_info` for verified GPU acceleration nodes (SageFP8++, EasyCache)."""
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                sage_resp, ec_resp, torch_resp = await asyncio.gather(
+                    client.get(f"{self.base_url}/object_info/PathchSageAttentionKJ"),
+                    client.get(f"{self.base_url}/object_info/EasyCache"),
+                    client.get(f"{self.base_url}/object_info/ModelPatchTorchSettings"),
+                )
+            has_sage_kj = (
+                self.settings.comfyui_use_sage_attention
+                and self.settings.detect_sage_attention()
+                and sage_resp.status_code == 200
+                and "PathchSageAttentionKJ" in sage_resp.json()
+            )
+            has_easy_cache = ec_resp.status_code == 200 and "EasyCache" in ec_resp.json()
+            has_torch_settings = (
+                torch_resp.status_code == 200 and "ModelPatchTorchSettings" in torch_resp.json()
+            )
+            return {
+                "sage_fp8_kj": has_sage_kj,
+                "easy_cache": has_easy_cache,
+                "torch_settings_kj": has_torch_settings,
+            }
+        except (httpx.HTTPError, ValueError, KeyError):
+            return {"sage_fp8_kj": False, "easy_cache": False, "torch_settings_kj": False}
+
     async def generate_video_foley(
         self,
         *,
@@ -711,6 +738,7 @@ class ComfyUIClient(BaseMediaEngine):
             or (is_masked and bool(self.settings.list_local_sdxl_checkpoints()))
         )
         is_a14b = is_video and plan.video_engine == "wan22_a14b_cine"
+        accel_caps = await self.get_acceleration_capabilities()
         rife_multiplier_used = 1
         if is_video:
             video_caps = await self.get_video_capabilities()
@@ -737,6 +765,8 @@ class ComfyUIClient(BaseMediaEngine):
                     use_rife=use_rife,
                     rife_multiplier=rife_multiplier_used,
                     rife_ckpt=rife_ckpt,
+                    use_sage_fp8=bool(accel_caps.get("sage_fp8_kj")),
+                    use_easy_cache=bool(accel_caps.get("easy_cache")),
                 )
                 sampler_node_ids = {"13", "14"}
                 if use_rife:
@@ -757,6 +787,7 @@ class ComfyUIClient(BaseMediaEngine):
             workflow = self.workflow_builder.build_z_image_t2i(
                 plan=plan,
                 filename_prefix=f"kronos_zimage_{short_id}",
+                use_sage_fp8=bool(accel_caps.get("sage_fp8_kj")),
             )
             sampler_node_ids = {"8"}
         elif is_sdxl:
@@ -797,6 +828,8 @@ class ComfyUIClient(BaseMediaEngine):
                     checkpoint_name=active_checkpoint,
                     filename_prefix=f"kronos_sdxl_t2i_{short_id}",
                     enable_detailer=enable_detailer,
+                    use_sage_fp8=bool(accel_caps.get("sage_fp8_kj")),
+                    use_fp16_accumulation=bool(accel_caps.get("torch_settings_kj")),
                 )
                 sampler_node_ids = {"5", "11"} if plan.params.hires_polish else {"5"}
         else:

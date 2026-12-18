@@ -1312,7 +1312,7 @@ class KronosOrchestrator:
                     last_shot_fps = base_fps
                     angle_cuts_used = 0
                     try:
-                        for shot in storyboard.shots:
+                        for shot_idx, shot in enumerate(storyboard.shots):
                             self._check_cancelled(gen_id)
                             st_shot = await begin_stage(
                                 f"director_shot_{shot.index}",
@@ -1526,11 +1526,30 @@ class KronosOrchestrator:
                                 }
                             )
 
-                            rel_res = await self.vram.release_comfyui(free_memory=True)
-                            if isinstance(self.image_engine, ComfyUIClient):
-                                await self.image_engine.recycle_if_ram_high(
-                                    ram_used_mb=rel_res.after.ram.ram_used_mb
-                                )
+                            # Keep ComfyUI's UMT5/WanVAE/Wan2.2 RAM cache warm between consecutive identical
+                            # Wan shots when RAM has headroom (cuts ~45-60s SSD reload per shot); always purge
+                            # cleanly on the final shot, before angle_cut FLUX switches, or under RAM pressure.
+                            next_shot = (
+                                storyboard.shots[shot_idx + 1]
+                                if shot_idx + 1 < len(storyboard.shots)
+                                else None
+                            )
+                            next_is_same_wan = bool(
+                                next_shot is not None
+                                and not (allow_angle_cuts and next_shot.continuity == "angle_cut")
+                            )
+                            ram_snap = await self.vram.get_snapshot()
+                            ram_under_limit = (
+                                ram_snap.ram.ram_used_mb < self.settings.comfyui_ram_recycle_threshold_mb
+                            )
+                            if next_is_same_wan and ram_under_limit:
+                                shot_reports[-1]["warm_cache_kept"] = True
+                            else:
+                                rel_res = await self.vram.release_comfyui(free_memory=True)
+                                if isinstance(self.image_engine, ComfyUIClient):
+                                    await self.image_engine.recycle_if_ram_high(
+                                        ram_used_mb=rel_res.after.ram.ram_used_mb
+                                    )
                             await end_stage(
                                 st_shot,
                                 f"director_shot_{shot.index}",

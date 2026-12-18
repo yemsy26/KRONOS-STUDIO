@@ -218,6 +218,8 @@ class FluxKontextWorkflowBuilder:
         checkpoint_name: str | None = None,
         filename_prefix: str = "kronos_sdxl_t2i",
         enable_detailer: bool = True,
+        use_sage_fp8: bool = False,
+        use_fp16_accumulation: bool = False,
     ) -> dict[str, Any]:
         """Build a deterministic SDXL T2I graph (optional PAG, Hi-Res Polish, and Face/Hand Detailer)."""
         ckpt = (checkpoint_name or plan.checkpoint_name or self.settings.sdxl_default_checkpoint).strip()
@@ -310,6 +312,31 @@ class FluxKontextWorkflowBuilder:
         wf["4"]["inputs"]["height"] = int(plan.params.height)
         wf["4"]["inputs"]["batch_size"] = 1
 
+        # Safe non-GGUF SDXL GPU accelerations (Ada Lovelace FP8 SageAttention + FP16 matmul accum)
+        accel_required: set[str] = set()
+        if use_fp16_accumulation:
+            wf["31"] = {
+                "class_type": "ModelPatchTorchSettings",
+                "inputs": {"model": model_ref, "enable_fp16_accumulation": True},
+                "_meta": {"title": "SDXL FP16 Tensor-Core Accumulation"},
+            }
+            model_ref = ["31", 0]
+            wf["5"]["inputs"]["model"] = model_ref
+            accel_required.add("ModelPatchTorchSettings")
+        if use_sage_fp8:
+            wf["32"] = {
+                "class_type": "PathchSageAttentionKJ",
+                "inputs": {
+                    "model": model_ref,
+                    "sage_attention": "sageattn_qk_int8_pv_fp8_cuda++",
+                    "allow_compile": False,
+                },
+                "_meta": {"title": "SDXL SageAttention FP8++ (Ada sm_89)"},
+            }
+            model_ref = ["32", 0]
+            wf["5"]["inputs"]["model"] = model_ref
+            accel_required.add("PathchSageAttentionKJ")
+
         # Splice native PAG node only when pag_scale > 0 so 'fast' has zero extra UNet passes
         if float(plan.params.pag_scale) > 0:
             wf["8"] = {
@@ -338,6 +365,7 @@ class FluxKontextWorkflowBuilder:
             "KSampler",
             "VAEDecode",
             "SaveImage",
+            *accel_required,
         }
         if plan.params.use_fast_lora:
             required.add("LoraLoader")
@@ -586,6 +614,7 @@ class FluxKontextWorkflowBuilder:
         *,
         plan: PromptPlan,
         filename_prefix: str = "kronos_zimage",
+        use_sage_fp8: bool = False,
     ) -> dict[str, Any]:
         """Build a deterministic Z-Image-Turbo 6B GGUF + Qwen3-4B (lumina2) + ae.safetensors graph."""
         wf = self._load_template(self._z_image_t2i_path)
@@ -618,6 +647,18 @@ class FluxKontextWorkflowBuilder:
             "VAEDecode",
             "SaveImage",
         }
+        if use_sage_fp8:
+            wf["30"] = {
+                "class_type": "PathchSageAttentionKJ",
+                "inputs": {
+                    "model": ["2", 0],
+                    "sage_attention": "sageattn_qk_int8_pv_fp8_cuda++",
+                    "allow_compile": False,
+                },
+                "_meta": {"title": "Z-Image SageAttention FP8++ (Ada sm_89)"},
+            }
+            wf["8"]["inputs"]["model"] = ["30", 0]
+            required.add("PathchSageAttentionKJ")
         self.validate_graph(wf, required_classes=required)
         return wf
 
@@ -728,6 +769,8 @@ class FluxKontextWorkflowBuilder:
         use_rife: bool = False,
         rife_multiplier: int = 2,
         rife_ckpt: str = "rife49.pth",
+        use_sage_fp8: bool = False,
+        use_easy_cache: bool = False,
     ) -> dict[str, Any]:
         """Build official dual-expert Wan 2.2 A14B MoE + LightX2V graph for 8 GB VRAM + 32 GB RAM.
 
@@ -870,10 +913,66 @@ class FluxKontextWorkflowBuilder:
             latent_ref = ["12", 0]
             required.add("EmptyHunyuanLatentVideo")
 
+        hi_model_ref: list[Any] = ["3", 0]
+        lo_model_ref: list[Any] = ["6", 0]
+        if use_sage_fp8:
+            wf["30"] = {
+                "class_type": "PathchSageAttentionKJ",
+                "inputs": {
+                    "model": hi_model_ref,
+                    "sage_attention": "sageattn_qk_int8_pv_fp8_cuda++",
+                    "allow_compile": False,
+                },
+                "_meta": {"title": "Wan 2.2 High SageAttention FP8++ (Ada sm_89)"},
+            }
+            wf["31"] = {
+                "class_type": "PathchSageAttentionKJ",
+                "inputs": {
+                    "model": lo_model_ref,
+                    "sage_attention": "sageattn_qk_int8_pv_fp8_cuda++",
+                    "allow_compile": False,
+                },
+                "_meta": {"title": "Wan 2.2 Low SageAttention FP8++ (Ada sm_89)"},
+            }
+            hi_model_ref = ["30", 0]
+            lo_model_ref = ["31", 0]
+            required.add("PathchSageAttentionKJ")
+
+        # Native ComfyUI EasyCache accelerates >=6-step sampling cleanly (~1.5x on Low-Noise, verified identical quality)
+        if use_easy_cache and total_steps >= 6:
+            if split_step >= 3:
+                wf["32"] = {
+                    "class_type": "EasyCache",
+                    "inputs": {
+                        "model": hi_model_ref,
+                        "reuse_threshold": 0.24,
+                        "start_percent": 0.15,
+                        "end_percent": 0.95,
+                        "verbose": False,
+                    },
+                    "_meta": {"title": "Wan 2.2 High EasyCache"},
+                }
+                hi_model_ref = ["32", 0]
+                required.add("EasyCache")
+            if (total_steps - split_step) >= 3:
+                wf["33"] = {
+                    "class_type": "EasyCache",
+                    "inputs": {
+                        "model": lo_model_ref,
+                        "reuse_threshold": 0.24,
+                        "start_percent": 0.15,
+                        "end_percent": 0.95,
+                        "verbose": False,
+                    },
+                    "_meta": {"title": "Wan 2.2 Low EasyCache"},
+                }
+                lo_model_ref = ["33", 0]
+                required.add("EasyCache")
+
         wf["13"] = {
             "class_type": "KSamplerAdvanced",
             "inputs": {
-                "model": ["3", 0],
+                "model": hi_model_ref,
                 "add_noise": "enable",
                 "noise_seed": seed,
                 "steps": total_steps,
@@ -892,7 +991,7 @@ class FluxKontextWorkflowBuilder:
         wf["14"] = {
             "class_type": "KSamplerAdvanced",
             "inputs": {
-                "model": ["6", 0],
+                "model": lo_model_ref,
                 "add_noise": "disable",
                 "noise_seed": seed,
                 "steps": total_steps,

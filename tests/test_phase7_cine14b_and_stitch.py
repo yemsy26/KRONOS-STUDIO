@@ -231,7 +231,7 @@ def _make_clip(dest: Path, *, color: str, width: int, height: int, fps: int, dur
 
 async def test_wan22_a14b_cine_workflow_presets_and_asset_detection(tmp_path: Path) -> None:
     cine_presets = list_video_presets("wan22_a14b_cine")
-    assert [p.steps for p in cine_presets] == [4, 6, 8]
+    assert [p.steps for p in cine_presets] == [4, 6, 6]
     assert all(p.cfg == 1.0 and p.shift == 5.0 and p.fps == 16 for p in cine_presets)
     assert get_video_recipe("fast", video_engine="wan22_a14b_cine").frames == 49
 
@@ -1919,6 +1919,11 @@ async def test_autonomous_long_video_director_end_to_end_with_angle_cut_and_stit
     assert p["fps"] == 32
     assert p["rife_interpolated"] is True
     assert len(p["director"]["shots"]) == 4
+    # Warm RAM cache kept between consecutive Wan shots (1->2 and 3->4), purged before angle_cut (2->3) and after final shot (4)
+    assert p["director"]["shots"][0].get("warm_cache_kept") is True
+    assert p["director"]["shots"][1].get("warm_cache_kept") is None
+    assert p["director"]["shots"][2].get("warm_cache_kept") is True
+    assert p["director"]["shots"][3].get("warm_cache_kept") is None
     assert "samurai" in p["director"]["scene_bible"].lower()
 
     # Final output is ONE real stitched MP4 (> 2.5s combined duration) and temp director dir is cleaned up!
@@ -1928,5 +1933,102 @@ async def test_autonomous_long_video_director_end_to_end_with_angle_cut_and_stit
     assert (final_meta["width"], final_meta["height"], final_meta["fps"]) == (320, 192, 32)
     assert (final_meta["duration_ms"] or 0) >= 2800
     assert list(settings.temp_dir.glob("director_*")) == []
+
+
+def test_v35_gpu_acceleration_graph_splicing() -> None:
+    """Verify V3.5 Ada Lovelace SageAttention FP8++, EasyCache, and SDXL FP16 accum graph wiring."""
+    settings = Settings(_env_file=None)
+    builder = FluxKontextWorkflowBuilder(settings)
+
+    # 1. Wan 2.2 A14B 6-step: SageFP8++ on both experts + EasyCache on both experts
+    plan_6 = PromptPlan(
+        modality="video",
+        mode="video",
+        video_mode="i2v",
+        profile_id="video_wan22",
+        video_engine="wan22_a14b_cine",
+        checkpoint_name=settings.wan_a14b_i2v_high,
+        positive_prompt="Smooth realistic character walking through glowing neon street.",
+        negative_prompt="blurry, static",
+        assistant_reply="ok",
+        params=GenerationParams(
+            width=960, height=544, steps=6, guidance=1.0, seed=77,
+            sampler_name="euler", scheduler="simple", frames=81, fps=16, shift=5.0,
+        ),
+        brain_provider="ollama",
+        brain_model="qwen3-vl:8b-instruct",
+    )
+    wf_6 = builder.build_wan22_a14b_video(
+        plan=plan_6,
+        comfy_input_image="frame0.png",
+        use_sage_fp8=True,
+        use_easy_cache=True,
+    )
+    assert wf_6["30"]["class_type"] == "PathchSageAttentionKJ"
+    assert wf_6["30"]["inputs"]["sage_attention"] == "sageattn_qk_int8_pv_fp8_cuda++"
+    assert wf_6["31"]["class_type"] == "PathchSageAttentionKJ"
+    assert wf_6["32"]["class_type"] == "EasyCache"
+    assert wf_6["33"]["class_type"] == "EasyCache"
+    assert wf_6["13"]["inputs"]["model"] == ["32", 0]
+    assert wf_6["14"]["inputs"]["model"] == ["33", 0]
+
+    # At 4 steps (2+2 per expert), EasyCache is cleanly skipped while SageFP8++ stays active
+    plan_4 = plan_6.model_copy(deep=True)
+    plan_4.params.steps = 4
+    wf_4 = builder.build_wan22_a14b_video(
+        plan=plan_4,
+        comfy_input_image="frame0.png",
+        use_sage_fp8=True,
+        use_easy_cache=True,
+    )
+    assert "30" in wf_4 and "31" in wf_4
+    assert "32" not in wf_4 and "33" not in wf_4
+    assert wf_4["13"]["inputs"]["model"] == ["30", 0]
+    assert wf_4["14"]["inputs"]["model"] == ["31", 0]
+
+    # 2. Z-Image-Turbo T2I: SageFP8++ spliced between ModelSamplingAuraFlow and KSampler
+    plan_z = PromptPlan(
+        modality="image",
+        mode="t2i",
+        profile_id="realism",
+        image_engine="z_image_turbo",
+        checkpoint_name=settings.z_image_turbo_unet,
+        positive_prompt="Candid portrait beside warm fireplace.",
+        negative_prompt="",
+        assistant_reply="ok",
+        params=GenerationParams(width=1216, height=832, steps=8, guidance=1.0, seed=11, shift=3.0),
+        brain_provider="ollama",
+        brain_model="qwen3-vl:8b-instruct",
+    )
+    wf_z = builder.build_z_image_t2i(plan=plan_z, use_sage_fp8=True)
+    assert wf_z["30"]["class_type"] == "PathchSageAttentionKJ"
+    assert wf_z["8"]["inputs"]["model"] == ["30", 0]
+
+    # 3. SDXL T2I (non-GGUF safetensors): FP16 accumulation + SageFP8++ chained into KSampler
+    plan_sdxl = PromptPlan(
+        modality="image",
+        mode="t2i",
+        profile_id="realism",
+        image_engine="sdxl_checkpoint",
+        checkpoint_name="mock_sdxl.safetensors",
+        positive_prompt="Photorealistic portrait in library.",
+        negative_prompt="blurry",
+        assistant_reply="ok",
+        params=GenerationParams(width=832, height=1216, steps=6, guidance=1.2, seed=19, use_fast_lora=True),
+        brain_provider="ollama",
+        brain_model="qwen3-vl:8b-instruct",
+    )
+    wf_s = builder.build_sdxl_t2i(
+        plan=plan_sdxl,
+        checkpoint_name="mock_sdxl.safetensors",
+        enable_detailer=False,
+        use_sage_fp8=True,
+        use_fp16_accumulation=True,
+    )
+    assert wf_s["31"]["class_type"] == "ModelPatchTorchSettings"
+    assert wf_s["31"]["inputs"]["enable_fp16_accumulation"] is True
+    assert wf_s["32"]["class_type"] == "PathchSageAttentionKJ"
+    assert wf_s["5"]["inputs"]["model"] == ["32", 0]
+
 
 

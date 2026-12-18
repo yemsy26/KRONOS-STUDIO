@@ -281,8 +281,8 @@ WAN_A14B_CINE_PRESET_RECIPES: dict[QualityPresetId, VideoRecipe] = {
     "quality": VideoRecipe(
         id="quality",
         label="Máxima",
-        description="Wan 2.2 Cine 14B · 960×544 · 81f (5.1 s @ 16 fps) · 8 pasos LightX2V",
-        steps=8,
+        description="Wan 2.2 Cine 14B · 960×544 · 81f (5.1 s @ 16 fps) · 6 pasos LightX2V",
+        steps=6,
         cfg=1.0,
         shift=5.0,
         sampler_name="euler",
