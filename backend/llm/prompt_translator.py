@@ -93,6 +93,15 @@ _ENGLISH_SPOKEN_QUOTE_RE = re.compile(
     r"(?:while\s+)?(?:speaking|saying|whispering|shouting|narrating)[^.,;:\n]*:\s*['\"“«][^'\"”»]{2,}['\"”»]",
     re.IGNORECASE,
 )
+_WAN_LIP_FLAPPING_RE = re.compile(
+    r"\b(?:(?:while\s+|as\s+(?:she|he|they)\s+)?(?:speaking|talking|saying\s+words?|mouthing\s+words?|"
+    r"moving\s+(?:her|his|their)\s+lips|opening\s+(?:her|his|their)\s+mouth\s+to\s+speak|"
+    r"delivering\s+(?:a\s+)?(?:line|dialogue|speech)|speaks|talks))"
+    r"(?:\s+(?:softly|firmly|calmly|quietly|intensely|directly|naturally|slowly|steadily|"
+    r"with\s+(?:calm\s+|firm\s+|quiet\s+|determined\s+|serious\s+)?(?:intensity|conviction|resolve|composure|authority|voice|emotion)|"
+    r"(?:to|into|toward)\s+(?:the\s+)?camera)){0,4}",
+    re.IGNORECASE,
+)
 _FROZEN_DROPLETS_RE = re.compile(
     r"\b(?:(?:tiny|glistening|shiny|heavy|sparkling|beaded)\s+)?"
     r"(?:raindrops?|water\s+droplets?|beads?\s+of\s+water|water\s+beads?)\s+"
@@ -144,10 +153,11 @@ def strip_spoken_dialogue_for_visuals(user_prompt: str) -> str:
     cleaned = _NEGATED_VISIBLE_TEXT_RE.sub("", raw)
     cleaned = _QUOTED_DIALOGUE_RE.sub("", cleaned)
     cleaned = _NARRATOR_CLAUSE_RE.sub("", cleaned)
-    # Collapse dangling speaking intro phrases like "diciendo con calma: " -> "hablando con naturalidad"
+    # Remove dangling speaking intro phrases ("diciendo con calma: ") cleanly without telling Wan 2.2
+    # to flap lips silently — dedicated MuseTalk 1.5 Lip-Sync animates exact speech afterward.
     cleaned = re.sub(
-        r"\b(?:diciendo|dice|dicen|diga|digan)\s*(?:en\s+off|con\s+(?:una\s+)?(?:voz\s+\w+|sonrisa|calma|firmeza)|suavemente|firmemente)?\s*[:,]?\s*(?=[,.;]|$)",
-        "hablando con naturalidad ",
+        r"\b(?:y\s+)?(?:diciendo|dice|dicen|diga|digan|hablando|habla)\s*(?:en\s+off|con\s+(?:una\s+)?(?:voz\s+\w+|sonrisa|calma|firmeza)|suavemente|firmemente|con\s+naturalidad)?\s*[:,]?\s*(?=[,.;]|$)",
+        "con expresión serena y labios cerrados en reposo ",
         cleaned,
         flags=re.IGNORECASE,
     )
@@ -158,8 +168,14 @@ def strip_spoken_dialogue_for_visuals(user_prompt: str) -> str:
     return cleaned if len(cleaned) >= 12 else raw
 
 
-def sanitize_visual_video_prompt(prompt: str, *, allow_text: bool = False, include_no_text_clause: bool = True) -> str:
-    """Remove embedded spoken quotes and frozen-droplet skin phrases from English visual prompts."""
+def sanitize_visual_video_prompt(
+    prompt: str,
+    *,
+    allow_text: bool = False,
+    include_no_text_clause: bool = True,
+    suppress_lip_flapping: bool = False,
+) -> str:
+    """Remove embedded spoken quotes, frozen-droplet phrases, and (for lip-sync shots) fake Wan lip flapping."""
     out = (prompt or "").strip()
     if not out:
         return out
@@ -171,12 +187,19 @@ def sanitize_visual_video_prompt(prompt: str, *, allow_text: bool = False, inclu
         if not include_no_text_clause:
             # Z-Image-Turbo runs at CFG=1.0: even negated "no text overlay / no subtitles" primes text tokens!
             out = _NEGATED_VISIBLE_TEXT_RE.sub("", out)
+    if suppress_lip_flapping:
+        out = _WAN_LIP_FLAPPING_RE.sub(
+            "looking steadily toward the camera with a calm composed expression and relaxed closed mouth",
+            out,
+        )
     out = _FROZEN_DROPLETS_RE.sub(
         "light falling rain streaks in the air, naturally damp hair and wet reflective pavement",
         out,
     )
     out = re.sub(r"\s*,\s*,+", ", ", out)
     out = re.sub(r"\s{2,}", " ", out).strip(" ,")
+    if suppress_lip_flapping and "closed mouth" not in out.lower() and "lips closed" not in out.lower():
+        out = f"{out.rstrip('.')}, calm relaxed closed mouth, natural breathing and subtle eye blinks."
     if (
         not allow_text
         and include_no_text_clause
@@ -1804,12 +1827,14 @@ class PromptTranslator:
             )
             if overrides.get("for_talking_character") and not is_full_body:
                 user_instruction += (
-                    "\n[CRITICAL FRAMING FOR ON-CAMERA DIALOGUE: frame the speaking character in a "
+                    "\n[CRITICAL FRAMING FOR ON-CAMERA DIALOGUE: frame the subject in a "
                     "cinematic MEDIUM CLOSE-UP from the chest/shoulders up (35mm-50mm cinema lens, "
                     "subject's face large, prominent, and sharply focused filling ~30% of the frame "
                     "height, with natural balanced depth of field so the surrounding environment "
-                    "remains crisp and clearly legible — NEVER excessive heavy bokeh blur). NEVER "
-                    "frame as a distant wide shot or head-to-toe full-body shot.]"
+                    "remains crisp and clearly legible — NEVER excessive heavy bokeh blur), "
+                    "with a calm composed expression and relaxed closed mouth (NEVER open mouth "
+                    "mid-speech in the opening keyframe). NEVER frame as a distant wide shot or "
+                    "head-to-toe full-body shot.]"
                 )
         if mode == "t2i" and profile.recommended_mode == "edit":
             user_instruction += (
@@ -2019,7 +2044,17 @@ class PromptTranslator:
             content = (turn.get("content") or "").strip()
             if role in ("user", "assistant") and content:
                 messages.append(ChatMessageInput(role=role, content=content[:600]))
+        from backend.audio_engine.audio_director import detect_audio_intent
+
+        wants_on_camera_lipsync = detect_audio_intent(clean_spanish).wants_lipsync
         visual_spanish = strip_spoken_dialogue_for_visuals(clean_spanish)
+        if wants_on_camera_lipsync:
+            visual_spanish += (
+                "\n[LIP-SYNC CANVAS RULE: Keep the character's mouth calmly closed and relaxed "
+                "(focus on natural eye contact, subtle breathing, blinking, hair/rain/atmosphere) — "
+                "NEVER describe speaking, talking, or moving lips in the video prompt, because "
+                "MuseTalk 1.5 Lip-Sync drives exact spoken syllables afterward.]"
+            )
         messages.append(
             ChatMessageInput(
                 role="user",
@@ -2045,7 +2080,11 @@ class PromptTranslator:
             if len(positive) < 12:
                 raise PromptTranslationError("Missing or too-short `positive_prompt` in video LLM JSON.")
             allow_txt = has_explicit_visible_text_request(clean_spanish)
-            positive = sanitize_visual_video_prompt(positive, allow_text=allow_txt)
+            positive = sanitize_visual_video_prompt(
+                positive,
+                allow_text=allow_txt,
+                suppress_lip_flapping=wants_on_camera_lipsync,
+            )
             lang_issue = validate_english_visual_prompt(positive)
             if lang_issue is not None:
                 raise PromptTranslationError(lang_issue)

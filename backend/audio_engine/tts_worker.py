@@ -34,6 +34,30 @@ def _install_torchaudio_soundfile_shim() -> None:
     torchaudio.load = _sf_load
 
 
+def _trim_edge_silence(wav: Any, sr: int, *, threshold_db: float = -42.0, pad_ms: float = 45.0) -> Any:
+    """Trim dead leading/trailing silence from TTS output so on-camera speech starts immediately on cue."""
+    import numpy as np
+
+    arr = np.asarray(wav, dtype=np.float32)
+    if arr.ndim > 1:
+        mono = np.max(np.abs(arr), axis=-1)
+    else:
+        mono = np.abs(arr)
+    peak = float(mono.max()) if mono.size else 0.0
+    if peak < 1e-4 or sr <= 0:
+        return arr
+    thresh = max(1e-4, peak * (10.0 ** (threshold_db / 20.0)))
+    active = np.flatnonzero(mono >= thresh)
+    if active.size == 0:
+        return arr
+    pad = max(0, round((pad_ms / 1000.0) * sr))
+    lo = max(0, int(active[0]) - pad)
+    hi = min(arr.shape[0], int(active[-1]) + 1 + pad)
+    if hi - lo < max(160, round(0.15 * sr)):
+        return arr
+    return arr[lo:hi].copy()
+
+
 def _valid_ref(ref_info: dict[str, Any] | None) -> tuple[Path, str] | None:
     if not isinstance(ref_info, dict):
         return None
@@ -149,7 +173,7 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
                     temperature=0.75,
                     top_p=0.9,
                 )
-                wav = wavs[0]
+                wav = _trim_edge_silence(wavs[0], int(sr))
                 sf.write(str(out_wav), wav, int(sr))
                 dur_s = round(len(wav) / float(sr), 3)
                 idx = int(item["index"])
@@ -203,6 +227,8 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
                         cfg_strength=2.0,
                         seed=_speaker_seed(f"{sid}_{item['index']}"),
                     )
+                    wav = _trim_edge_silence(wav, int(sr))
+                    sf.write(str(out_wav), wav, int(sr))
                     dur_s = round(len(wav) / float(sr), 3)
                     idx = int(item["index"])
                     results_by_idx[idx] = {
@@ -253,7 +279,7 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
                     temperature=0.75,
                     top_p=0.9,
                 )
-                wav = wavs[0]
+                wav = _trim_edge_silence(wavs[0], int(sr))
                 sf.write(str(out_wav), wav, int(sr))
                 dur_s = round(len(wav) / float(sr), 3)
                 idx = int(item["index"])

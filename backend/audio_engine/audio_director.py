@@ -377,6 +377,7 @@ async def plan_audio_script(
         "  * For each character's `voice_description`, write a rich natural English acoustic description "
         "(age, gender, vocal timbre, pitch, neutral Latin American Spanish or Spain Spanish accent, natural human breathing and pacing — NEVER robotic).\n"
         "  * Write natural, emotionally authentic `dialogue_lines` in Spanish (matching the user's language) with realistic `start_s` timestamps strictly inside `[0.1, duration - 0.8]`.\n"
+        "  * For on-camera dialogue beginning in Shot 1, start the first line promptly at `start_s` between `0.3` and `0.65` seconds (NOT 1.5s-2.0s) so the character speaks right away without an awkward silent stare.\n"
         "  * For each line set `on_camera` to `true` ONLY when a visible character on screen physically speaks that line (enables automatic lip-sync), and `false` for off-screen narrators / voiceover.\n"
         "  * Preserve any exact quoted lines the user wrote.\n"
         if wants_dialogue

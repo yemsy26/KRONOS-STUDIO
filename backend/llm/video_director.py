@@ -226,6 +226,11 @@ def _build_director_system_prompt(
         f"~{clip_duration_s:.1f}s, referencing consistent identity/setting from `scene_bible`.\n"
         "- NEVER put spoken dialogue quotes, subtitle lines, or narrator text inside `scene_bible` or `motion_prompt` "
         "(audio/speech is synthesized separately — quoting speech burns literal white subtitles onto frames).\n"
+        "- LIP-SYNC CANVAS RULE: When the user includes on-camera spoken dialogue, NEVER describe the character "
+        "'speaking', 'talking', 'mouthing words', or 'moving their lips' inside `motion_prompt` or `action_es`. "
+        "Keep the character's mouth calmly closed and relaxed (depicting intense gaze, natural breathing, blinking, "
+        "posture, hair, rain, and environment) — our dedicated MuseTalk 1.5 Lip-Sync engine animates the exact "
+        "spoken syllables afterward so lips NEVER flap out of sync during silence.\n"
         "- For rain scenes, depict falling rain streaks in the air and wet glossy streets — NEVER describe "
         "'raindrops or water droplets clinging to face, skin, or body' (they freeze like plastic beads during video).\n"
         "- Never invent unrequested fire/flames, jump cuts inside a single shot, or random outfit/location swaps.\n"
@@ -246,6 +251,7 @@ def _validate_and_normalize_storyboard(
     shot_count: int,
     allow_angle_cuts: bool,
     wants_slow_motion: bool,
+    suppress_lip_flapping: bool = False,
 ) -> VideoStoryboard:
     bible = str(raw_obj.get("scene_bible") or "").strip()
     if len(bible) < 12 or validate_english_visual_prompt(bible) is not None:
@@ -273,7 +279,11 @@ def _validate_and_normalize_storyboard(
         if not wants_slow_motion:
             motion = VIDEO_UNSOLICITED_SLOWMO_RE.sub("at natural real-time speed", motion)
             motion = re.sub(r"\s{2,}", " ", motion).strip(" ,")
-        motion = sanitize_visual_video_prompt(motion, allow_text=False)
+        motion = sanitize_visual_video_prompt(
+            motion,
+            allow_text=False,
+            suppress_lip_flapping=suppress_lip_flapping,
+        )
 
         raw_cont = str(item.get("continuity") or "continue").strip().lower()
         angle_kf = str(item.get("angle_keyframe_prompt") or "").strip()
@@ -339,7 +349,10 @@ async def plan_video_storyboard(
     context_length: int | None = None,
 ) -> VideoStoryboard:
     """Ask the local LLM/VLM to direct a coherent multi-shot storyboard with a locked Scene Bible."""
+    from backend.audio_engine.audio_director import detect_audio_intent
+
     wants_slow_motion = detect_video_slow_motion(user_prompt)
+    suppress_lip_flapping = detect_audio_intent(user_prompt).wants_lipsync
     sys_prompt = _build_director_system_prompt(
         shot_count=shot_count,
         clip_duration_s=clip_duration_s,
@@ -376,6 +389,7 @@ async def plan_video_storyboard(
             shot_count=shot_count,
             allow_angle_cuts=allow_angle_cuts,
             wants_slow_motion=wants_slow_motion,
+            suppress_lip_flapping=suppress_lip_flapping,
         )
     except (ValueError, LLMError) as first_err:
         repair_resp = await client.chat(
@@ -410,4 +424,5 @@ async def plan_video_storyboard(
             shot_count=shot_count,
             allow_angle_cuts=allow_angle_cuts,
             wants_slow_motion=wants_slow_motion,
+            suppress_lip_flapping=suppress_lip_flapping,
         )

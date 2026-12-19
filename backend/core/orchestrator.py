@@ -678,23 +678,9 @@ class KronosOrchestrator:
             if not synth_lines and foley_path is None and music_path is None:
                 return {"mixed": False}
 
-            # 3b. Autonomous 2x HD/1080p neural upscale BEFORE Lip-Sync & audio_mix so MuseTalk 1.5
-            # composites SPAN-512 lips seamlessly onto full-HD skin via 4-level Laplacian pyramid and
-            # audio_mix still muxes -14 LUFS losslessly (-c:v copy).
-            upscale_info: dict[str, Any] = {}
-            if allow_upscale:
-                upscale_info = await self._apply_autonomous_video_upscale(
-                    gen_id=gen_id,
-                    video_path=video_path,
-                    user_prompt=user_prompt,
-                    width=width,
-                    height=height,
-                    preserve_audio=False,
-                    begin_stage=begin_stage,
-                    end_stage=end_stage,
-                )
-
-            # 3c. Autonomous Lip-Sync (MuseTalk 1.5 fp16 + SPAN-512 + Laplacian pyramid) ONLY for on-camera speakers
+            # 3b. Autonomous Lip-Sync (MuseTalk 1.5 fp16) BEFORE unified 2x SPAN 1080p upscale so
+            # MuseTalk runs at native 544p (face < 256px -> zero upscale softness, 2x faster) and
+            # SPAN 2x then upscales eyes, skin, hair, and synced lips TOGETHER in one unified pass.
             lipsync_applied = False
             lipsync_frames = 0
             lipsync_reason = ""
@@ -703,7 +689,7 @@ class KronosOrchestrator:
                 self._check_cancelled(gen_id)
                 st_ls = await begin_stage(
                     "audio_lipsync",
-                    "Sincronizando labios en HD con el diálogo en pantalla (MuseTalk 1.5 + SPAN)...",
+                    "Sincronizando labios con el diálogo en pantalla (MuseTalk 1.5)...",
                 )
                 try:
                     track_info = await asyncio.to_thread(
@@ -732,7 +718,7 @@ class KronosOrchestrator:
                             await end_stage(
                                 st_ls,
                                 "audio_lipsync",
-                                f"Lip-Sync HD aplicado ({lipsync_frames} cuadros sincronizados sin costuras).",
+                                f"Lip-Sync aplicado ({lipsync_frames} cuadros sincronizados sin costuras).",
                                 details={
                                     "engine": "musetalk_v15",
                                     "frames_synced": lipsync_frames,
@@ -764,6 +750,21 @@ class KronosOrchestrator:
                         f"Lip-Sync omitido de forma segura: {exc}",
                         status="skipped",
                     )
+
+            # 3c. Autonomous 2x HD/1080p neural upscale AFTER Lip-Sync and BEFORE audio_mix so
+            # SPAN 2x unifies face + lips at 1920x1088 and audio_mix muxes -14 LUFS losslessly (-c:v copy).
+            upscale_info: dict[str, Any] = {}
+            if allow_upscale:
+                upscale_info = await self._apply_autonomous_video_upscale(
+                    gen_id=gen_id,
+                    video_path=video_path,
+                    user_prompt=user_prompt,
+                    width=width,
+                    height=height,
+                    preserve_audio=False,
+                    begin_stage=begin_stage,
+                    end_stage=end_stage,
+                )
 
             # 4. Broadcast -14 LUFS 3-stem mix + dual sidechain ducking + lossless video copy mux
             st_mix = await begin_stage(

@@ -475,6 +475,7 @@ async def test_talking_video_keyframe_anchors_chest_up_medium_closeup_and_16_9()
     from backend.llm.prompt_translator import (
         PromptTranslator,
         has_explicit_visible_text_request,
+        sanitize_visual_video_prompt,
         strip_spoken_dialogue_for_visuals,
     )
 
@@ -487,6 +488,16 @@ async def test_talking_video_keyframe_anchors_chest_up_medium_closeup_and_16_9()
     )
     assert "Esta ciudad guarda secretos" not in stripped
     assert "texto en pantalla" not in stripped.lower()
+    assert "hablando" not in stripped.lower()
+
+    # Lip-sync canvas guard strips Wan 2.2 silent lip-flapping verbs so MuseTalk controls exact speech sync
+    clean_motion = sanitize_visual_video_prompt(
+        "The female detective stands under rain while speaking firmly to camera as raindrops fall.",
+        allow_text=False,
+        suppress_lip_flapping=True,
+    )
+    assert "speaking" not in clean_motion.lower()
+    assert "closed mouth" in clean_motion.lower()
 
     llm = ScriptedLLM(
         [
