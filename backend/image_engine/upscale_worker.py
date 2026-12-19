@@ -87,7 +87,7 @@ def run_job(job_path: Path, result_path: Path) -> None:
     model_path = Path(job["model_path"])
     max_long_edge = int(job.get("max_long_edge", 1920))
     preserve_audio = bool(job.get("preserve_audio", False))
-    crf = max(14, min(23, int(job.get("crf", 17))))
+    crf = max(14, min(23, int(job.get("crf", 15))))
 
     if not video_path.exists():
         raise FileNotFoundError(f"Video not found: {video_path}")

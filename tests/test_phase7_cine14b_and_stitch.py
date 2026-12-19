@@ -1144,6 +1144,17 @@ async def test_autonomous_router_specialists_refusal_fallback_and_sdxl_cfg_guard
     assert r_vid.image_engine == "z_image_turbo"
     assert r_vid.brain_model == "qwen3-vl:8b-instruct"
 
+    r_vid_cine = resolve_autonomous_route(
+        user_prompt="Video cinematográfico horizontal 16:9 de 3 segundos: una mujer detective bajo la lluvia",
+        has_input_image=False,
+        input_is_video=False,
+        has_mask=False,
+        explicit_video_requested=False,
+        **common_caps,
+    )
+    assert r_vid_cine.modality == "video"
+    assert r_vid_cine.video_engine == "wan22_a14b_cine"
+
     # 4. Photo edit (no mask) -> FLUX.1 Kontext + VLM; masked inpaint -> SDXL + VLM
     r_edit = resolve_autonomous_route(
         user_prompt="cambia el color del vestido a rojo escarlata",
@@ -1379,7 +1390,7 @@ def test_wan22_a14b_workflow_wires_rife_32fps_and_asymmetric_high_noise_lora() -
     assert wf_rife["17"]["inputs"]["dtype"] == "bfloat16"
     assert wf_rife["16"]["inputs"]["images"] == ["17", 0]
     assert wf_rife["16"]["inputs"]["frame_rate"] == 32.0
-    assert wf_rife["16"]["inputs"]["crf"] == 18
+    assert wf_rife["16"]["inputs"]["crf"] == 15
 
     # 2. Balanced/Quality (>=6 steps): High-Noise LightX2V softens to 0.85 for organic macro physics
     plan_bal = plan_fast.model_copy(deep=True)

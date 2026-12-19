@@ -1056,7 +1056,7 @@ class FluxKontextWorkflowBuilder:
                     "filename_prefix": filename_prefix,
                     "format": "video/h264-mp4",
                     "pix_fmt": "yuv420p",
-                    "crf": 18,
+                    "crf": 15,
                     "save_metadata": True,
                     "trim_to_audio": False,
                     "pingpong": False,

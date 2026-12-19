@@ -295,6 +295,18 @@ class KronosOrchestrator:
         if generation_id in self._cancel_requested_for:
             raise MediaGenerationCancelledError(f"Generation {generation_id} cancelled by user.")
 
+    def _will_auto_upscale(self, user_prompt: str, *, width: int | None, height: int | None) -> bool:
+        """Return True when 2x SPAN HD/1080p upscaling is enabled, applicable, and ready on disk."""
+        return bool(
+            should_auto_upscale_video(
+                user_prompt,
+                width=width,
+                height=height,
+                enabled_by_config=self.settings.video_auto_upscale,
+            )
+            and self.upscaler_client.detect_capabilities().get("available")
+        )
+
     async def _apply_autonomous_video_upscale(
         self,
         *,
@@ -2523,9 +2535,14 @@ class KronosOrchestrator:
                             temp_dir=director_tmp,
                             trim_tail_frames=2,
                         )
-                        cine_ok = await asyncio.to_thread(apply_cinematic_video_finish, final_mp4)
                         out_w = int(stitch_info.get("width") or target_w)
                         out_h = int(stitch_info.get("height") or target_h)
+                        # Skip pre-upscale synthetic noise + extra lossy encode when 2x SPAN 1080p
+                        # upscaling will run directly on these frames (preserves clean micro-detail).
+                        if self._will_auto_upscale(user_prompt, width=out_w, height=out_h):
+                            cine_ok = False
+                        else:
+                            cine_ok = await asyncio.to_thread(apply_cinematic_video_finish, final_mp4)
                         out_fps = int(stitch_info.get("fps") or last_shot_fps or base_fps)
                         out_dur_ms = int(
                             stitch_info.get("duration_ms")
@@ -3080,15 +3097,23 @@ class KronosOrchestrator:
                                 },
                             )
 
-                        # Subtle photographic film grain + luma micro-detail finish (removes plastic AI sheen)
-                        cinematic_finish_applied = await asyncio.to_thread(
-                            apply_cinematic_video_finish,
-                            exec_result.output_path,
-                        )
-                        if cinematic_finish_applied:
-                            finished_bytes = exec_result.output_path.read_bytes()
-                            exec_result.size_bytes = len(finished_bytes)
-                            exec_result.sha256 = hashlib.sha256(finished_bytes).hexdigest()
+                        # Skip pre-upscale synthetic noise + extra lossy encode when 2x SPAN 1080p
+                        # upscaling will run directly on native Wan 2.2 frames.
+                        if self._will_auto_upscale(
+                            user_prompt,
+                            width=exec_result.width,
+                            height=exec_result.height,
+                        ):
+                            cinematic_finish_applied = False
+                        else:
+                            cinematic_finish_applied = await asyncio.to_thread(
+                                apply_cinematic_video_finish,
+                                exec_result.output_path,
+                            )
+                            if cinematic_finish_applied:
+                                finished_bytes = exec_result.output_path.read_bytes()
+                                exec_result.size_bytes = len(finished_bytes)
+                                exec_result.sha256 = hashlib.sha256(finished_bytes).hexdigest()
 
                 native_video_w = exec_result.width
                 native_video_h = exec_result.height

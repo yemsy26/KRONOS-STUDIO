@@ -81,7 +81,7 @@ class LocalVideoUpscalerClient:
         output_path: Path,
         max_long_edge: int = 1920,
         preserve_audio: bool = False,
-        crf: int = 17,
+        crf: int = 15,
         timeout_sec: float = 300.0,
     ) -> dict[str, Any]:
         """Upscale `video_path` 2x (capped at `max_long_edge`) in an isolated GPU subprocess."""

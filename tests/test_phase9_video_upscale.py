@@ -480,6 +480,7 @@ async def test_orchestrator_auto_upscales_before_audio_mix_and_protects_continua
 
     params1 = res1.generation["params"]
     assert params1["video_upscaled"] is True
+    assert not params1.get("cinematic_finish")
     assert params1["native_width"] == 960
     assert params1["native_height"] == 544
     assert params1["actual_width"] == 1920
@@ -576,3 +577,4 @@ async def test_orchestrator_skips_upscale_when_user_requests_no_upscale(tmp_path
     assert res.output_asset["width"] == 832
     assert res.output_asset["height"] == 480
     assert not res.generation["params"].get("video_upscaled")
+    assert res.generation["params"].get("cinematic_finish") is True
