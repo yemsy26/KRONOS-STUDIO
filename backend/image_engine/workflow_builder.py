@@ -792,8 +792,9 @@ class FluxKontextWorkflowBuilder:
         sampler_name = plan.params.sampler_name or "euler"
         scheduler = plan.params.scheduler or "simple"
         seed = int(plan.params.seed)
-        # Lighter LightX2V strength on High-Noise at 6-8 steps preserves organic macro physics/inertia
-        high_lora_strength = 0.85 if total_steps >= 6 else 1.0
+        # LightX2V is CFG-distilled at strength=1.0 for cfg=1.0; softening it at cfg=1.0 leaves
+        # under-guided noise/blotches on frame 0 and softens micro-detail across the whole clip.
+        high_lora_strength = 0.85 if (total_steps >= 6 and cfg_val > 1.2) else 1.0
 
         high_unet = self.settings.wan_a14b_i2v_high if is_i2v else self.settings.wan_a14b_t2v_high
         low_unet = self.settings.wan_a14b_i2v_low if is_i2v else self.settings.wan_a14b_t2v_low
@@ -938,8 +939,10 @@ class FluxKontextWorkflowBuilder:
             lo_model_ref = ["31", 0]
             required.add("PathchSageAttentionKJ")
 
-        # Native ComfyUI EasyCache accelerates >=6-step sampling cleanly (~1.5x on Low-Noise, verified identical quality)
-        if use_easy_cache and total_steps >= 6:
+        # Native ComfyUI EasyCache is ONLY safe on high-step un-distilled trajectories (>=16 steps).
+        # On 4-8 step LightX2V distilled runs each step spans a huge sigma interval; skipping steps
+        # causes severe frame-0 blotches and ~50% full-frame sharpness loss.
+        if use_easy_cache and total_steps >= 16:
             if split_step >= 3:
                 wf["32"] = {
                     "class_type": "EasyCache",
@@ -1032,10 +1035,10 @@ class FluxKontextWorkflowBuilder:
                     "frames": ["15", 0],
                     "clear_cache_after_n_frames": 10,
                     "multiplier": effective_mult,
-                    "fast_mode": True,
+                    "fast_mode": False,
                     "ensemble": True,
                     "scale_factor": 1.0,
-                    "dtype": "bfloat16",
+                    "dtype": "float32",
                     "torch_compile": False,
                     "batch_size": 1,
                 },

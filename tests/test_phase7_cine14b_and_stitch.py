@@ -1348,7 +1348,7 @@ async def test_autonomous_router_specialists_refusal_fallback_and_sdxl_cfg_guard
 def test_wan22_a14b_workflow_wires_rife_32fps_and_asymmetric_high_noise_lora() -> None:
     builder = FluxKontextWorkflowBuilder(Settings())
 
-    # 1. Fast (4 steps) + RIFE 2x: High-Noise keeps 1.0, RIFE Node 17 wired at bfloat16 -> 32 fps output
+    # 1. Fast (4 steps) + RIFE 2x: High-Noise keeps 1.0, RIFE Node 17 wired at float32 full-precision -> 32 fps output
     plan_fast = PromptPlan(
         modality="video",
         mode="video",
@@ -1387,12 +1387,13 @@ def test_wan22_a14b_workflow_wires_rife_32fps_and_asymmetric_high_noise_lora() -
     assert wf_rife["17"]["inputs"]["ckpt_name"] == "rife49.pth"
     assert wf_rife["17"]["inputs"]["frames"] == ["15", 0]
     assert wf_rife["17"]["inputs"]["multiplier"] == 2
-    assert wf_rife["17"]["inputs"]["dtype"] == "bfloat16"
+    assert wf_rife["17"]["inputs"]["fast_mode"] is False
+    assert wf_rife["17"]["inputs"]["dtype"] == "float32"
     assert wf_rife["16"]["inputs"]["images"] == ["17", 0]
     assert wf_rife["16"]["inputs"]["frame_rate"] == 32.0
     assert wf_rife["16"]["inputs"]["crf"] == 15
 
-    # 2. Balanced/Quality (>=6 steps): High-Noise LightX2V softens to 0.85 for organic macro physics
+    # 2. Balanced/Quality (>=6 steps at cfg=1.0 distilled): keeps full LightX2V 1.0 strength (prevents frame-0 blotches)
     plan_bal = plan_fast.model_copy(deep=True)
     plan_bal.params.steps = 6
     wf_bal = builder.build_wan22_a14b_video(
@@ -1401,7 +1402,7 @@ def test_wan22_a14b_workflow_wires_rife_32fps_and_asymmetric_high_noise_lora() -
         use_vhs=True,
         use_rife=True,
     )
-    assert wf_bal["2"]["inputs"]["strength_model"] == 0.85
+    assert wf_bal["2"]["inputs"]["strength_model"] == 1.0
     assert wf_bal["5"]["inputs"]["strength_model"] == 1.0
 
     # 3. Graceful fallback when RIFE is unavailable -> 16 fps direct from VAEDecodeTiled ("15")
@@ -1951,7 +1952,7 @@ def test_v35_gpu_acceleration_graph_splicing() -> None:
     settings = Settings(_env_file=None)
     builder = FluxKontextWorkflowBuilder(settings)
 
-    # 1. Wan 2.2 A14B 6-step: SageFP8++ on both experts + EasyCache on both experts
+    # 1. Wan 2.2 A14B 6-step distilled: SageFP8++ active on both experts; EasyCache skipped (<16 steps) to protect sharpness
     plan_6 = PromptPlan(
         modality="video",
         mode="video",
@@ -1978,24 +1979,23 @@ def test_v35_gpu_acceleration_graph_splicing() -> None:
     assert wf_6["30"]["class_type"] == "PathchSageAttentionKJ"
     assert wf_6["30"]["inputs"]["sage_attention"] == "sageattn_qk_int8_pv_fp8_cuda++"
     assert wf_6["31"]["class_type"] == "PathchSageAttentionKJ"
-    assert wf_6["32"]["class_type"] == "EasyCache"
-    assert wf_6["33"]["class_type"] == "EasyCache"
-    assert wf_6["13"]["inputs"]["model"] == ["32", 0]
-    assert wf_6["14"]["inputs"]["model"] == ["33", 0]
+    assert "32" not in wf_6 and "33" not in wf_6
+    assert wf_6["13"]["inputs"]["model"] == ["30", 0]
+    assert wf_6["14"]["inputs"]["model"] == ["31", 0]
 
-    # At 4 steps (2+2 per expert), EasyCache is cleanly skipped while SageFP8++ stays active
-    plan_4 = plan_6.model_copy(deep=True)
-    plan_4.params.steps = 4
-    wf_4 = builder.build_wan22_a14b_video(
-        plan=plan_4,
+    # At >=16 steps (un-distilled), EasyCache activates cleanly on both experts on top of SageFP8++
+    plan_16 = plan_6.model_copy(deep=True)
+    plan_16.params.steps = 16
+    wf_16 = builder.build_wan22_a14b_video(
+        plan=plan_16,
         comfy_input_image="frame0.png",
         use_sage_fp8=True,
         use_easy_cache=True,
     )
-    assert "30" in wf_4 and "31" in wf_4
-    assert "32" not in wf_4 and "33" not in wf_4
-    assert wf_4["13"]["inputs"]["model"] == ["30", 0]
-    assert wf_4["14"]["inputs"]["model"] == ["31", 0]
+    assert wf_16["32"]["class_type"] == "EasyCache"
+    assert wf_16["33"]["class_type"] == "EasyCache"
+    assert wf_16["13"]["inputs"]["model"] == ["32", 0]
+    assert wf_16["14"]["inputs"]["model"] == ["33", 0]
 
     # 2. Z-Image-Turbo T2I: SageFP8++ spliced between ModelSamplingAuraFlow and KSampler
     plan_z = PromptPlan(

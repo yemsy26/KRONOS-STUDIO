@@ -330,35 +330,60 @@ def _local_ring_lab_match(orig_bgr: np.ndarray, gen_bgr: np.ndarray, base_mask: 
     return cv2.cvtColor(out.astype(np.uint8), cv2.COLOR_LAB2BGR)
 
 
-def _restore_skirt_micro_grain(
+def _restore_lip_sharpness_and_grain(
     orig_bgr: np.ndarray,
     gen_bgr: np.ndarray,
     base_mask: np.ndarray,
     *,
-    strength: float = 0.45,
+    span_used: bool = True,
+    skirt_grain_strength: float = 0.50,
 ) -> np.ndarray:
-    """Re-inject native luminance micro-grain along the feather skirt so the skin border matches pores/sheen."""
-    skirt = (4.0 * base_mask * (1.0 - base_mask)).astype(np.float32)
-    if float(skirt.max()) < 0.05 or strength <= 0.0:
-        return gen_bgr
+    """Calibrate lip/teeth crispness to native 1080p skin detail and preserve natural micro-grain.
+
+    MuseTalk's `sd-vae-ft-mse` inherently softens fine lip creases/teeth compared to razor-sharp
+    1080p frames. Measuring high-frequency luminance variance on the perioral skin ring lets us
+    adaptively match lip crispness to the exact frame without ever oversharpening or haloing.
+    """
     o_ycc = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2YCrCb)
     g_ycc = cv2.cvtColor(gen_bgr, cv2.COLOR_BGR2YCrCb)
     o_y = o_ycc[:, :, 0].astype(np.float32)
     g_y = g_ycc[:, :, 0].astype(np.float32)
-    o_hf = o_y - cv2.GaussianBlur(o_y, (0, 0), sigmaX=1.3)
-    g_hf = g_y - cv2.GaussianBlur(g_y, (0, 0), sigmaX=1.3)
-    delta = (o_hf - g_hf) * skirt * float(strength)
-    g_ycc[:, :, 0] = np.clip(g_y + delta, 0.0, 255.0).round().astype(np.uint8)
+
+    o_hf = o_y - cv2.GaussianBlur(o_y, (0, 0), sigmaX=1.1)
+    g_hf = g_y - cv2.GaussianBlur(g_y, (0, 0), sigmaX=1.1)
+
+    ring = (base_mask > 0.04) & (base_mask < 0.45)
+    if int(ring.sum()) >= 32:
+        o_std = float(o_hf[ring].std())
+        g_std = max(1.0, float(g_hf[ring].std()))
+        hf_ratio = max(0.85, min(1.85, o_std / g_std))
+    else:
+        o_std = 2.0
+        hf_ratio = 1.15
+
+    # Two-band luminance restoration: crisp lip edges/teeth (sigma=0.85) + subtle 3D clarity (sigma=2.0)
+    base_fine = 0.72 if span_used else 0.95
+    fine_amt = max(0.58, min(1.40, base_fine * hf_ratio))
+    g_fine = g_y - cv2.GaussianBlur(g_y, (0, 0), sigmaX=0.85)
+    g_mid = g_y - cv2.GaussianBlur(g_y, (0, 0), sigmaX=2.0)
+    y_sharp = g_y + fine_amt * g_fine + 0.18 * g_mid
+
+    # Re-inject native micro-grain on the feather skirt so skin pores/wet sheen transition seamlessly
+    skirt = (4.0 * base_mask * (1.0 - base_mask)).astype(np.float32)
+    if float(skirt.max()) >= 0.05 and skirt_grain_strength > 0.0:
+        y_hf_after = y_sharp - cv2.GaussianBlur(y_sharp, (0, 0), sigmaX=1.2)
+        y_sharp = y_sharp + (o_hf - y_hf_after) * skirt * float(skirt_grain_strength)
+
+    # Match subtle luminance micro-texture floor inside the lip core so lips never look waxy/plastic
+    core = (base_mask * base_mask).astype(np.float32)
+    if o_std > 1.2 and float(core.max()) >= 0.25:
+        rng = np.random.default_rng(int(o_y.mean() * 100.0) & 0xFFFF)
+        micro_noise = rng.normal(0.0, min(2.4, o_std * 0.28), size=y_sharp.shape).astype(np.float32)
+        micro_noise = cv2.GaussianBlur(micro_noise, (3, 3), sigmaX=0.55)
+        y_sharp = y_sharp + micro_noise * core
+
+    g_ycc[:, :, 0] = np.clip(y_sharp, 0.0, 255.0).round().astype(np.uint8)
     return cv2.cvtColor(g_ycc, cv2.COLOR_YCrCb2BGR)
-
-
-def _unsharp_luminance(bgr: np.ndarray, *, amount: float = 0.55, sigma: float = 1.0) -> np.ndarray:
-    """Restore crisp luminance micro-detail on lips/teeth without shifting skin or lighting hues."""
-    ycc = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
-    y_ch = ycc[:, :, 0].astype(np.float32)
-    y_blur = cv2.GaussianBlur(y_ch, (0, 0), sigmaX=sigma)
-    ycc[:, :, 0] = np.clip(y_ch + amount * (y_ch - y_blur), 0.0, 255.0).astype(np.uint8)
-    return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR)
 
 
 def _laplacian_pyramid_blend(
@@ -851,19 +876,15 @@ def run_job(job_path: Path, result_path: Path) -> None:
                     borderValue=0.0,
                 )
 
-                # Match LAB strictly on un-scaled perioral skin ring, sharpen teeth/lips, re-inject
-                # native micro-grain on the feather skirt, and Laplacian-blend directly onto orig_roi.
+                # Match LAB strictly on un-scaled perioral skin ring, adaptively match 1080p lip
+                # crispness + micro-grain to surrounding skin, and Laplacian-blend directly onto orig_roi.
                 gen_matched = _local_ring_lab_match(orig_roi, warped_gen, roi_mask_base)
-                gen_sharp = _unsharp_luminance(
-                    gen_matched,
-                    amount=0.42 if use_span else 0.72,
-                    sigma=1.0,
-                )
-                gen_textured = _restore_skirt_micro_grain(
+                gen_textured = _restore_lip_sharpness_and_grain(
                     orig_roi,
-                    gen_sharp,
+                    gen_matched,
                     roi_mask_base,
-                    strength=0.45,
+                    span_used=use_span,
+                    skirt_grain_strength=0.50,
                 )
                 eff_mask = (roi_mask_base * sp_alpha).astype(np.float32)
                 pyr_levels = min(3, max(1, math.floor(math.log2(max(8, min(rw, rh)))) - 2))
