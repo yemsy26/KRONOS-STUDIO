@@ -55,6 +55,7 @@ async def get_system_status(container: ContainerDep) -> dict[str, Any]:
             "ollama": ollama_health.model_dump(),
             "comfyui": comfy_health.model_dump(),
             "translation_bridge": container.translation_bridge.detect_capabilities(),
+            "ditto_avatar": container.orchestrator.ditto_client.detect_capabilities(),
         },
         "config": {
             "primary_image_model": container.settings.flux_kontext_unet,

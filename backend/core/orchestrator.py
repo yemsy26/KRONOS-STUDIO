@@ -24,6 +24,7 @@ from pydantic import BaseModel
 from backend.audio_engine import (
     AudioIntent,
     ChatVoiceBank,
+    LocalDittoAvatarClient,
     LocalLipSyncClient,
     LocalMusicClient,
     LocalTTSClient,
@@ -265,6 +266,7 @@ class KronosOrchestrator:
         image_engine: BaseMediaEngine | None = None,
         tts_client: LocalTTSClient | None = None,
         lipsync_client: LocalLipSyncClient | None = None,
+        ditto_client: LocalDittoAvatarClient | None = None,
         music_client: LocalMusicClient | None = None,
         upscaler_client: LocalVideoUpscalerClient | None = None,
         voice_bank: ChatVoiceBank | None = None,
@@ -282,6 +284,7 @@ class KronosOrchestrator:
         self.image_engine: BaseMediaEngine = image_engine or ComfyUIClient(self.settings)
         self.tts_client: LocalTTSClient = tts_client or LocalTTSClient(self.settings)
         self.lipsync_client: LocalLipSyncClient = lipsync_client or LocalLipSyncClient(self.settings)
+        self.ditto_client: LocalDittoAvatarClient = ditto_client or LocalDittoAvatarClient(self.settings)
         self.music_client: LocalMusicClient = music_client or LocalMusicClient(self.settings)
         self.upscaler_client: LocalVideoUpscalerClient = upscaler_client or LocalVideoUpscalerClient(
             self.settings

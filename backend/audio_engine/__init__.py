@@ -15,6 +15,7 @@ from backend.audio_engine.audio_mixer import (
     mix_audio_into_video,
     mix_music_under_existing_audio,
 )
+from backend.audio_engine.ditto_client import LocalDittoAvatarClient
 from backend.audio_engine.lipsync_client import LocalLipSyncClient
 from backend.audio_engine.music_client import LocalMusicClient
 from backend.audio_engine.sfx_engine import build_editorial_sfx_track_wav
@@ -26,6 +27,7 @@ __all__ = [
     "AudioScript",
     "ChatVoiceBank",
     "DialogueLine",
+    "LocalDittoAvatarClient",
     "LocalLipSyncClient",
     "LocalMusicClient",
     "LocalTTSClient",

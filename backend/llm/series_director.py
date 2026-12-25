@@ -306,6 +306,7 @@ class SeriesDirectorIntent(BaseModel):
     wants_music: bool = True
     wants_sfx: bool = True
     wants_thumbnail: bool = True
+    wants_cover_intro: bool = True
     reason: str = ""
 
 
@@ -343,6 +344,7 @@ class SeriesPlan(BaseModel):
     wants_sfx: bool = True
     wants_subtitles: bool = True
     wants_thumbnail: bool = True
+    wants_cover_intro: bool = True
     aspect_ratio: Literal["16:9", "9:16"] = "16:9"
     assistant_reply_es: str = ""
     reasoning_es: str = ""
@@ -464,6 +466,7 @@ def detect_series_or_educational_request(
     wants_no_subs = any(k in low for k in ("sin subtítulos", "sin subtitulos", "no subtítulos", "no subtitulos"))
     wants_no_music = any(k in low for k in ("sin música", "sin musica", "solo voz", "sin banda sonora"))
     wants_no_sfx = any(k in low for k in ("sin efectos", "sin sfx", "solo voz"))
+    wants_no_cover_intro = any(k in low for k in ("sin portada", "sin intro", "sin carátula", "sin caratula"))
     # In Presenter Mode, Beat 1 is the crisp talking presenter (MuseTalk+GFPGAN); skip heavy Wan 2.2
     # unless the user explicitly requested an animated opening hook.
     if wants_presenter:
@@ -491,6 +494,7 @@ def detect_series_or_educational_request(
         wants_music=not wants_no_music,
         wants_sfx=not wants_no_sfx,
         wants_thumbnail=True,
+        wants_cover_intro=not wants_no_cover_intro,
         reason=(
             f"Auto Híbrido ({fmt} · {beat_count} bloques · {aspect}{presenter_tag} · Audio-First)"
         ),
@@ -509,7 +513,8 @@ def _detect_narrator_gender(user_prompt: str) -> Literal["female", "male", "neut
 _PRODUCTION_DIRECTIVE_RE = re.compile(
     r"(?:,?\s*(?:explicad[oa]|narrad[oa]|hech[oa]|grabado|presentad[oa])?\s*(?:y\s+)?)?"
     r"\b(?:sin\s+m[uú]sica(?:\s+de\s+fondo)?|sin\s+banda\s+sonora|sin\s+efectos(?:\s+de\s+sonido)?|"
-    r"sin\s+sfx|solo\s+voz|sin\s+subt[ií]tulos?|no\s+subt[ií]tulos?|con\s+subt[ií]tulos?|"
+    r"sin\s+sfx|sin\s+portada|sin\s+intro|sin\s+car[aá]tula|solo\s+voz|"
+    r"sin\s+subt[ií]tulos?|no\s+subt[ií]tulos?|con\s+subt[ií]tulos?|"
     r"sin\s+wan|modo\s+ligero|(?:en\s+)?formato\s+(?:vertical|horizontal|9:16|16:9)|"
     r"(?:en\s+|con\s+)?picture[- ]in[- ]picture|(?:en\s+|con\s+)?pip)\b",
     re.IGNORECASE,
@@ -1037,6 +1042,7 @@ async def plan_series_episode(
         wants_sfx=intent.wants_sfx,
         wants_subtitles=intent.wants_subtitles,
         wants_thumbnail=intent.wants_thumbnail,
+        wants_cover_intro=intent.wants_cover_intro,
         aspect_ratio=intent.aspect_ratio,
         assistant_reply_es=reply_es,
         reasoning_es=reasoning_es,
