@@ -70,11 +70,21 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const stopTracks = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
+    }
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      try {
+        rec.stop();
+      } catch {
+        // ignore if already stopped
+      }
     }
     if (mediaStreamRef.current) {
       for (const track of mediaStreamRef.current.getTracks()) {
@@ -113,17 +123,28 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
     }
   }, []);
 
+  // Fetch Bible data ONCE on drawer mount (never on parent telemetry ticks)
   useEffect(() => {
     void loadAll();
+  }, [loadAll]);
+
+  // Escape key closes drawer without re-running data fetch or killing mic recording
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("keydown", onKey);
+    };
+  }, []);
+
+  // Release microphone tracks ONLY when drawer unmounts
+  useEffect(() => {
+    return () => {
       stopTracks();
     };
-  }, [loadAll, onClose, stopTracks]);
+  }, [stopTracks]);
 
   useEffect(() => {
     return () => {
@@ -132,12 +153,17 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
   }, [recordedUrl]);
 
   const handleStopRecording = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
     const rec = mediaRecorderRef.current;
     if (rec && rec.state !== "inactive") {
       rec.stop();
+    } else {
+      stopTracks();
     }
     setRecording(false);
-    stopTracks();
   }, [stopTracks]);
 
   const handleStartRecording = async () => {
@@ -174,6 +200,12 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
         if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
       };
       recorder.onstop = () => {
+        if (mediaStreamRef.current) {
+          for (const track of mediaStreamRef.current.getTracks()) {
+            track.stop();
+          }
+          mediaStreamRef.current = null;
+        }
         const blob = new Blob(chunksRef.current, {
           type: recorder.mimeType || "audio/webm",
         });
