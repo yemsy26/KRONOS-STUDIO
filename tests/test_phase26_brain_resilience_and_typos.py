@@ -26,7 +26,8 @@ from backend.db.repository import KronosRepository
 from backend.image_engine.base import BaseMediaEngine, EngineHealthStatus, MediaExecutionResult
 from backend.llm.agent_guard import (
     analyze_prompt_intent,
-    audit_prompt_hallucinations,
+    enforce_costume_swap_blueprint,
+    looks_predominantly_english,
     normalize_user_prompt,
 )
 from backend.llm.base import (
@@ -170,6 +171,7 @@ def test_phonetic_superhero_and_character_typos_and_mashup_rule() -> None:
 
     intent = analyze_prompt_intent(normalized, mode="t2i")
     assert intent.is_costume_swap is True
+    assert intent.costume_wearer_label == "SpongeBob"
     labels = {label for label, _ in intent.concept_hints}
     assert "SpongeBob" in labels
     assert "Spider-Man" in labels
@@ -191,28 +193,45 @@ def test_phonetic_superhero_and_character_typos_and_mashup_rule() -> None:
         target_height=1024,
         intent=intent,
     )
-    assert "MANDATORY COSTUME-SWAP / MASHUP BLUEPRINT" in sys_prompt
-    assert "SquarePants" in sys_prompt
+    assert "COSTUME-SWAP RULE" in sys_prompt
+    assert "unmasked" in sys_prompt.lower()
     assert "red webbed gloves" in sys_prompt
 
-    # Hallucination guard rejects weak single-clause suit description
-    weak_issues = audit_prompt_hallucinations(
-        positive_prompt="SpongeBob clad in a red-and-blue Spider-Man suit on a city street.",
-        intent=intent,
-        mode="t2i",
+    # Deterministic costume-swap enforcer locks costume-first + unmasked wearer order for both failure modes
+    weak_fixed = enforce_costume_swap_blueprint(
+        "SpongeBob SquarePants clad in a Spider-Man suit on a city street.",
+        intent,
     )
-    assert any("costume swap" in i for i in weak_issues)
+    assert "squarepants" not in weak_fixed.lower()
+    assert "entire rectangular torso, arms, and legs are fully covered" in weak_fixed.lower()
+    assert "red webbed gloves" in weak_fixed.lower()
+    assert "porous yellow sea-sponge face" in weak_fixed.lower()
+    assert weak_fixed.lower().find("red webbed gloves") < weak_fixed.lower().find("porous yellow sea-sponge")
 
-    strong_issues = audit_prompt_hallucinations(
-        positive_prompt=(
-            "Full-body shot of SpongeBob wearing Spider-Man's red-and-blue webbed spandex bodysuit "
-            "covering his torso, arms, and legs with a black spider emblem on his chest, red webbed "
-            "gloves, red superhero boots, and red webbed hood framing his cheerful yellow sponge face."
-        ),
-        intent=intent,
-        mode="t2i",
+    erased_fixed = enforce_costume_swap_blueprint(
+        "SpongeBob fully clad in the iconic Spider-Man suit — crimson red spandex torso, "
+        "mask covering eyes, royal blue limbs. Bright sunlight on brick alley.",
+        intent,
     )
-    assert strong_issues == []
+    assert "mask covering eyes" not in erased_fixed.lower()
+    assert "porous yellow sea-sponge face" in erased_fixed.lower()
+    assert "bright sunlight on brick alley" in erased_fixed.lower()
+
+    already_complete = (
+        "Full-body shot of SpongeBob dressed completely in a tight Spider-Man costume. "
+        "Entire rectangular torso, arms, and legs are fully covered in red-and-blue webbed spandex "
+        "with black spider emblem, red webbed gloves, red superhero boots. Only his cheerful porous "
+        "yellow sponge face with big blue eyes and buck teeth is visible emerging from the open hood."
+    )
+    assert enforce_costume_swap_blueprint(already_complete, intent) == already_complete
+
+    # Predominantly-English reply detector catches English replies even containing accented profile names
+    assert looks_predominantly_english(
+        "I've revised your prompt by explicitly naming SpongeBob as 'Spider-Man' per Realismo Fotográfico profile."
+    ) is True
+    assert looks_predominantly_english(
+        "Generando imagen de Bob Esponja con el traje de Spider-Man en perfil Realismo Fotográfico."
+    ) is False
 
     # Extra common Spanish phonetic spellings
     assert "Iron Man" in normalize_user_prompt("un traje de airon man")[0]

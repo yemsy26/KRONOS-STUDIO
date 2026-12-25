@@ -41,8 +41,10 @@ from backend.llm.agent_guard import (
     audit_video_scene_coherence,
     detect_llm_refusal,
     detect_scene_effects,
+    enforce_costume_swap_blueprint,
     is_global_image_edit,
     looks_like_english_only,
+    looks_predominantly_english,
     normalize_user_prompt,
     resolve_auto_anatomy_plan,
     resolve_auto_profile,
@@ -1361,19 +1363,14 @@ class PromptTranslator:
                 f"\nVISUAL CONCEPT REFERENCE (essential hallmarks to integrate cleanly):\n{hint_lines}\n"
             )
         if mode == "t2i" and intent and intent.is_costume_swap:
+            wearer_name = intent.costume_wearer_label or "the character"
             concept_reference_block += (
-                "\nMANDATORY COSTUME-SWAP / MASHUP BLUEPRINT (CRITICAL FOR DIFFUSION PRIOR OVERRIDE):\n"
-                "- Dedicate at least HALF of `positive_prompt` to mapping the requested costume onto concrete "
-                "body parts so the diffusion model does NOT revert to the character's default clothes:\n"
-                "  1. State explicitly that the character's 'entire torso, arms, and legs are fully covered in' "
-                "the exact suit colors, fabric (e.g. crimson red and royal blue spandex bodysuit), patterns, "
-                "and central chest emblem/logo.\n"
-                "  2. Explicitly name the exact color and pattern of the sleeves, gloves on hands, suit legs/tights, "
-                "and superhero boots on feet (NEVER write vague shortcuts like 'matching gloves and boots').\n"
-                "  3. State 'Only his/her <Character A> face/head emerges from the <costume hood/collar/helmet>' "
-                "so both Character A's face AND the full-body costume are 100% unmistakable.\n"
-                "- NEVER write outfit-coded surnames like 'SquarePants' during a costume swap (write 'SpongeBob').\n"
-                "- NEVER describe Character A's original clothes (shirt, tie, shorts, socks) or unrequested props.\n"
+                "\nCOSTUME-SWAP RULE:\n"
+                f"- Keep {wearer_name}'s exact unmasked physical head/face/shape 100% visible (tangible 3D "
+                "figure in real lighting — NEVER a human actor, NEVER a closed face mask).\n"
+                "- Cover their entire torso, chest, arms/sleeves, gloves, legs, and boots with the requested "
+                "costume's exact colors, patterns, and emblem (never their old default clothes).\n"
+                "- Output `positive_prompt` strictly in ENGLISH; write 'SpongeBob' (never 'SquarePants').\n"
             )
 
         effect_guidance_block = ""
@@ -2449,12 +2446,8 @@ class PromptTranslator:
             raise PromptTranslationError("Missing or too-short `positive_prompt` in LLM JSON.")
 
         if mode == "t2i" and intent is not None and intent.is_costume_swap:
-            # Strip outfit-coded character surnames (e.g. 'SquarePants') so diffusion does not
-            # collapse back to the character's canonical brown shorts during a costume swap.
-            positive = re.sub(
-                r"\bSpongeBob\s+SquarePants\b", "SpongeBob", positive, flags=re.IGNORECASE
-            )
-            positive = re.sub(r"\s{2,}", " ", positive).strip()
+            # Deterministically enforce both unmasked wearer identity and full body-part costume mapping
+            positive = enforce_costume_swap_blueprint(positive, intent)
 
         lang_issue = validate_english_visual_prompt(positive)
         if lang_issue is not None:
@@ -2693,7 +2686,7 @@ class PromptTranslator:
         if not assistant_reply or (
             user_prompt
             and not looks_like_english_only(user_prompt)
-            and looks_like_english_only(assistant_reply)
+            and (looks_like_english_only(assistant_reply) or looks_predominantly_english(assistant_reply))
         ):
             assistant_reply = (
                 f"Editando imagen con perfil {profile.name} en {engine_display}."

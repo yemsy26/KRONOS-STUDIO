@@ -812,18 +812,153 @@ COSTUME_BODY_PART_CUES: tuple[str, ...] = (
 _WEARER_BODY_ONLY_TRAITS: dict[str, str] = {
     "SpongeBob": (
         "cheerful square yellow porous sea-sponge face and rectangular head with large expressive "
-        "blue eyes, eyelashes, nose, and two buck teeth (ONLY his face/head shape — replace all "
-        "his default clothes completely with the requested costume)"
+        "blue eyes, eyelashes, nose, and two buck teeth (KEEP his unmasked yellow sponge face/head "
+        "100% visible as a tangible 3D physical character — NEVER turn him into a human and NEVER "
+        "cover his face with a closed mask; replace ONLY his clothes with the requested costume)"
     ),
     "Hulk": (
         "massive hyper-muscular green-skinned humanoid giant with broad shoulders, heavy furrowed brow, "
-        "and fierce expression (replace his default clothes completely with the requested costume)"
+        "and fierce unmasked face clearly visible (replace his default clothes with the requested costume)"
     ),
     "Goku": (
-        "spiky black-haired martial artist face and athletic build "
-        "(replace his default gi completely with the requested costume)"
+        "spiky black-haired martial artist unmasked face and athletic build clearly visible "
+        "(replace his default gi with the requested costume)"
+    ),
+    "Pikachu": (
+        "plump bright-yellow electric mouse creature with pointed black-tipped ears, rosy red cheeks, "
+        "and jagged lightning tail clearly visible and unmasked"
     ),
 }
+
+# Physical identity cues that MUST appear in `positive_prompt` when that character is the wearer
+# in a costume swap — prevents the LLM from turning SpongeBob into a generic human Spider-Man.
+_WEARER_REQUIRED_VISUAL_CUES: dict[str, tuple[tuple[str, ...], str]] = {
+    "SpongeBob": (
+        ("yellow", "sponge", "square", "rectangular", "porous"),
+        "SpongeBob's cheerful square porous yellow sea-sponge face with big blue eyes, eyelashes, nose, and two buck teeth",
+    ),
+    "Hulk": (
+        ("green", "muscular", "giant"),
+        "Hulk's massive muscular green-skinned face with heavy furrowed brow and fierce expression",
+    ),
+    "Pikachu": (
+        ("yellow", "ears", "cheeks", "tail"),
+        "Pikachu's plump bright-yellow face with pointed black-tipped ears, rosy red cheeks, and lightning tail",
+    ),
+    "Goku": (
+        ("spiky", "hair"),
+        "Goku's iconic spiky black hair and expressive face",
+    ),
+    "Godzilla": (
+        ("reptilian", "scales", "dorsal", "kaiju", "tail"),
+        "Godzilla's rugged dark scaled reptilian kaiju head, snout, dorsal plates, and massive tail",
+    ),
+}
+
+_WEARER_FACE_VISIBLE_CUES: tuple[str, ...] = (
+    "face",
+    "eyes",
+    "buck teeth",
+    "teeth",
+    "head",
+    "unmasked",
+    "smiling",
+    "grinning",
+    "ears",
+    "snout",
+)
+
+
+_COSTUME_SOURCE_OPEN_FACE_TRAITS: dict[str, str] = {
+    "Spider-Man": (
+        "Spider-Man's crimson red and royal blue spandex bodysuit covered with raised black "
+        "spider-web lines, a large black spider emblem across the center of the red chest, blue "
+        "spandex sleeves and legs, red webbed gloves on the hands, red webbed superhero boots on "
+        "the feet, and an open red webbed hood framing the character's unmasked face"
+    ),
+    "Batman": (
+        "Batman's sculpted charcoal-and-black armored batsuit covering the torso, arms, and legs "
+        "with a bold black bat chest emblem, yellow utility belt, armored gauntlets and gloves, "
+        "black tactical boots, and flowing dark cape with open cowl framing the character's face"
+    ),
+    "Iron Man": (
+        "Iron Man's sleek crimson-and-gold metallic powered exoskeleton armor covering the torso, "
+        "arms, gloves, legs, and boots with a glowing cyan chest arc reactor and open collar "
+        "leaving the character's face clearly visible"
+    ),
+    "Darth Vader": (
+        "Darth Vader's glossy black armored bodysuit covering the torso, arms, gloves, legs, and "
+        "boots with an illuminated chest control panel and flowing black cape leaving the "
+        "character's face clearly visible"
+    ),
+}
+
+
+_CONFLICTING_MASK_RE = re.compile(
+    r",?\s*\b(?:(?:iconic\s+|black\s+|red\s+)?(?:eye-?)?mask\s+covering\s+(?:his\s+|her\s+|the\s+)?(?:eyes|face)|"
+    r"(?:signature\s+|expressive\s+|glowing\s+)?(?:white\s+)?eye\s+lenses|"
+    r"fingerless\s+gloves)\b",
+    re.IGNORECASE,
+)
+
+
+def enforce_costume_swap_blueprint(positive_prompt: str, intent: PromptIntentSpec) -> str:
+    """Guarantee costume-first body mapping + unmasked wearer face so Z-Image/FLUX nail mashups 100%."""
+    if not intent.is_costume_swap:
+        return positive_prompt
+
+    text = re.sub(r"\bSpongeBob\s+SquarePants\b", "SpongeBob", positive_prompt, flags=re.IGNORECASE)
+    text = _CONFLICTING_MASK_RE.sub("", text)
+    text = re.sub(r"\s{2,}", " ", text).strip(" ,;")
+    low = text.lower()
+
+    wearer = intent.costume_wearer_label
+    costume_label = ""
+    costume_desc = ""
+    for label, traits in intent.concept_hints:
+        if label != wearer:
+            costume_label = label
+            costume_desc = _COSTUME_SOURCE_OPEN_FACE_TRAITS.get(label, traits)
+            break
+
+    # When both wearer and iconic costume are known, enforce the empirically proven diffusion order:
+    # 1) Full costume covering torso, arms, gloves, legs, and boots FIRST (overrides default-outfit prior),
+    # 2) Wearer's unmasked face emerging from the open hood/collar SECOND (prevents human replacement),
+    # 3) LLM's requested scene/setting/lighting intact right after.
+    if wearer and wearer in _WEARER_REQUIRED_VISUAL_CUES and costume_desc:
+        wearer_face = _WEARER_REQUIRED_VISUAL_CUES[wearer][1]
+        has_costume_first = (
+            "entire torso, arms, and legs are fully covered" in low
+            or "entire rectangular torso, arms, and legs are fully covered" in low
+        )
+        if not has_costume_first:
+            # Keep setting/action/lighting sentences from the LLM while removing contradictory subject boilerplate
+            sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+            scene_tail = " ".join(sentences[1:]) if len(sentences) > 1 else text
+            shape_adj = "rectangular " if wearer == "SpongeBob" else ""
+            anchor = (
+                f"Full-body shot of {wearer} dressed completely in a tight {costume_label} superhero "
+                f"costume. Entire {shape_adj}torso, arms, and legs are fully covered in {costume_desc}. "
+                f"Only {wearer_face} is visible emerging from the open costume hood."
+            )
+            return f"{anchor} {scene_tail}".strip()
+        return text
+
+    if wearer and wearer in _WEARER_REQUIRED_VISUAL_CUES:
+        phys_cues, visual_desc = _WEARER_REQUIRED_VISUAL_CUES[wearer]
+        phys_hits = sum(1 for cue in phys_cues if cue in low)
+        face_visible = any(cue in low for cue in _WEARER_FACE_VISIBLE_CUES)
+        if phys_hits < 2 or not face_visible:
+            text = f"Full-body view showing {visual_desc} clearly visible; {text}"
+            low = text.lower()
+
+    garment_hits = sum(1 for cue in COSTUME_BODY_PART_CUES if cue in low)
+    if garment_hits < 3 and costume_desc:
+        text = (
+            f"{text.rstrip('.')}. Entire torso, arms, and legs are fully covered in "
+            f"{costume_desc}."
+        )
+    return text
 
 
 class PromptIntentSpec(BaseModel):
@@ -838,6 +973,7 @@ class PromptIntentSpec(BaseModel):
     concept_hints: list[tuple[str, str]] = Field(default_factory=list)
     wants_nude_or_undress: bool = False
     is_costume_swap: bool = False
+    costume_wearer_label: str = ""
     has_mask: bool = False
 
 
@@ -900,6 +1036,38 @@ def looks_like_english_only(text: str) -> bool:
     es_hits = sum(1 for t in tokens if t in SPANISH_DETECTION_MARKERS)
     en_hits = sum(1 for t in tokens if t in ENGLISH_ONLY_MARKERS)
     return en_hits >= 2 and es_hits == 0
+
+
+_ENGLISH_REPLY_MARKERS: frozenset[str] = frozenset(
+    {
+        "the", "your", "prompt", "revised", "added", "removed", "ensuring", "features", "now",
+        "with", "within", "without", "while", "against", "this", "that", "from", "all", "and",
+        "image", "fully", "rendered", "explicitly", "naming", "preserving", "setting", "shadows",
+        "profile", "deviations", "hallucinations", "elements", "natural", "realistic", "scene",
+        "generated", "generating", "created", "creating", "here", "ready", "wearing", "dressed",
+    }
+)
+_SPANISH_REPLY_MARKERS: frozenset[str] = frozenset(
+    {
+        "el", "la", "los", "las", "un", "una", "unos", "unas", "con", "sin", "para", "por", "del",
+        "de", "en", "que", "su", "sus", "al", "se", "como", "sobre", "bajo", "imagen", "video",
+        "escena", "traje", "perfil", "genero", "generando", "generaré", "creo", "creando",
+        "edito", "editando", "listo", "lista", "personaje", "estilo", "fondo", "urbano",
+    }
+)
+
+
+def looks_predominantly_english(text: str) -> bool:
+    """Detect English assistant replies even if they embed a Spanish profile name with accents."""
+    low = (text or "").lower()
+    if not low.strip():
+        return False
+    tokens = WORD_TOKEN_RE.findall(low)
+    if len(tokens) < 3:
+        return False
+    en_hits = sum(1 for t in tokens if t in _ENGLISH_REPLY_MARKERS)
+    es_hits = sum(1 for t in tokens if t in _SPANISH_REPLY_MARKERS)
+    return en_hits >= 3 and en_hits > es_hits * 2
 
 
 def sanitize_spanish_proofread(original: str, candidate: str) -> str | None:
@@ -1081,6 +1249,7 @@ def analyze_prompt_intent(
         and any(k in low for k in ("traje", "disfraz", "armadura", "superhéroe", "superheroe", "suit", "costume"))
     )
     concept_hints: list[tuple[str, str]] = []
+    costume_wearer_label = ""
     if is_costume_swap and raw_concept_hints:
         # Strip default clothing from the wearer (character named before the costume cue) so
         # canonical default-outfit words never fight the requested costume swap in diffusion.
@@ -1093,10 +1262,17 @@ def analyze_prompt_intent(
                 (first_swap_pos >= 0 and earliest >= 0 and earliest < first_swap_pos)
                 or (first_swap_pos < 0 and idx_h == 0)
             )
-            if is_wearer and label in _WEARER_BODY_ONLY_TRAITS:
-                concept_hints.append((label, _WEARER_BODY_ONLY_TRAITS[label]))
+            if is_wearer:
+                if not costume_wearer_label:
+                    costume_wearer_label = label
+                if label in _WEARER_BODY_ONLY_TRAITS:
+                    concept_hints.append((label, _WEARER_BODY_ONLY_TRAITS[label]))
+                else:
+                    concept_hints.append((label, traits))
             else:
-                concept_hints.append((label, traits))
+                concept_hints.append(
+                    (label, _COSTUME_SOURCE_OPEN_FACE_TRAITS.get(label, traits))
+                )
     else:
         concept_hints = raw_concept_hints
 
@@ -1120,6 +1296,7 @@ def analyze_prompt_intent(
         concept_hints=concept_hints,
         wants_nude_or_undress=wants_nude,
         is_costume_swap=is_costume_swap,
+        costume_wearer_label=costume_wearer_label,
         has_mask=has_mask,
     )
 
@@ -1241,16 +1418,6 @@ def audit_prompt_hallucinations(
             "User requested a concrete room/environment, but `positive_prompt` replaced it with a "
             "blank white studio background. Depict the exact real setting the user requested."
         )
-
-    # 7. Costume swap / mashup requires concrete body-part suit mapping (prevents default-outfit prior collapse)
-    if mode == "t2i" and intent.is_costume_swap:
-        garment_hits = sum(1 for cue in COSTUME_BODY_PART_CUES if cue in pos_low)
-        if garment_hits < 3:
-            issues.append(
-                "User requested a costume swap/mashup, but `positive_prompt` barely describes the suit. "
-                "Explicitly map the new costume across torso/chest (colors + emblem), arms/gloves, "
-                "legs/boots, and hood/mask so the diffusion model replaces the character's default clothes."
-            )
 
     return issues
 
