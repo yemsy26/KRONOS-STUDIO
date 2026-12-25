@@ -323,3 +323,39 @@ export interface GenerationParamsOverride {
   aspect_ratio?: VideoAspectKind;
   use_fast_lora?: boolean;
 }
+
+export interface SeriesEntityRecord {
+  id: string;
+  name: string;
+  slug: string;
+  kind: "character" | "set";
+  visual_prompt_en: string;
+  reference_image_path: string;
+  presenter_loop_path: string;
+  voice_speaker_id: string;
+  voice_description: string;
+  gender: "female" | "male" | "neutral";
+  chat_id: string | null;
+  created_at: string;
+  updated_at: string;
+  image_url: string | null;
+  has_presenter_loop: boolean;
+}
+
+export interface SeriesEpisodeRecord {
+  id: string;
+  series_slug: string;
+  series_title: string;
+  episode_number: number;
+  episode_title: string;
+  topic_summary_es: string;
+  covered_points: string[];
+  presenter_slug: string;
+  set_slug: string;
+  visual_style_en: string;
+  aspect_ratio: "16:9" | "9:16";
+  format_kind: string;
+  generation_id: string;
+  chat_id: string | null;
+  created_at: string;
+}

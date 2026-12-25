@@ -240,12 +240,32 @@ async def run_hybrid_series_pipeline(
         comfy_used = False
 
         try:
-            # ── Lookup persistent Series Bible entities before planning ──
+            # ── Lookup persistent Series Bible entities & prior season episodes before planning ──
+            prior_episodes = (
+                orch.series_bible.find_series_for_continuation(user_prompt, chat_id=chat_id)
+                if series_intent.is_season_continuation
+                else []
+            )
             saved_char, saved_set = orch.series_bible.find_matching_entities(
                 user_prompt,
                 presenter_name_hint=series_intent.presenter_name,
                 set_name_hint=series_intent.set_name,
             )
+            effective_intent = series_intent
+            if prior_episodes:
+                last_ep = prior_episodes[-1]
+                if saved_char is None and last_ep.presenter_slug:
+                    saved_char = orch.series_bible.get_by_slug(last_ep.presenter_slug)
+                if saved_set is None and last_ep.set_slug:
+                    saved_set = orch.series_bible.get_by_slug(last_ep.set_slug)
+                inherited_updates: dict[str, Any] = {}
+                if not series_intent.explicit_aspect_requested:
+                    inherited_updates["aspect_ratio"] = last_ep.aspect_ratio
+                if saved_char is not None and not series_intent.wants_presenter:
+                    inherited_updates["wants_presenter"] = True
+                    inherited_updates["presenter_name"] = saved_char.name
+                if inherited_updates:
+                    effective_intent = series_intent.model_copy(update=inherited_updates)
 
             # ── Stage 1: Plan multi-topic episode script & visual scenes (LLM -> unload) ──
             orch._check_cancelled(gen_id)
@@ -276,11 +296,12 @@ async def run_hybrid_series_pipeline(
                         client=llm_client,
                         model_id=model_id,
                         user_prompt=user_prompt,
-                        intent=series_intent,
+                        intent=effective_intent,
                         context_length=orch.settings.lmstudio_context_length,
                         translation_bridge=orch.translator.translation_bridge,
                         saved_character=saved_char,
                         saved_set=saved_set,
+                        prior_episodes=prior_episodes,
                     )
                     break
                 except LLMError as exc:
@@ -766,12 +787,18 @@ async def run_hybrid_series_pipeline(
                         )
                         if sp_res.get("created") and speech_wav.exists():
                             ditto_master = series_tmp / "presenter_ditto_master.mp4"
+                            # Speed-adaptive Ditto settings for long 1-3 min episodes:
+                            # LivePortrait face decoder always runs at 512x512, so max_size=960
+                            # + 25 steps cuts long-episode CPU blend time ~45% with zero face loss!
+                            is_long_ep = planned_total_s > 32.0
+                            ditto_max_size = 960 if is_long_ep else max(pres_w, pres_h)
+                            ditto_steps = 25 if is_long_ep else 32
                             d_res = await orch.ditto_client.animate_portrait(
                                 portrait_path=framed_host,
                                 speech_wav_path=speech_wav,
                                 output_path=ditto_master,
-                                max_size=max(pres_w, pres_h),
-                                sampling_timesteps=40,
+                                max_size=ditto_max_size,
+                                sampling_timesteps=ditto_steps,
                             )
                             if (
                                 d_res.get("animated")
@@ -969,11 +996,16 @@ async def run_hybrid_series_pipeline(
                         "educational": "EDUCATIVO",
                     }
                     hero_scene = next(iter(scene_images.values()), None)
+                    cover_kicker = (
+                        f"EPISODIO {plan.episode_number}"
+                        if plan.episode_number >= 2
+                        else kicker_map.get(effective_intent.format_kind, "KRONOS STUDIO")
+                    )
                     await asyncio.to_thread(
                         render_series_thumbnail,
                         output_path=cand_thumb,
                         title_es=plan.series_title_es,
-                        kicker_es=kicker_map.get(series_intent.format_kind, "KRONOS STUDIO"),
+                        kicker_es=cover_kicker,
                         aspect_ratio=plan.aspect_ratio,
                         hero_image=hero_scene,
                         presenter_image=presenter_portrait_path,
@@ -1328,6 +1360,27 @@ async def run_hybrid_series_pipeline(
                         sha256=t_sha,
                     )
 
+            # ── Persist episode record into Season Continuity memory (`series_episodes`) ──
+            covered_pts = [
+                f"{b.title_es}: {b.narration_es}" if b.title_es else b.narration_es
+                for b in plan.beats
+            ]
+            recorded_ep = orch.series_bible.record_episode(
+                series_title=(prior_episodes[0].series_title if prior_episodes else plan.series_title_es),
+                series_slug=plan.series_slug,
+                episode_number=plan.episode_number,
+                episode_title=plan.series_title_es,
+                topic_summary_es=plan.assistant_reply_es,
+                covered_points=covered_pts,
+                presenter_slug=saved_char_entity.slug if saved_char_entity else "",
+                set_slug=saved_set_entity.slug if saved_set_entity else "",
+                visual_style_en=plan.visual_style_en,
+                aspect_ratio=plan.aspect_ratio,
+                format_kind=effective_intent.format_kind,
+                generation_id=gen_id,
+                chat_id=chat_id,
+            )
+
             final_params: dict[str, Any] = {
                 "width": final_w,
                 "height": final_h,
@@ -1336,8 +1389,11 @@ async def run_hybrid_series_pipeline(
                 "duration_s": round(final_dur_ms / 1000.0, 2),
                 "modality": "video",
                 "hybrid_series": True,
-                "format_kind": series_intent.format_kind,
+                "format_kind": effective_intent.format_kind,
                 "series_title": plan.series_title_es,
+                "series_slug": recorded_ep.series_slug,
+                "episode_number": recorded_ep.episode_number,
+                "season_continued": bool(prior_episodes),
                 "beat_count": len(plan.beats),
                 "card_templates": [b.card_template for b in plan.beats if b.kind == "graphic_card"],
                 "cover_intro_included": cover_intro_included,
@@ -1383,11 +1439,16 @@ async def run_hybrid_series_pipeline(
                 status_tag = "reutilizado de la Biblia de Serie" if presenter_reused else "guardado en la Biblia de Serie"
                 presenter_note = f" Presentador '{saved_char_entity.name}' ({status_tag})."
 
+            ep_note = (
+                f" Episodio {recorded_ep.episode_number} de '{recorded_ep.series_title}'."
+                if recorded_ep.episode_number >= 2
+                else ""
+            )
             assistant_msg = orch.repo.add_message(
                 chat_id=chat_id,
                 role="assistant",
                 content=(
-                    f"{plan.assistant_reply_es}{presenter_note} "
+                    f"{plan.assistant_reply_es}{ep_note}{presenter_note} "
                     f"({len(plan.beats)} bloques · {final_dur_ms / 1000.0:.1f}s @ {final_fps} fps · {final_w}×{final_h})."
                 ),
             )

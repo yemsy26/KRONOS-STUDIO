@@ -6,6 +6,7 @@ from backend.db.series_bible import (
     EntityKind,
     SeriesBibleStore,
     SeriesEntity,
+    SeriesEpisode,
     detect_explicit_save_entity_command,
     slugify_entity_name,
 )
@@ -17,6 +18,7 @@ __all__ = [
     "KronosRepository",
     "SeriesBibleStore",
     "SeriesEntity",
+    "SeriesEpisode",
     "detect_explicit_save_entity_command",
     "slugify_entity_name",
     "utc_now_iso",

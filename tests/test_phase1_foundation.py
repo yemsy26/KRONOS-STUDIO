@@ -70,6 +70,7 @@ def test_database_wal_mode_and_idempotent_init(tmp_path: Path) -> None:
         "messages",
         "schema_migrations",
         "series_entities",
+        "series_episodes",
     ]
     assert info_second == info_first
 

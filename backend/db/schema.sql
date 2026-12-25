@@ -117,3 +117,27 @@ CREATE TABLE IF NOT EXISTS series_entities (
 
 CREATE INDEX IF NOT EXISTS idx_series_entities_kind
     ON series_entities (kind, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS series_episodes (
+    id TEXT PRIMARY KEY,
+    series_slug TEXT NOT NULL,
+    series_title TEXT NOT NULL,
+    episode_number INTEGER NOT NULL DEFAULT 1,
+    episode_title TEXT NOT NULL DEFAULT '',
+    topic_summary_es TEXT NOT NULL DEFAULT '',
+    covered_points_json TEXT NOT NULL DEFAULT '[]',
+    presenter_slug TEXT NOT NULL DEFAULT '',
+    set_slug TEXT NOT NULL DEFAULT '',
+    visual_style_en TEXT NOT NULL DEFAULT '',
+    aspect_ratio TEXT NOT NULL DEFAULT '16:9',
+    format_kind TEXT NOT NULL DEFAULT 'educational',
+    generation_id TEXT NOT NULL DEFAULT '',
+    chat_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_series_episodes_slug
+    ON series_episodes (series_slug, episode_number DESC);
+
+CREATE INDEX IF NOT EXISTS idx_series_episodes_chat
+    ON series_episodes (chat_id, created_at DESC);

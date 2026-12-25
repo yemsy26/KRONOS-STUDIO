@@ -4,6 +4,7 @@ import { api } from "./api";
 import { Composer } from "./components/Composer";
 import { MaskEditorModal } from "./components/MaskEditorModal";
 import { MessageThread } from "./components/MessageThread";
+import { SeriesBibleDrawer } from "./components/SeriesBibleDrawer";
 import { Sidebar } from "./components/Sidebar";
 import { StudioHeader } from "./components/StudioHeader";
 import type {
@@ -134,6 +135,7 @@ export function App() {
     sdxl_dmd2_available: false,
   });
   const [detailerCaps, setDetailerCaps] = useState<DetailerCapabilities | null>(null);
+  const [showSeriesBible, setShowSeriesBible] = useState(false);
 
   // Composer state synced to active chat + persisted studio preferences
   const [provider, setProvider] = useState<BrainProvider>("ollama");
@@ -754,6 +756,7 @@ export function App() {
             await refreshSystem();
             showNotice("info", "Estado de motores y modelos actualizado.");
           }}
+          onOpenSeriesBible={() => setShowSeriesBible(true)}
         />
 
         {notice && (
@@ -894,6 +897,13 @@ export function App() {
             imageUrl={attachedAsset.url}
             onCancel={() => setShowMaskEditor(false)}
             onApplyMask={(maskFile) => void handleMaskApply(maskFile)}
+          />
+        )}
+
+        {showSeriesBible && (
+          <SeriesBibleDrawer
+            onClose={() => setShowSeriesBible(false)}
+            onInsertPrompt={(snippet) => setPrompt(snippet)}
           />
         )}
 

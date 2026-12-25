@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from backend.db.series_bible import SeriesEntity, slugify_entity_name
+from backend.db.series_bible import SeriesEntity, SeriesEpisode, slugify_entity_name
 from backend.image_engine.motion_graphics import CardTemplate
 from backend.llm.agent_guard import (
     STATIC_IMAGE_INTENT_CUES,
@@ -281,6 +281,32 @@ _HORIZONTAL_CUES: tuple[str, ...] = (
     "presentacion",
 )
 
+_SEASON_CONTINUATION_CUES: tuple[str, ...] = (
+    "siguiente episodio",
+    "próximo episodio",
+    "proximo episodio",
+    "siguiente capítulo",
+    "siguiente capitulo",
+    "próximo capítulo",
+    "proximo capitulo",
+    "continúa la serie",
+    "continua la serie",
+    "continuar la serie",
+    "sigue la serie",
+    "seguir la serie",
+    "segundo episodio",
+    "tercer episodio",
+    "cuarto episodio",
+    "segunda parte",
+    "tercera parte",
+    "de esta serie",
+    "de la serie",
+)
+
+_EPISODE_NUM_RE = re.compile(
+    r"\b(?:episodio|cap[ií]tulo|parte)\s+(\d{1,2})\b",
+    re.IGNORECASE,
+)
 _MINUTES_RE = re.compile(r"\b(?:(\d+(?:[.,]\d+)?)|un|uno|una|medio)\s*(?:minutos?|mins?\.?)\b", re.IGNORECASE)
 _SECONDS_RE = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*(?:segundos?|segs?\.?|seconds?|secs?\.?|s)\b", re.IGNORECASE)
 _COUNT_ITEMS_RE = re.compile(
@@ -307,6 +333,9 @@ class SeriesDirectorIntent(BaseModel):
     wants_sfx: bool = True
     wants_thumbnail: bool = True
     wants_cover_intro: bool = True
+    is_season_continuation: bool = False
+    requested_episode_number: int | None = None
+    explicit_aspect_requested: bool = False
     reason: str = ""
 
 
@@ -329,6 +358,8 @@ class SeriesPlan(BaseModel):
     """Complete episode blueprint: Spanish narration/cards + coherent English visual prompts."""
 
     series_title_es: str = Field(min_length=2)
+    series_slug: str = ""
+    episode_number: int = 1
     visual_style_en: str = "clean cinematic 35mm documentary photography, crisp lighting, rich colors"
     narrator_gender: Literal["female", "male", "neutral"] = "neutral"
     wants_presenter: bool = False
@@ -388,8 +419,18 @@ def detect_series_or_educational_request(
     if has_input_media and not wants_presenter:
         return SeriesDirectorIntent()
 
-    # Require explicit educational/tutorial/series/multi-topic cue (or saved presenter explaining a topic)
+    # Detect explicit season / episode continuation ("haz el episodio 2", "continúa la serie")
+    m_ep_num = _EPISODE_NUM_RE.search(low)
+    req_ep_num = int(m_ep_num.group(1)) if m_ep_num else None
+    is_season_continuation = (
+        any(cue in low for cue in _SEASON_CONTINUATION_CUES)
+        or (req_ep_num is not None and req_ep_num >= 2)
+    )
+
+    # Require explicit educational/tutorial/series/multi-topic cue (or season continuation / saved presenter)
     matched_cue = next((cue for cue in _SERIES_STRONG_CUES if cue in low), None)
+    if not matched_cue and is_season_continuation:
+        matched_cue = "season_continuation"
     if (
         not matched_cue
         and wants_presenter
@@ -429,6 +470,7 @@ def detect_series_or_educational_request(
     # Aspect ratio (social vertical vs YouTube/tutorial horizontal)
     wants_vertical = any(k in low for k in _VERTICAL_CUES) and "youtube" not in low.replace("youtube shorts", "")
     wants_horizontal = any(k in low for k in _HORIZONTAL_CUES)
+    explicit_aspect_requested = bool(wants_vertical or wants_horizontal)
     if wants_vertical and not (wants_horizontal and "shorts" not in low):
         aspect: Literal["16:9", "9:16"] = "9:16"
     else:
@@ -495,8 +537,12 @@ def detect_series_or_educational_request(
         wants_sfx=not wants_no_sfx,
         wants_thumbnail=True,
         wants_cover_intro=not wants_no_cover_intro,
+        is_season_continuation=is_season_continuation,
+        requested_episode_number=req_ep_num,
+        explicit_aspect_requested=explicit_aspect_requested,
         reason=(
-            f"Auto Híbrido ({fmt} · {beat_count} bloques · {aspect}{presenter_tag} · Audio-First)"
+            f"Auto Híbrido ({fmt} · {beat_count} bloques · {aspect}{presenter_tag}"
+            f"{' · Continuación de serie' if is_season_continuation else ''} · Audio-First)"
         ),
     )
 
@@ -580,6 +626,7 @@ async def plan_series_episode(
     translation_bridge: LocalTranslationBridge | None = None,
     saved_character: SeriesEntity | None = None,
     saved_set: SeriesEntity | None = None,
+    prior_episodes: list[SeriesEpisode] | None = None,
 ) -> SeriesPlan:
     """Use the local LLM to plan a cohesive Audio-First multi-topic episode blueprint."""
     n = max(3, min(12, int(intent.beat_count)))
@@ -596,6 +643,34 @@ async def plan_series_episode(
         or ("Presentador" if wants_presenter else "")
     )
     effective_set_name = (saved_set.name if saved_set is not None else "") or intent.set_name
+
+    # Build season continuity context when continuing a multi-episode series
+    prior_list = list(prior_episodes or [])
+    episode_number = 1
+    inherited_series_slug = ""
+    inherited_style_en = ""
+    continuity_guidance = ""
+    if prior_list:
+        max_prev = max(ep.episode_number for ep in prior_list)
+        episode_number = (
+            intent.requested_episode_number
+            if (intent.requested_episode_number is not None and intent.requested_episode_number > max_prev)
+            else (max_prev + 1)
+        )
+        inherited_series_slug = prior_list[0].series_slug
+        inherited_style_en = prior_list[-1].visual_style_en
+        prev_lines = []
+        for ep in prior_list[-4:]:
+            pts_txt = "; ".join(ep.covered_points[:6]) or ep.topic_summary_es
+            prev_lines.append(f"  - Ep {ep.episode_number} ({ep.episode_title or ep.series_title}): {pts_txt}")
+        continuity_guidance = (
+            f"SEASON CONTINUITY ACTIVE — THIS IS EPISODE {episode_number} OF SERIES '{prior_list[0].series_title}':\n"
+            f"Previously covered episodes (DO NOT REPEAT these points):\n"
+            + "\n".join(prev_lines)
+            + f"\nAdvance the series logically with fresh concepts, deeper steps, or the next chapter. "
+            f"Open Beat 1 with a brief natural Spanish continuation hook referencing Episode {episode_number} "
+            "without rehashing old explanations. Keep the SAME visual style and tone as prior episodes.\n"
+        )
 
     card_guidance = (
         "Use `kind: \"graphic_card\"` for 1-2 structured beats (such as a clean title/overview card "
@@ -639,6 +714,7 @@ async def plan_series_episode(
         "You are the Executive Showrunner & Educational Video Director inside KRONOS STUDIO.\n"
         f"Plan a cohesive {n}-beat {intent.format_kind} video episode (~{int(intent.target_duration_s)}s, "
         f"aspect {intent.aspect_ratio}) matching EVERY topic, step, or scenario the user asked for.\n"
+        f"{continuity_guidance}"
         f"{card_guidance}\n"
         f"{presenter_guidance}\n"
         f"{hero_guidance}\n\n"
@@ -717,8 +793,11 @@ async def plan_series_episode(
         raw_obj = None
 
     beats_out: list[SeriesBeat] = []
-    style_en = "clean cinematic 35mm documentary photography, crisp lighting, rich natural colors, shallow depth of field"
-    series_title = "Episodio KRONOS"
+    style_en = (
+        inherited_style_en
+        or "clean cinematic 35mm documentary photography, crisp lighting, rich natural colors, shallow depth of field"
+    )
+    series_title = prior_list[0].series_title if prior_list else "Episodio KRONOS"
     presenter_prompt_en = saved_character.visual_prompt_en if saved_character is not None else ""
     set_prompt_en = saved_set.visual_prompt_en if saved_set is not None else ""
     music_en = (
@@ -1030,6 +1109,8 @@ async def plan_series_episode(
 
     return SeriesPlan(
         series_title_es=series_title,
+        series_slug=inherited_series_slug or slugify_entity_name(series_title),
+        episode_number=episode_number,
         visual_style_en=style_en,
         narrator_gender=narrator_gender,
         wants_presenter=wants_presenter,

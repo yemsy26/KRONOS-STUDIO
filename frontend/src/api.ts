@@ -14,6 +14,8 @@ import type {
   ModelsResponse,
   QualityPreset,
   QualityPresetId,
+  SeriesEntityRecord,
+  SeriesEpisodeRecord,
   SystemStatus,
   TelemetryPayload,
   VideoEngineId,
@@ -196,6 +198,26 @@ export const api = {
     }>(`/api/chats/${chatId}/videos/${assetId}/stitch`, {
       method: "POST",
     }),
+
+  listSeriesEntities: async (): Promise<SeriesEntityRecord[]> => {
+    const data = await requestJson<{ entities: SeriesEntityRecord[] }>("/api/series/entities");
+    return data.entities;
+  },
+  deleteSeriesEntity: (slug: string) =>
+    requestJson<{ deleted: boolean; slug: string }>(
+      `/api/series/entities/${encodeURIComponent(slug)}`,
+      { method: "DELETE" },
+    ),
+  listSeriesEpisodes: async (seriesSlug?: string): Promise<SeriesEpisodeRecord[]> => {
+    const q = seriesSlug ? `?series_slug=${encodeURIComponent(seriesSlug)}` : "";
+    const data = await requestJson<{ episodes: SeriesEpisodeRecord[] }>(`/api/series/episodes${q}`);
+    return data.episodes;
+  },
+  deleteSeriesEpisodes: (seriesSlug: string) =>
+    requestJson<{ deleted: boolean; series_slug: string; removed_count: number }>(
+      `/api/series/episodes/${encodeURIComponent(seriesSlug)}`,
+      { method: "DELETE" },
+    ),
 };
 
 export function formatDuration(ms: number | null | undefined): string {

@@ -1,4 +1,4 @@
-import { Check, Cpu, HardDrive, Pencil, RefreshCw, Trash, X } from "lucide-react";
+import { BookOpen, Check, Cpu, HardDrive, Pencil, RefreshCw, Trash, X } from "lucide-react";
 import { useState } from "react";
 import type { ChatSummary, SystemStatus, TelemetryPayload } from "../types";
 
@@ -11,6 +11,7 @@ interface StudioHeaderProps {
   onRenameChat: (chatId: string, title: string) => Promise<void>;
   onFreeVram: () => Promise<void>;
   onRefreshStatus: () => Promise<void>;
+  onOpenSeriesBible: () => void;
 }
 
 export function StudioHeader({
@@ -22,6 +23,7 @@ export function StudioHeader({
   onRenameChat,
   onFreeVram,
   onRefreshStatus,
+  onOpenSeriesBible,
 }: StudioHeaderProps) {
   const [editingTitle, setEditingTitle] = useState(false);
   const [draft, setDraft] = useState("");
@@ -170,6 +172,15 @@ export function StudioHeader({
 
         {/* Controls */}
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onOpenSeriesBible}
+            className="flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-800/70 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition hover:border-amber-500/50 hover:bg-amber-500/10 hover:text-amber-200"
+            title="Ver personajes, escenarios y temporadas guardadas en la Biblia de Serie"
+          >
+            <BookOpen className="h-3.5 w-3.5 text-amber-400" />
+            Biblia
+          </button>
           <button
             type="button"
             disabled={isGenerating || isFreeingVram}

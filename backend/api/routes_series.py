@@ -54,3 +54,25 @@ async def delete_series_entity(slug: str, container: ContainerDep) -> dict[str, 
     if not deleted:
         raise HTTPException(status_code=404, detail="Entidad no encontrada en la Biblia de Serie.")
     return {"deleted": True, "slug": slug}
+
+
+@router.get("/episodes")
+async def list_series_episodes(
+    container: ContainerDep,
+    series_slug: Annotated[str | None, Query()] = None,
+) -> dict[str, Any]:
+    """List persisted season/series episodes for multi-episode continuity."""
+    items = container.series_bible.list_episodes(series_slug=series_slug)
+    return {
+        "episodes": [ep.model_dump() for ep in items],
+        "count": len(items),
+    }
+
+
+@router.delete("/episodes/{series_slug}")
+async def delete_series_episodes(series_slug: str, container: ContainerDep) -> dict[str, Any]:
+    """Clear episode history for a given series slug."""
+    removed = container.series_bible.delete_series_episodes(series_slug)
+    if removed == 0:
+        raise HTTPException(status_code=404, detail="Serie no encontrada en el historial de episodios.")
+    return {"deleted": True, "series_slug": series_slug, "removed_count": removed}
