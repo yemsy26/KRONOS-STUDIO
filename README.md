@@ -220,6 +220,21 @@ KRONOS STUDIO/
 
 ---
 
+## Verificador de primer arranque y respaldo portable (Comunidad)
+
+Antes de generar por primera vez en una PC nueva, ejecuta el verificador local:
+
+```bash
+python scripts/verificar_entorno.py
+```
+
+Comprueba automáticamente **Python 3.12+**, **FFmpeg**, **GPU NVIDIA / VRAM**, **RAM**, **Ollama / LM Studio**, **ComfyUI**, modelos de imagen/video, **F5-TTS / Qwen3-TTS**, **Ditto 3D** y la compilación web (`GET /api/system/doctor` expone el mismo diagnóstico por API).
+
+- **Identidad original por instalación:** cada instalación genera y guarda su propia **Biblia de Serie** local (`Personajes`, `Voces` grabadas o clonadas, y `Temporadas`).
+- **Respaldo portable (`.zip`):** desde el panel **Biblia de Serie** puedes exportar (`GET /api/series/bible/export`) o importar (`POST /api/series/bible/import`) tu elenco completo, avatares, voces e historial de episodios en un solo archivo `.zip`.
+
+---
+
 ## Pruebas y calidad de código
 
 ```bash

@@ -1,5 +1,6 @@
 import {
   BookOpen,
+  Download,
   Film,
   Image as ImageIcon,
   Loader2,
@@ -70,6 +71,7 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
+  const bibleImportInputRef = useRef<HTMLInputElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -363,6 +365,26 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
     }
   };
 
+  const handleImportBibleZip = async (file: File) => {
+    setBusyKey("bible:import");
+    setNotice(null);
+    try {
+      const res = await api.importSeriesBible(file);
+      await loadAll();
+      setNotice({
+        kind: "ok",
+        text: `Biblia importada: ${res.imported_entities} personajes, ${res.imported_voices} voces, ${res.imported_episodes} episodios.`,
+      });
+    } catch (err) {
+      setNotice({
+        kind: "err",
+        text: err instanceof Error ? err.message : "No se pudo importar la Biblia (.zip).",
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleDeleteSeason = async (seriesSlug: string) => {
     setBusyKey(`ep:${seriesSlug}`);
     try {
@@ -406,14 +428,44 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
             <BookOpen className="h-4 w-4 text-amber-400" />
             <h2 className="text-sm font-semibold text-slate-100">Biblia de Serie</h2>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
-            aria-label="Cerrar Biblia de Serie"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-1">
+            <a
+              href="/api/series/bible/export"
+              download="kronos_biblia_backup.zip"
+              className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-amber-300"
+              title="Exportar copia de seguridad de tu Biblia (.zip)"
+            >
+              <Download className="h-3.5 w-3.5" />
+            </a>
+            <button
+              type="button"
+              disabled={busyKey === "bible:import"}
+              onClick={() => bibleImportInputRef.current?.click()}
+              className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-emerald-300 disabled:opacity-40"
+              title="Importar Biblia desde archivo .zip"
+            >
+              <Upload className="h-3.5 w-3.5" />
+            </button>
+            <input
+              ref={bibleImportInputRef}
+              type="file"
+              accept=".zip,application/zip"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void handleImportBibleZip(file);
+                e.target.value = "";
+              }}
+            />
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+              aria-label="Cerrar Biblia de Serie"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Compact 3-tab navigation */}
@@ -865,14 +917,18 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                     type="button"
                     onClick={() => {
                       onInsertPrompt(
-                        `Haz el episodio ${s.nextNumber} de la serie ${s.title} explicando `,
+                        s.latest.format_kind === "chat_story"
+                          ? `Haz la parte ${s.nextNumber} de la historia de chat ${s.title} donde `
+                          : `Haz el episodio ${s.nextNumber} de la serie ${s.title} explicando `,
                       );
                       onClose();
                     }}
                     className="mt-2.5 inline-flex items-center gap-1.5 rounded-md border border-fuchsia-500/35 bg-fuchsia-500/10 px-2.5 py-1 text-[11px] font-medium text-fuchsia-200 transition hover:bg-fuchsia-500/20"
                   >
                     <Film className="h-3 w-3" />
-                    Preparar Episodio {s.nextNumber}
+                    {s.latest.format_kind === "chat_story"
+                      ? `Preparar Parte ${s.nextNumber}`
+                      : `Preparar Episodio ${s.nextNumber}`}
                   </button>
                 </div>
               ))}

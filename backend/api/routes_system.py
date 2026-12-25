@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 
 from backend.api.deps import ContainerDep
+from backend.core.env_doctor import run_environment_doctor
 from backend.core.profiles import list_profiles, list_quality_presets, list_video_presets
 from backend.llm import LLMError
 
@@ -247,3 +248,9 @@ async def free_all_vram(container: ContainerDep) -> dict[str, Any]:
     async with container.vram.gpu_lock:
         result = await container.vram.release_all()
     return result
+
+
+@router.get("/doctor")
+async def get_environment_doctor(container: ContainerDep) -> dict[str, Any]:
+    """Community first-run diagnostic checking GPU/RAM, FFmpeg, LLM brains, ComfyUI, TTS, and Ditto."""
+    return await asyncio.to_thread(run_environment_doctor, container.settings, check_services=True)

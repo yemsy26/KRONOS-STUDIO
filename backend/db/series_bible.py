@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import tempfile
 import unicodedata
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any, Literal
 
@@ -721,3 +723,171 @@ class SeriesBibleStore:
             return by_slug or voices[0]
 
         return None
+
+    # ── Portable Community Backup / Restore (.zip) ──
+
+    def export_bible_zip(self, dest_zip: Path) -> dict[str, int]:
+        """Bundle all characters, sets, named voices, season episodes, and asset files into a portable `.zip`."""
+        entities = self.list_entities()
+        voices = self.list_voices()
+        episodes = self.list_episodes()
+        dest = Path(dest_zip)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+
+        manifest: dict[str, Any] = {
+            "schema_version": 1,
+            "exported_at": utc_now_iso(),
+            "entities": [e.model_dump() for e in entities],
+            "voices": [v.model_dump() for v in voices],
+            "episodes": [ep.model_dump() for ep in episodes],
+        }
+        added_files: set[str] = set()
+        with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("bible_manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+            for ent in entities:
+                for rel_field in (ent.reference_image_path, ent.presenter_loop_path):
+                    if not rel_field:
+                        continue
+                    p = self.resolve_path(rel_field)
+                    arc = f"files/{Path(rel_field).as_posix().lstrip('/')}"
+                    if p is not None and p.exists() and arc not in added_files:
+                        zf.write(p, arcname=arc)
+                        added_files.add(arc)
+            for v in voices:
+                if not v.wav_path:
+                    continue
+                p = self.resolve_path(v.wav_path)
+                arc = f"files/{Path(v.wav_path).as_posix().lstrip('/')}"
+                if p is not None and p.exists() and arc not in added_files:
+                    zf.write(p, arcname=arc)
+                    added_files.add(arc)
+
+        return {
+            "entities": len(entities),
+            "voices": len(voices),
+            "episodes": len(episodes),
+            "files": len(added_files),
+        }
+
+    def import_bible_zip(self, src_zip: Path) -> dict[str, int]:
+        """Safely import a portable `.zip` Bible bundle (merges voices, characters/sets, and seasons)."""
+        src = Path(src_zip)
+        if not src.exists() or not zipfile.is_zipfile(src):
+            raise ValueError("El archivo no es un respaldo .zip válido de KRONOS STUDIO.")
+
+        with zipfile.ZipFile(src, "r") as zf:
+            names = set(zf.namelist())
+            if "bible_manifest.json" not in names:
+                raise ValueError("El archivo .zip no contiene bible_manifest.json.")
+            try:
+                manifest = json.loads(zf.read("bible_manifest.json").decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ValueError("Manifiesto bible_manifest.json inválido.") from exc
+            if not isinstance(manifest, dict):
+                raise TypeError("Formato de manifiesto inválido.")
+
+            # Extract embedded asset files safely inside an isolated temporary directory (Zip Slip guard!)
+            self.ensure_dirs()
+            with tempfile.TemporaryDirectory(dir=str(self.data_path)) as td:
+                td_root = Path(td).resolve()
+                extracted_map: dict[str, Path] = {}
+                for info in zf.infolist():
+                    if info.is_dir() or not info.filename.startswith("files/"):
+                        continue
+                    rel_part = info.filename.removeprefix("files/").lstrip("/")
+                    if ".." in Path(rel_part).parts:
+                        continue
+                    target = (td_root / rel_part).resolve()
+                    if td_root not in target.parents:
+                        continue
+                    if info.file_size > 80 * 1024 * 1024:
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(zf.read(info.filename))
+                    extracted_map[rel_part] = target
+
+                imp_voices = 0
+                for row in manifest.get("voices") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    wav_rel = str(row.get("wav_path") or "").lstrip("/")
+                    wav_local = extracted_map.get(wav_rel)
+                    name = str(row.get("name") or "").strip()
+                    if not name or wav_local is None or not wav_local.exists():
+                        continue
+                    raw_src = str(row.get("source_kind") or "uploaded")
+                    sk: VoiceSourceKind = raw_src if raw_src in ("recorded", "uploaded", "designed") else "uploaded"  # type: ignore[assignment]
+                    raw_g = str(row.get("gender") or "neutral")
+                    g: Literal["female", "male", "neutral"] = raw_g if raw_g in ("female", "male", "neutral") else "neutral"  # type: ignore[assignment]
+                    self.upsert_voice(
+                        name=name,
+                        source_kind=sk,
+                        source_wav_path=wav_local,
+                        ref_text=str(row.get("ref_text") or ""),
+                        voice_description=str(row.get("voice_description") or ""),
+                        gender=g,
+                        duration_s=float(row.get("duration_s") or 0.0),
+                        sample_rate=int(row.get("sample_rate") or 24000),
+                    )
+                    imp_voices += 1
+
+                imp_entities = 0
+                for row in manifest.get("entities") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    name = str(row.get("name") or "").strip()
+                    if not name:
+                        continue
+                    raw_kind = str(row.get("kind") or "character")
+                    ek: EntityKind = "set" if raw_kind == "set" else "character"
+                    raw_g = str(row.get("gender") or "neutral")
+                    g = raw_g if raw_g in ("female", "male", "neutral") else "neutral"  # type: ignore[assignment]
+                    img_rel = str(row.get("reference_image_path") or "").lstrip("/")
+                    loop_rel = str(row.get("presenter_loop_path") or "").lstrip("/")
+                    self.upsert_entity(
+                        name=name,
+                        kind=ek,
+                        visual_prompt_en=str(row.get("visual_prompt_en") or ""),
+                        source_image_path=extracted_map.get(img_rel),
+                        source_loop_path=extracted_map.get(loop_rel),
+                        voice_speaker_id=str(row.get("voice_speaker_id") or ""),
+                        voice_description=str(row.get("voice_description") or ""),
+                        gender=g,
+                    )
+                    imp_entities += 1
+
+                imp_episodes = 0
+                existing_ep_keys = {
+                    (ep.series_slug, ep.episode_number) for ep in self.list_episodes()
+                }
+                for row in manifest.get("episodes") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    stitle = str(row.get("series_title") or "").strip()
+                    sslug = str(row.get("series_slug") or "").strip() or slugify_entity_name(stitle)
+                    ep_num = int(row.get("episode_number") or 1)
+                    if not stitle or (sslug, ep_num) in existing_ep_keys:
+                        continue
+                    raw_ar = str(row.get("aspect_ratio") or "9:16")
+                    ar: Literal["16:9", "9:16"] = "16:9" if raw_ar == "16:9" else "9:16"
+                    self.record_episode(
+                        series_title=stitle,
+                        series_slug=sslug,
+                        episode_number=ep_num,
+                        episode_title=str(row.get("episode_title") or stitle),
+                        topic_summary_es=str(row.get("topic_summary_es") or ""),
+                        covered_points=[str(x) for x in (row.get("covered_points") or [])],
+                        presenter_slug=str(row.get("presenter_slug") or ""),
+                        set_slug=str(row.get("set_slug") or ""),
+                        visual_style_en=str(row.get("visual_style_en") or ""),
+                        aspect_ratio=ar,
+                        format_kind=str(row.get("format_kind") or "educational"),
+                    )
+                    existing_ep_keys.add((sslug, ep_num))
+                    imp_episodes += 1
+
+        return {
+            "imported_entities": imp_entities,
+            "imported_voices": imp_voices,
+            "imported_episodes": imp_episodes,
+        }

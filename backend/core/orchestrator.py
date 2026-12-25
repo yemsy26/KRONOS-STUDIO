@@ -2387,7 +2387,7 @@ class KronosOrchestrator:
             not input_is_video
             and mask_asset_id is None
             and not self.settings.kronos_kaggle
-            and (creative_format == "chat_story" or (auto_route and is_video and creative_format == "auto"))
+            and (creative_format == "chat_story" or (auto_route and creative_format == "auto"))
         ):
             chat_intent = detect_chat_story_request(
                 user_prompt,
@@ -2395,6 +2395,17 @@ class KronosOrchestrator:
                 has_input_media=(input_image_path is not None),
                 has_mask=False,
             )
+            # Seamless "Parte 2 / continúa la historia" auto-detection when this chat's active season is a chat_story!
+            if not chat_intent.enabled and creative_format == "auto":
+                cont_eps = self.series_bible.find_series_for_continuation(user_prompt, chat_id=chat_id)
+                probe_cont = detect_chat_story_request(
+                    user_prompt,
+                    force_format="chat_story",
+                    has_input_media=(input_image_path is not None),
+                    has_mask=False,
+                )
+                if cont_eps and cont_eps[-1].format_kind == "chat_story" and probe_cont.is_continuation:
+                    chat_intent = probe_cont
             if chat_intent.enabled:
                 return await run_chat_story_pipeline(
                     self,

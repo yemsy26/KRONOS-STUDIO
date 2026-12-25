@@ -277,6 +277,24 @@ export const api = {
       `/api/series/voices/${encodeURIComponent(slug)}`,
       { method: "DELETE" },
     ),
+  importSeriesBible: async (
+    file: File,
+  ): Promise<{
+    imported_entities: number;
+    imported_voices: number;
+    imported_episodes: number;
+  }> => {
+    const form = new FormData();
+    form.append("file", file);
+    return requestJson<{
+      imported_entities: number;
+      imported_voices: number;
+      imported_episodes: number;
+    }>("/api/series/bible/import", {
+      method: "POST",
+      body: form,
+    });
+  },
   listSeriesEpisodes: async (seriesSlug?: string): Promise<SeriesEpisodeRecord[]> => {
     const q = seriesSlug ? `?series_slug=${encodeURIComponent(seriesSlug)}` : "";
     const data = await requestJson<{ episodes: SeriesEpisodeRecord[] }>(`/api/series/episodes${q}`);

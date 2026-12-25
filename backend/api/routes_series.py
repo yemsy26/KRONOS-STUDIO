@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -292,3 +292,55 @@ async def delete_series_voice(slug: str, container: ContainerDep) -> dict[str, A
     if not deleted:
         raise HTTPException(status_code=404, detail="Voz no encontrada en la Biblia de Serie.")
     return {"deleted": True, "slug": slug}
+
+
+# ── Portable Bible Backup / Restore (.zip) for Community Creators ──
+
+
+@router.get("/bible/export")
+async def export_series_bible_zip(
+    background_tasks: BackgroundTasks,
+    container: ContainerDep,
+) -> FileResponse:
+    """Download a portable `.zip` backup containing characters, sets, named voices, and seasons."""
+    container.settings.ensure_data_dirs()
+    container.settings.temp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(dir=str(container.settings.temp_dir), prefix="bible_exp_"))
+    zip_path = tmp_dir / "kronos_biblia_backup.zip"
+    await asyncio.to_thread(container.series_bible.export_bible_zip, zip_path)
+
+    def _cleanup() -> None:
+        import shutil
+
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    background_tasks.add_task(_cleanup)
+    return FileResponse(
+        path=zip_path,
+        media_type="application/zip",
+        filename="kronos_biblia_backup.zip",
+    )
+
+
+@router.post("/bible/import")
+async def import_series_bible_zip(
+    container: ContainerDep,
+    file: Annotated[UploadFile, File()],
+) -> dict[str, Any]:
+    """Import a `.zip` Bible backup created by KRONOS STUDIO (merges voices, characters, and seasons)."""
+    raw = await file.read()
+    if not raw or len(raw) < 64:
+        raise HTTPException(status_code=422, detail="El archivo .zip está vacío.")
+    if len(raw) > 150 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="El respaldo .zip supera el límite de 150 MB.")
+
+    container.settings.ensure_data_dirs()
+    container.settings.temp_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=str(container.settings.temp_dir)) as td:
+        zip_in = Path(td) / "import.zip"
+        zip_in.write_bytes(raw)
+        try:
+            counts = await asyncio.to_thread(container.series_bible.import_bible_zip, zip_in)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return counts

@@ -42,7 +42,10 @@ from backend.image_engine import (
     ProgressCallback,
     publishing,
 )
-from backend.image_engine.chat_story_renderer import render_chat_story_video
+from backend.image_engine.chat_story_renderer import (
+    render_chat_story_thumbnail,
+    render_chat_story_video,
+)
 from backend.image_engine.video_utils import probe_video_metadata
 from backend.llm.base import GenerationParams, PromptPlan
 from backend.llm.chat_story_director import (
@@ -184,6 +187,22 @@ async def run_chat_story_pipeline(
             voice_names = tuple(v.name for v in saved_voices)
             char_names = tuple(e.name for e in saved_entities)
 
+            # Lookup prior parts if continuing an existing Chat Story ("Parte 2", "continúa la historia")
+            prior_episodes = (
+                [
+                    ep
+                    for ep in orch.series_bible.find_series_for_continuation(user_prompt, chat_id=chat_id)
+                    if ep.format_kind == "chat_story"
+                ]
+                if chat_intent.is_continuation
+                else []
+            )
+            effective_intent = chat_intent
+            if prior_episodes and not chat_intent.explicit_aspect_requested:
+                effective_intent = chat_intent.model_copy(
+                    update={"aspect_ratio": prior_episodes[-1].aspect_ratio}
+                )
+
             # Build recurring Chat Story cast from saved Biblia characters created for Chat Stories
             # (keeps the exact same protagonists, avatars, and voices across episodes for channel identity!)
             recurring_chat_entities = [
@@ -224,10 +243,11 @@ async def run_chat_story_pipeline(
                         llm_client=c_client,
                         model_id=cand_model,
                         user_prompt=user_prompt,
-                        intent=chat_intent,
+                        intent=effective_intent,
                         recurring_cast=recurring_cast,
                         available_voice_names=voice_names,
                         known_character_names=char_names,
+                        prior_episodes=prior_episodes,
                     )
                     provider, model_id = cand_prov, cand_model
                     llm_client = c_client
@@ -241,10 +261,11 @@ async def run_chat_story_pipeline(
                     llm_client=llm_client,
                     model_id=model_id,
                     user_prompt=user_prompt,
-                    intent=chat_intent,
+                    intent=effective_intent,
                     recurring_cast=recurring_cast,
                     available_voice_names=voice_names,
                     known_character_names=char_names,
+                    prior_episodes=prior_episodes,
                 )
 
             # Free LLM VRAM before TTS / avatars
@@ -329,11 +350,11 @@ async def run_chat_story_pipeline(
                     voice_refs[sid] = bank_refs[sid]
                     reused_voices[char.name] = f"cast:{char.name}"
 
-            # Build spoken dialogue lines only for `kind == "message"` items
+            # Build spoken dialogue lines for `message` and `photo` bubbles (caption read aloud)
             spoken_indices: list[int] = []
             spoken_specs: list[DialogueLine] = []
             for idx_m, msg in enumerate(plan.messages):
-                if msg.kind != "message":
+                if msg.kind not in ("message", "photo"):
                     continue
                 sid = speaker_ids.get(msg.speaker) or next(iter(speaker_ids.values()))
                 clean_txt = normalize_spanish_text_for_tts(msg.spoken_es or msg.text_es)
@@ -513,9 +534,10 @@ async def run_chat_story_pipeline(
                 },
             )
 
-            # ── Stage 3: Resolve or Generate Distinct Circular Character Avatars (per-character fault isolation) ──
+            # ── Stage 3: Resolve/Generate Distinct Avatars + In-Chat Photos in ONE warm ComfyUI session ──
             orch._check_cancelled(gen_id)
             avatar_paths: dict[str, Path | None] = {}
+            photo_paths: dict[int, Path | None] = {}
             chars_needing_avatar: list[ChatCharacterSpec] = []
             for char in plan.characters:
                 saved_ent = entity_by_slug.get(char.slug)
@@ -531,22 +553,30 @@ async def run_chat_story_pipeline(
                         continue
                 chars_needing_avatar.append(char)
 
-            if chars_needing_avatar:
+            photo_msgs = [m for m in plan.messages if m.kind == "photo" and m.photo_prompt_en]
+            if chars_needing_avatar or photo_msgs:
                 st_av = await begin_stage(
                     "chat_avatars",
-                    f"Generando avatares únicos para {len(chars_needing_avatar)} personaje(s)...",
+                    (
+                        f"Generando {len(chars_needing_avatar)} avatar(es) y {len(photo_msgs)} foto(s) del chat..."
+                        if photo_msgs
+                        else f"Generando avatares únicos para {len(chars_needing_avatar)} personaje(s)..."
+                    ),
                 )
                 av_dir = work_dir / "avatars"
                 av_dir.mkdir(parents=True, exist_ok=True)
+                photos_dir = work_dir / "photos"
+                photos_dir.mkdir(parents=True, exist_ok=True)
                 z_ok = bool(orch.settings.detect_local_z_image_assets().get("available"))
                 generated_av = 0
+                generated_photos = 0
                 if z_ok:
                     try:
                         await orch.vram.prepare_for_comfyui(enforce_thresholds=False)
                         await orch.image_engine.ensure_running()
                         comfy_used = True
                     except Exception as exc:  # noqa: BLE001 - safe fallback to monogram avatars
-                        logger.debug("ComfyUI boot skipped for chat avatars: %s", exc)
+                        logger.debug("ComfyUI boot skipped for chat visuals: %s", exc)
                         comfy_used = False
 
                     if comfy_used:
@@ -610,6 +640,51 @@ async def run_chat_story_pipeline(
                                     raise
                                 except Exception as exc:  # noqa: BLE001 - continue generating remaining characters!
                                     logger.debug("Chat avatar failed for '%s', using monogram fallback: %s", char.name, exc)
+
+                            # Generate in-chat smartphone photos ("Tobi envió una foto") inside the SAME warm session!
+                            for idx_p, p_msg in enumerate(photo_msgs):
+                                orch._check_cancelled(gen_id)
+                                try:
+                                    ph_plan = PromptPlan(
+                                        modality="image",
+                                        mode="t2i",
+                                        profile_id="realism",
+                                        image_engine="z_image_turbo",
+                                        checkpoint_name=orch.settings.z_image_turbo_unet,
+                                        scene_context=p_msg.photo_prompt_en[:180],
+                                        positive_prompt=p_msg.photo_prompt_en,
+                                        negative_prompt="text, watermark, subtitle, logo, ui overlay, collage, blurry",
+                                        edit_instruction="",
+                                        assistant_reply="",
+                                        reasoning=f"Foto enviada en el chat por {p_msg.speaker}",
+                                        params=GenerationParams(
+                                            width=768,
+                                            height=576,
+                                            steps=8,
+                                            guidance=1.0,
+                                            seed=secrets.randbelow(9_007_199_254_740_990) + 1,
+                                            sampler_name="res_multistep",
+                                            scheduler="simple",
+                                            denoise=1.0,
+                                            use_fast_lora=False,
+                                            detailer_mode="off",
+                                            shift=3.0,
+                                        ),
+                                        brain_provider=provider,
+                                        brain_model=model_id,
+                                    )
+                                    res_ph = await orch.image_engine.execute(
+                                        plan=ph_plan,
+                                        generation_id=f"{gen_id[:8]}_ph{idx_p}",
+                                        output_dir=photos_dir,
+                                    )
+                                    if res_ph.output_path.exists():
+                                        photo_paths[p_msg.index] = res_ph.output_path
+                                        generated_photos += 1
+                                except MediaGenerationCancelledError:
+                                    raise
+                                except Exception as exc:  # noqa: BLE001 - safe fallback card inside bubble
+                                    logger.debug("In-chat photo #%d skipped cleanly: %s", idx_p, exc)
                         finally:
                             with contextlib.suppress(Exception):
                                 await orch.vram.release_comfyui(free_memory=True)
@@ -618,8 +693,12 @@ async def run_chat_story_pipeline(
                 await end_stage(
                     st_av,
                     "chat_avatars",
-                    f"Avatares listos ({generated_av}/{len(chars_needing_avatar)} nuevos guardados en Biblia).",
-                    details={"generated_avatars": generated_av, "requested_avatars": len(chars_needing_avatar)},
+                    f"Visuales listos ({generated_av} avatares + {generated_photos} fotos en chat).",
+                    details={
+                        "generated_avatars": generated_av,
+                        "requested_avatars": len(chars_needing_avatar),
+                        "generated_photos": generated_photos,
+                    },
                 )
 
             # ── Stage 4: 0-VRAM 1080p WhatsApp Video Render (CPU Pillow + FFmpeg concat) ──
@@ -641,6 +720,7 @@ async def run_chat_story_pipeline(
                 aspect_ratio=plan.aspect_ratio,
                 layout_mode=plan.layout_mode,
                 fps=30,
+                photo_paths=photo_paths,
             )
             await end_stage(
                 st_render,
@@ -722,6 +802,60 @@ async def run_chat_story_pipeline(
                 sha256=sha,
             )
 
+            # ── Render Automatic Cover / Thumbnail PNG (0 VRAM) & Register in Season Memory (`series_episodes`) ──
+            thumbnail_asset: dict[str, Any] | None = None
+            with contextlib.suppress(Exception):
+                cand_thumb = orch.settings.outputs_dir / f"{gen_id}_cover.png"
+                lead_char = plan.characters[0]
+                hero_photo = next((p for p in photo_paths.values() if p is not None and p.exists()), None)
+                await asyncio.to_thread(
+                    render_chat_story_thumbnail,
+                    output_path=cand_thumb,
+                    title_es=plan.story_title_es,
+                    hook_quote_es=plan.hook_quote_es or plan.messages[0].text_es,
+                    speaker=lead_char,
+                    avatar_path=avatar_paths.get(lead_char.slug),
+                    hero_photo_path=hero_photo,
+                    genre=plan.genre,
+                    part_number=plan.part_number,
+                    aspect_ratio=plan.aspect_ratio,
+                )
+                if cand_thumb.exists() and cand_thumb.stat().st_size > 512:
+                    t_sha = hashlib.sha256(cand_thumb.read_bytes()).hexdigest()
+                    t_w, t_h = (1080, 1920) if plan.aspect_ratio == "9:16" else (1280, 720)
+                    thumbnail_asset = orch.repo.create_asset(
+                        chat_id=chat_id,
+                        asset_type="image",
+                        role="reference",
+                        file_path=f"outputs/{cand_thumb.name}",
+                        original_filename=f"kronos_chat_portada_{gen_id[:8]}.png",
+                        mime_type="image/png",
+                        width=t_w,
+                        height=t_h,
+                        size_bytes=cand_thumb.stat().st_size,
+                        sha256=t_sha,
+                    )
+
+            covered_summary = [
+                f"{m.speaker or 'EVENTO'}: {m.text_es}"
+                for m in plan.messages[-6:]
+            ]
+            recorded_ep = orch.series_bible.record_episode(
+                series_title=(prior_episodes[0].series_title if prior_episodes else plan.story_title_es),
+                series_slug=plan.series_slug or None,
+                episode_number=plan.part_number,
+                episode_title=plan.story_title_es,
+                topic_summary_es=plan.assistant_reply_es,
+                covered_points=covered_summary,
+                presenter_slug=plan.characters[0].slug if plan.characters else "",
+                set_slug="",
+                visual_style_en=f"whatsapp_{plan.genre}_{plan.layout_mode}",
+                aspect_ratio=plan.aspect_ratio,
+                format_kind="chat_story",
+                generation_id=gen_id,
+                chat_id=chat_id,
+            )
+
             final_params: dict[str, Any] = {
                 "width": final_w,
                 "height": final_h,
@@ -732,31 +866,44 @@ async def run_chat_story_pipeline(
                 "creative_format": "chat_story",
                 "chat_story": True,
                 "story_title": plan.story_title_es,
+                "series_slug": recorded_ep.series_slug,
+                "episode_number": recorded_ep.episode_number,
+                "season_continued": bool(prior_episodes),
                 "group_name": plan.group_name_es,
                 "genre": plan.genre,
                 "layout_mode": plan.layout_mode,
                 "characters": [c.name for c in plan.characters],
                 "message_count": len(plan.messages),
+                "in_chat_photos": len([p for p in photo_paths.values() if p is not None]),
                 "reused_voices": reused_voices,
                 "saved_cast_voices": saved_voice_slug_by_char,
                 "recurring_cast_reused": bool(recurring_cast and not chat_intent.wants_new_cast),
+                "thumbnail_asset_id": thumbnail_asset["id"] if thumbnail_asset else None,
+                "thumbnail_url": (
+                    f"/api/assets/{thumbnail_asset['id']}/file" if thumbnail_asset else None
+                ),
                 "audio_has_dialogue": bool(aligned_dialogue),
                 "audio_has_sfx": foley_path is not None,
                 "audio_sfx_events": len(sfx_events),
                 "audio_has_music": music_path is not None,
                 "auto_routed": True,
-                "auto_route_reason": chat_intent.reason,
+                "auto_route_reason": effective_intent.reason,
             }
 
             if publishing.targets(user_prompt, video=True, size=(final_w, final_h)):
                 await orch._publish(gen_id, user_prompt, output_asset, final_params, progress_callback)
 
             cast_str = ", ".join(c.name for c in plan.characters)
+            part_note = (
+                f" Parte {recorded_ep.episode_number} de '{recorded_ep.series_title}'."
+                if recorded_ep.episode_number >= 2
+                else ""
+            )
             assistant_msg = orch.repo.add_message(
                 chat_id=chat_id,
                 role="assistant",
                 content=(
-                    f"{plan.assistant_reply_es} Elenco guardado en Biblia: {cast_str} "
+                    f"{plan.assistant_reply_es}{part_note} Elenco guardado en Biblia: {cast_str} "
                     f"({len(plan.messages)} mensajes · {final_dur_ms / 1000.0:.1f}s @ {final_fps} fps · {final_w}×{final_h})."
                 ),
             )

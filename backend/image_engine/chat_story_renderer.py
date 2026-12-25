@@ -16,7 +16,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Literal
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from backend.image_engine.video_utils import find_ffmpeg_executable
 from backend.llm.chat_story_director import ChatCharacterSpec, ChatMessageItem
@@ -256,6 +256,36 @@ def _draw_double_check(draw: ImageDraw.ImageDraw, x: int, y: int, scale: float =
     draw.line([q1, q2, q3], fill=blue, width=w, joint="curve")
 
 
+def _make_rounded_photo(photo_path: Path | None, *, width: int, height: int, radius: int = 16) -> Image.Image:
+    """Fit an in-chat smartphone photo into a crisp rounded RGBA rectangle."""
+    if photo_path is not None and photo_path.exists():
+        try:
+            with Image.open(photo_path) as im:
+                rgb = ImageOps.exif_transpose(im).convert("RGB")
+                fitted = ImageOps.fit(rgb, (width, height), method=Image.Resampling.LANCZOS)
+        except OSError:
+            fitted = None
+    else:
+        fitted = None
+
+    if fitted is None:
+        fitted = Image.new("RGB", (width, height), (28, 37, 46))
+        d = ImageDraw.Draw(fitted)
+        d.rounded_rectangle((12, 12, width - 12, height - 12), radius=12, outline=(72, 92, 108), width=3)
+        fnt = _load_font(_FONT_BOLD_CANDIDATES, 26)
+        label = "Foto enviada"
+        bb = d.textbbox((0, 0), label, font=fnt)
+        tw, th = bb[2] - bb[0], bb[3] - bb[1]
+        d.text(((width - tw) // 2 - bb[0], (height - th) // 2 - bb[1]), label, font=fnt, fill=(185, 200, 212))
+
+    mask = Image.new("L", (width, height), 0)
+    md = ImageDraw.Draw(mask)
+    md.rounded_rectangle((0, 0, width - 1, height - 1), radius=radius, fill=255)
+    out = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    out.paste(fitted, (0, 0), mask)
+    return out
+
+
 def _measure_and_draw_bubble(
     canvas: Image.Image | None,
     *,
@@ -272,6 +302,7 @@ def _measure_and_draw_bubble(
     time_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
     y_offset_anim: int = 0,
     opacity_scale: float = 1.0,
+    photo_img: Image.Image | None = None,
 ) -> int:
     """Measure bubble height (when `canvas` is None) or draw the WhatsApp bubble onto `canvas`."""
     probe = ImageDraw.Draw(canvas if canvas is not None else Image.new("RGB", (16, 16)))
@@ -281,7 +312,10 @@ def _measure_and_draw_bubble(
     pad_top = 14
     pad_bot = 16
     max_bubble_w = int(strip_w - margin_x * 2 - avatar_size - gap_avatar - 24)
-    max_text_w = max(240, max_bubble_w - pad_x * 2 - 20)
+    is_photo = msg.kind == "photo"
+    photo_w = min(max_bubble_w - 28, int(strip_w * 0.62)) if is_photo else 0
+    photo_h = int(photo_w * 0.68) if is_photo else 0
+    max_text_w = max(240, (photo_w - 16) if is_photo else (max_bubble_w - pad_x * 2 - 20))
 
     lines = _wrap_mixed_text(
         probe,
@@ -308,14 +342,16 @@ def _measure_and_draw_bubble(
     last_line_w = line_widths[-1] if line_widths else 120
 
     # Inline timestamp on last line if it fits comfortably; otherwise tuck cleanly on right bottom
-    inline_ts = (last_line_w + meta_w + 16) <= max_text_w
+    inline_ts = (not is_photo) and ((last_line_w + meta_w + 16) <= max_text_w)
     content_w = max(
         name_w + 40,
+        photo_w,
         max_line_w,
         (last_line_w + meta_w + 16) if inline_ts else max(max_line_w, meta_w + 20),
     )
-    bubble_w = min(max_bubble_w, max(260, content_w + pad_x * 2))
-    bubble_h = pad_top + name_h + 8 + text_block_h + (0 if inline_ts else ts_h + 6) + pad_bot
+    bubble_w = min(max_bubble_w, max(260, content_w + (28 if is_photo else pad_x * 2)))
+    photo_block_h = (photo_h + 14) if is_photo else 0
+    bubble_h = pad_top + name_h + 10 + photo_block_h + text_block_h + (0 if inline_ts else ts_h + 6) + pad_bot
 
     if canvas is None:
         return max(bubble_h, avatar_size if show_tail_and_avatar else bubble_h)
@@ -365,11 +401,26 @@ def _measure_and_draw_bubble(
             )
 
     # Sender name in signature color
+    inner_x = bx0 + (14 if is_photo else pad_x)
     name_rgb = _hex_to_rgb(char.name_color_hex)
     ld.text((bx0 + pad_x, by0 + pad_top - name_bb[1]), char.name, font=name_font, fill=(*name_rgb, 255))
 
+    # Optional in-chat smartphone photo inside the bubble
+    cur_y = by0 + pad_top + name_h + 10
+    if is_photo:
+        draw_photo = photo_img if photo_img is not None else _make_rounded_photo(None, width=photo_w, height=photo_h)
+        if draw_photo.size != (photo_w, photo_h):
+            draw_photo = draw_photo.resize((photo_w, photo_h), Image.Resampling.LANCZOS)
+        if opacity_scale < 0.99:
+            faded_p = draw_photo.copy()
+            alpha_p = faded_p.getchannel("A").point(lambda p: int(p * opacity_scale))
+            faded_p.putalpha(alpha_p)
+            layer.alpha_composite(faded_p, (inner_x, cur_y))
+        else:
+            layer.alpha_composite(draw_photo, (inner_x, cur_y))
+        cur_y += photo_h + 14
+
     # Message text lines + color emojis
-    cur_y = by0 + pad_top + name_h + 8
     for ln in lines:
         _draw_mixed_line(
             ld,
@@ -442,6 +493,7 @@ def render_chat_story_video(
     aspect_ratio: Literal["9:16", "16:9"] = "9:16",
     layout_mode: Literal["viral_strip", "full_chat"] = "viral_strip",
     fps: int = 30,
+    photo_paths: dict[int, Path | None] | None = None,
 ) -> dict[str, Any]:
     """Render a 1080p WhatsApp viral chat story MP4 (0 VRAM) synced to exact per-message durations."""
     if not messages:
@@ -472,6 +524,18 @@ def render_chat_story_video(
             size=avatar_size,
         )
         for c in characters
+    }
+    raw_photo_paths = photo_paths or {}
+    photo_box_w = min(int(strip_w - max(28, int(strip_w * 0.036)) * 2 - avatar_size - 42) - 28, int(strip_w * 0.62))
+    photo_box_h = int(photo_box_w * 0.68)
+    prepared_photos: dict[int, Image.Image] = {
+        m.index: _make_rounded_photo(
+            raw_photo_paths.get(m.index),
+            width=photo_box_w,
+            height=photo_box_h,
+        )
+        for m in messages
+        if m.kind == "photo"
     }
 
     # Pre-render reusable WhatsApp doodle tile
@@ -565,6 +629,7 @@ def render_chat_story_video(
                         time_font=time_font,
                         y_offset_anim=y_anim,
                         opacity_scale=op,
+                        photo_img=prepared_photos.get(item.index),
                     )
                 cur_y += heights[j] + gap_y
             frame.alpha_composite(strip_img, (strip_x0, 0))
@@ -634,6 +699,7 @@ def render_chat_story_video(
                     time_font=time_font,
                     y_offset_anim=y_anim,
                     opacity_scale=op,
+                    photo_img=prepared_photos.get(item.index),
                 )
             cur_y += heights[j] + gap_y
 
@@ -724,4 +790,134 @@ def render_chat_story_video(
         "fps": fps,
         "duration_s": round(total_duration_s, 3),
         "message_count": len(messages),
+        "photo_count": len(prepared_photos),
     }
+
+
+def render_chat_story_thumbnail(
+    *,
+    output_path: Path,
+    title_es: str,
+    hook_quote_es: str,
+    speaker: ChatCharacterSpec,
+    avatar_path: Path | None = None,
+    hero_photo_path: Path | None = None,
+    genre: str = "suspense",
+    part_number: int = 1,
+    aspect_ratio: Literal["9:16", "16:9"] = "9:16",
+) -> Path:
+    """Render a high-CTR 0-VRAM YouTube/TikTok PNG cover for a WhatsApp Chat Story."""
+    is_portrait = aspect_ratio == "9:16"
+    w, h = (1080, 1920) if is_portrait else (1280, 720)
+
+    # Rich dramatic backdrop (blurred hero in-chat photo or genre palette)
+    palette = {
+        "horror": ((28, 8, 12), (220, 46, 62)),
+        "suspense": ((12, 18, 34), (56, 189, 248)),
+        "comedy": ((14, 30, 22), (52, 211, 153)),
+        "drama": ((32, 12, 28), (244, 114, 182)),
+        "mystery": ((18, 14, 34), (167, 139, 250)),
+    }
+    bg_dark, accent_rgb = palette.get(genre, ((14, 20, 32), (52, 211, 153)))
+
+    if hero_photo_path is not None and hero_photo_path.exists():
+        try:
+            with Image.open(hero_photo_path) as im:
+                bg = ImageOps.fit(ImageOps.exif_transpose(im).convert("RGB"), (w, h), method=Image.Resampling.LANCZOS)
+                bg = bg.filter(ImageFilter.GaussianBlur(radius=14))
+                dark_ov = Image.new("RGBA", (w, h), (*bg_dark, 178))
+                canvas = Image.alpha_composite(bg.convert("RGBA"), dark_ov)
+        except OSError:
+            canvas = Image.new("RGBA", (w, h), (*bg_dark, 255))
+    else:
+        canvas = Image.new("RGBA", (w, h), (*bg_dark, 255))
+
+    d = ImageDraw.Draw(canvas)
+    # Top accent bar + kicker badge
+    kicker_map = {
+        "horror": "TERROR EN WHATSAPP",
+        "suspense": "SUSPENSO EN WHATSAPP",
+        "comedy": "COMEDIA EN WHATSAPP",
+        "drama": "DRAMA EN WHATSAPP",
+        "mystery": "MISTERIO EN WHATSAPP",
+    }
+    kicker = (
+        f"PARTE {part_number} · {kicker_map.get(genre, 'HISTORIA EN CHAT')}"
+        if part_number >= 2
+        else kicker_map.get(genre, "HISTORIA EN WHATSAPP")
+    )
+    k_font = _load_font(_FONT_BOLD_CANDIDATES, 32 if is_portrait else 28)
+    k_bb = d.textbbox((0, 0), kicker, font=k_font)
+    kw, kh = k_bb[2] - k_bb[0], k_bb[3] - k_bb[1]
+    pad_kx, pad_ky = 32, 14
+    kx0 = (w - (kw + pad_kx * 2)) // 2
+    ky0 = int(h * (0.14 if is_portrait else 0.09))
+    d.rounded_rectangle((kx0, ky0, kx0 + kw + pad_kx * 2, ky0 + kh + pad_ky * 2), radius=24, fill=(*accent_rgb, 245))
+    d.text((kx0 + pad_kx - k_bb[0], ky0 + pad_ky - k_bb[1]), kicker, font=k_font, fill=(10, 14, 20, 255))
+
+    # Big bold title
+    t_font = _load_font(_FONT_BOLD_CANDIDATES, 76 if is_portrait else 64)
+    title_lines = _wrap_mixed_text(d, title_es.upper(), max_width=int(w * 0.86), text_font=t_font, emoji_font=None)[:2]
+    ty = ky0 + kh + pad_ky * 2 + (46 if is_portrait else 28)
+    t_line_h = int((76 if is_portrait else 64) * 1.18)
+    for tl in title_lines:
+        bb = d.textbbox((0, 0), tl, font=t_font)
+        tw = bb[2] - bb[0]
+        tx = (w - tw) // 2
+        d.text((tx + 4, ty + 4), tl, font=t_font, fill=(0, 0, 0, 190))
+        d.text((tx, ty), tl, font=t_font, fill=(255, 255, 255, 255))
+        ty += t_line_h
+
+    # Foreground viral WhatsApp teaser bubble
+    strip_w = int(w * (0.94 if is_portrait else 0.82))
+    strip_h = 330 if is_portrait else 255
+    band = _build_whatsapp_doodle_tile(strip_w, strip_h).convert("RGBA")
+    av_sz = 108 if is_portrait else 92
+    av_img = _make_circular_avatar(avatar_path, name=speaker.name, color_hex=speaker.name_color_hex, size=av_sz)
+    teaser_msg = ChatMessageItem(index=0, kind="message", speaker=speaker.name, text_es=hook_quote_es, timestamp_label="20:00")
+    nf = _load_font(_FONT_BOLD_CANDIDATES, 30 if is_portrait else 26)
+    tf = _load_font(_FONT_REG_CANDIDATES, 42 if is_portrait else 36)
+    ef = _load_font(_FONT_EMOJI_CANDIDATES, 40 if is_portrait else 34)
+    tmf = _load_font(_FONT_REG_CANDIDATES, 24 if is_portrait else 20)
+    bh = _measure_and_draw_bubble(
+        None,
+        msg=teaser_msg,
+        char=speaker,
+        strip_w=strip_w,
+        y_top=0,
+        avatar_size=av_sz,
+        show_tail_and_avatar=True,
+        avatar_img=None,
+        name_font=nf,
+        text_font=tf,
+        emoji_font=ef,
+        time_font=tmf,
+    )
+    _measure_and_draw_bubble(
+        band,
+        msg=teaser_msg,
+        char=speaker,
+        strip_w=strip_w,
+        y_top=max(18, (strip_h - bh) // 2),
+        avatar_size=av_sz,
+        show_tail_and_avatar=True,
+        avatar_img=av_img,
+        name_font=nf,
+        text_font=tf,
+        emoji_font=ef,
+        time_font=tmf,
+    )
+    # Round corners of teaser WhatsApp strip
+    band_mask = Image.new("L", (strip_w, strip_h), 0)
+    ImageDraw.Draw(band_mask).rounded_rectangle((0, 0, strip_w - 1, strip_h - 1), radius=28, fill=255)
+    rounded_band = Image.new("RGBA", (strip_w, strip_h), (0, 0, 0, 0))
+    rounded_band.paste(band, (0, 0), band_mask)
+
+    bx = (w - strip_w) // 2
+    by = ty + (64 if is_portrait else 34)
+    by = min(by, h - strip_h - 48)
+    canvas.alpha_composite(rounded_band, (bx, by))
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(output_path, format="PNG")
+    return output_path
