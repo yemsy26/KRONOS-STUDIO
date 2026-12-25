@@ -49,6 +49,7 @@ from backend.audio_engine.staging import (
 )
 from backend.audio_engine.timeline import DialogueTooLong, PreparedAudio, fit_dialogue, wan_frames
 from backend.config import Settings, get_settings
+from backend.core.chat_story_pipeline import run_chat_story_pipeline
 from backend.core.profiles import (
     VIDEO_I2V_CFG,
     VIDEO_I2V_SHIFT,
@@ -138,6 +139,7 @@ from backend.llm.base import (
     PromptTranslationError,
     VideoEngineId,
 )
+from backend.llm.chat_story_director import CreativeFormatId, detect_chat_story_request
 from backend.llm.lmstudio_client import LMStudioClient
 from backend.llm.ollama_client import OllamaClient
 from backend.llm.prompt_translator import (
@@ -2145,6 +2147,7 @@ class KronosOrchestrator:
         quality_preset: str | None = None,
         auto_route: bool = False,
         lock_modality: bool = False,
+        creative_format: CreativeFormatId = "auto",
         progress_callback: ProgressCallback | None = None,
     ) -> OrchestrationResult:
         """Execute full mutually-exclusive pipeline with stage-by-stage timing & DB logging."""
@@ -2283,6 +2286,7 @@ class KronosOrchestrator:
                 default_provider=self.settings.default_brain_provider,
                 source_scene_prompt=source_scene_prompt,
                 known_entity_names=known_entity_names,
+                creative_format=creative_format,
             )
             if not route.brain_model and not self.settings.kronos_kaggle:
                 raise ValueError(
@@ -2380,8 +2384,33 @@ class KronosOrchestrator:
 
         is_video = modality == "video"
         if (
-            auto_route
-            and is_video
+            not input_is_video
+            and mask_asset_id is None
+            and not self.settings.kronos_kaggle
+            and (creative_format == "chat_story" or (auto_route and is_video and creative_format == "auto"))
+        ):
+            chat_intent = detect_chat_story_request(
+                user_prompt,
+                force_format=creative_format,
+                has_input_media=(input_image_path is not None),
+                has_mask=False,
+            )
+            if chat_intent.enabled:
+                return await run_chat_story_pipeline(
+                    self,
+                    chat=chat,
+                    user_prompt=user_prompt,
+                    chat_intent=chat_intent,
+                    provider=provider,
+                    model_id=model_id,
+                    brain_failover_chain=brain_failover_chain,
+                    preferred_image_engine=image_engine,
+                    progress_callback=progress_callback,
+                )
+
+        if (
+            creative_format in ("auto", "series_tutorial")
+            and (creative_format == "series_tutorial" or (auto_route and is_video))
             and not input_is_video
             and mask_asset_id is None
             and not self.settings.kronos_kaggle
@@ -2393,6 +2422,13 @@ class KronosOrchestrator:
                 has_mask=False,
                 known_entity_names=known_entity_names,
             )
+            if creative_format == "series_tutorial" and not series_intent.enabled:
+                series_intent = series_intent.model_copy(
+                    update={
+                        "enabled": True,
+                        "reason": "Formato Tutorial / Serie seleccionado explícitamente",
+                    }
+                )
             if series_intent.enabled:
                 return await run_hybrid_series_pipeline(
                     self,

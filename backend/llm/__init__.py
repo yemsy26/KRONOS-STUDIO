@@ -31,6 +31,11 @@ from backend.llm.base import (
     encode_image_for_vlm,
     strip_thinking_tags,
 )
+from backend.llm.chat_story_director import (
+    ChatStoryIntent,
+    CreativeFormatId,
+    detect_chat_story_request,
+)
 from backend.llm.lmstudio_client import LMStudioClient
 from backend.llm.ollama_client import OllamaClient
 from backend.llm.prompt_translator import (
@@ -54,6 +59,8 @@ __all__ = [
     "AutonomousRouteDecision",
     "BaseLLMClient",
     "ChatMessageInput",
+    "ChatStoryIntent",
+    "CreativeFormatId",
     "DetailerMode",
     "DetailerPreference",
     "DirectorShot",
@@ -76,6 +83,7 @@ __all__ = [
     "analyze_prompt_intent",
     "audit_prompt_hallucinations",
     "build_detailer_region_prompts",
+    "detect_chat_story_request",
     "detect_framing_intent",
     "detect_llm_refusal",
     "detect_long_video_request",

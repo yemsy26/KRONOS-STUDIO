@@ -7,6 +7,8 @@ import {
   Film,
   Gauge,
   Image as ImageIcon,
+  Layers,
+  MessageSquare,
   Paperclip,
   ScanFace,
   Send,
@@ -19,6 +21,7 @@ import { useRef, useState } from "react";
 import type {
   AssetRecord,
   BrainProvider,
+  CreativeFormatId,
   DetailerCapabilities,
   DetailerMode,
   GenerationParamsOverride,
@@ -76,12 +79,21 @@ const ASPECT_PRESETS: Array<{ label: string; width?: number; height?: number }> 
   { label: "Paisaje (1152×768)", width: 1152, height: 768 },
 ];
 
+const CREATIVE_FORMAT_OPTIONS: Array<{ id: CreativeFormatId; label: string }> = [
+  { id: "auto", label: "Auto (elige solo)" },
+  { id: "image", label: "Imagen / Edición" },
+  { id: "cine_video", label: "Cine IA (Wan 2.2)" },
+  { id: "series_tutorial", label: "Tutorial / Serie (Presentador 3D)" },
+  { id: "chat_story", label: "Historia Chat (WhatsApp · Multi-voz)" },
+];
+
 interface ComposerProps {
   prompt: string;
   provider: BrainProvider;
   modelId: string;
   modality: ModalityId;
   autoMode: boolean;
+  creativeFormat: CreativeFormatId;
   profileId: string;
   imageEngine: ImageEngineId;
   videoEngine: VideoEngineId;
@@ -105,6 +117,7 @@ interface ComposerProps {
   onModelChange: (m: string) => void;
   onModalityChange: (m: ModalityId) => void;
   onAutoModeChange: (auto: boolean) => void;
+  onCreativeFormatChange: (fmt: CreativeFormatId) => void;
   onProfileChange: (p: string) => void;
   onImageEngineChange: (engine: ImageEngineId) => void;
   onVideoEngineChange: (engine: VideoEngineId) => void;
@@ -125,6 +138,7 @@ export function Composer({
   modelId,
   modality,
   autoMode,
+  creativeFormat,
   profileId,
   imageEngine,
   videoEngine,
@@ -148,6 +162,7 @@ export function Composer({
   onModelChange,
   onModalityChange,
   onAutoModeChange,
+  onCreativeFormatChange,
   onProfileChange,
   onImageEngineChange,
   onVideoEngineChange,
@@ -499,16 +514,62 @@ export function Composer({
             </div>
 
             {autoMode ? (
-              <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/20 bg-emerald-500/[0.06] px-2.5 py-0.5 text-[11px] text-slate-300">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                <span>
-                  {isVideoContinuation
-                    ? `Continuación autónoma · último cuadro bloqueado · Wan 2.2 Cine 14B (${activeVideoFps} fps)`
-                    : isVideo && attachedAsset
-                      ? `Animación autónoma (I2V) · Wan 2.2 Cine 14B (${activeVideoFps} fps)`
-                      : "Modo autónomo · elige cerebro, motor e imagen/video según tu mandato"}
-                </span>
-              </div>
+              isVideoContinuation || (isVideo && attachedAsset) ? (
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/20 bg-emerald-500/[0.06] px-2.5 py-0.5 text-[11px] text-slate-300">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  <span>
+                    {isVideoContinuation
+                      ? `Continuación autónoma · último cuadro bloqueado · Wan 2.2 Cine 14B (${activeVideoFps} fps)`
+                      : `Animación autónoma (I2V) · Wan 2.2 Cine 14B (${activeVideoFps} fps)`}
+                  </span>
+                </div>
+              ) : (
+                <div className="inline-flex flex-wrap items-center gap-1.5">
+                  <div
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[11px] transition ${
+                      creativeFormat === "chat_story"
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                        : creativeFormat === "series_tutorial"
+                          ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                          : creativeFormat === "cine_video"
+                            ? "border-fuchsia-500/40 bg-fuchsia-500/10 text-fuchsia-200"
+                            : "border-slate-800 bg-[#090b10] text-slate-300"
+                    }`}
+                    title="Elige un formato de estudio específico o déjalo en Auto para que el sistema decida por tu texto"
+                  >
+                    {creativeFormat === "chat_story" ? (
+                      <MessageSquare className="h-3 w-3 text-emerald-400" />
+                    ) : (
+                      <Layers className="h-3 w-3 text-slate-400" />
+                    )}
+                    <span className="text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                      Estilo:
+                    </span>
+                    <select
+                      aria-label="Seleccionar formato o estilo creativo"
+                      disabled={isGenerating}
+                      value={creativeFormat}
+                      onChange={(e) => onCreativeFormatChange(e.target.value as CreativeFormatId)}
+                      className="cursor-pointer bg-transparent text-[11px] font-medium text-inherit outline-none disabled:opacity-50"
+                    >
+                      {CREATIVE_FORMAT_OPTIONS.map((opt) => (
+                        <option
+                          key={opt.id}
+                          value={opt.id}
+                          className="bg-[#0d1017] text-slate-100"
+                        >
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {creativeFormat === "chat_story" && (
+                    <span className="hidden rounded-full border border-emerald-500/25 bg-emerald-500/[0.08] px-2 py-0.5 text-[10px] text-emerald-300 sm:inline">
+                      0 VRAM · 1–12 min · Voces de Biblia
+                    </span>
+                  )}
+                </div>
+              )
             ) : isVideo ? (
               <div className="flex flex-wrap items-center gap-2">
                 {isVideoContinuation ? (
@@ -977,9 +1038,13 @@ export function Composer({
                     : "Describe tu video desde cero... (Enter para generar)"
                 : attachedAsset
                   ? "Describe qué corregir, editar, transformar o animar en esta imagen... (Enter para ejecutar)"
-                  : autoMode
-                    ? "Escribe qué quieres crear (imagen, persona cuerpo completo o video) o adjunta una foto... (Enter para generar)"
-                    : "Describe la imagen a crear o arrastra/pega una foto para editar... (Enter para generar)"
+                  : autoMode && creativeFormat === "chat_story"
+                    ? "Ej: Historia de terror en grupo de WhatsApp entre Mike, Caja y Flora de 2 minutos... (Enter para generar)"
+                    : autoMode && creativeFormat === "series_tutorial"
+                      ? "Ej: Explica cómo funciona un tema con presentador 3D y portada... (Enter para generar)"
+                      : autoMode
+                        ? "Escribe qué quieres crear (imagen, video, tutorial o historia de WhatsApp) o adjunta una foto... (Enter para generar)"
+                        : "Describe la imagen a crear o arrastra/pega una foto para editar... (Enter para generar)"
             }
             className="max-h-36 min-h-[42px] flex-1 resize-none bg-transparent px-1.5 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none"
           />

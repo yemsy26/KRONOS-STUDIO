@@ -13,6 +13,7 @@ import type {
   BrainProvider,
   ChatSummary,
   ChatThread,
+  CreativeFormatId,
   DetailerCapabilities,
   DetailerMode,
   GenerationParamsOverride,
@@ -38,6 +39,25 @@ const STORAGE_KEY_PRESET = "kronos_quality_preset";
 const STORAGE_KEY_DETAILER = "kronos_detailer_mode";
 const STORAGE_KEY_AUTO_MODE = "kronos_auto_mode";
 const STORAGE_KEY_MANUAL_PROFILE = "kronos_manual_profile";
+const STORAGE_KEY_CREATIVE_FORMAT = "kronos_creative_format";
+
+function readStoredCreativeFormat(): CreativeFormatId {
+  try {
+    const val = window.localStorage.getItem(STORAGE_KEY_CREATIVE_FORMAT);
+    if (
+      val === "auto" ||
+      val === "image" ||
+      val === "cine_video" ||
+      val === "series_tutorial" ||
+      val === "chat_story"
+    ) {
+      return val;
+    }
+    return "auto";
+  } catch {
+    return "auto";
+  }
+}
 
 function readStoredModality(): ModalityId {
   try {
@@ -142,6 +162,7 @@ export function App() {
   const [modelId, setModelId] = useState("");
   const [modality, setModality] = useState<ModalityId>(readStoredModality);
   const [autoMode, setAutoMode] = useState<boolean>(readStoredAutoMode);
+  const [creativeFormat, setCreativeFormat] = useState<CreativeFormatId>(readStoredCreativeFormat);
   const [manualProfileId, setManualProfileId] = useState<string>(readStoredManualProfile);
   const [imageEngine, setImageEngine] = useState<ImageEngineId>(readStoredEngine);
   const [videoEngine, setVideoEngine] = useState<VideoEngineId>(readStoredVideoEngine);
@@ -632,12 +653,21 @@ export function App() {
               ...(fastLoraReady && !paramsOverride.steps ? { use_fast_lora: true } : {}),
               ...(detailerCaps?.available ? { detailer_mode: detailerMode } : {}),
             };
+      const effectiveFormat: CreativeFormatId =
+        autoMode && !animateLocked && currentAsset?.asset_type !== "video" ? creativeFormat : "auto";
       const job = await api.startGeneration(activeChatId, {
         prompt: currentPrompt,
         brain_provider: provider,
         brain_model: modelId,
         profile_id: autoMode ? "auto" : manualProfileId,
-        modality: effectiveModality,
+        modality:
+          effectiveFormat === "chat_story" ||
+          effectiveFormat === "series_tutorial" ||
+          effectiveFormat === "cine_video"
+            ? "video"
+            : effectiveFormat === "image"
+              ? "image"
+              : effectiveModality,
         image_engine: imageEngine,
         video_engine: videoEngine,
         checkpoint_name:
@@ -650,6 +680,7 @@ export function App() {
           effectiveModality === "image" && currentAsset && currentMask ? currentMask.id : null,
         auto_route: autoMode,
         lock_modality: autoMode && (animateLocked || currentAsset?.asset_type === "video"),
+        creative_format: effectiveFormat,
         params: Object.keys(mergedParams).length > 0 ? mergedParams : undefined,
       });
       setPrompt("");
@@ -842,6 +873,7 @@ export function App() {
           modelId={modelId}
           modality={autoMode ? (animateLocked || attachedAsset?.asset_type === "video" ? "video" : "image") : modality}
           autoMode={autoMode}
+          creativeFormat={creativeFormat}
           profileId={profileId}
           imageEngine={imageEngine}
           videoEngine={videoEngine}
@@ -873,6 +905,14 @@ export function App() {
             }
           }}
           onAutoModeChange={(nextAuto) => void handleAutoModeChange(nextAuto)}
+          onCreativeFormatChange={(nextFmt) => {
+            setCreativeFormat(nextFmt);
+            try {
+              window.localStorage.setItem(STORAGE_KEY_CREATIVE_FORMAT, nextFmt);
+            } catch {
+              // ignore storage errors
+            }
+          }}
           onProfileChange={(p) => void handleProfileChange(p)}
           onImageEngineChange={setImageEngine}
           onVideoEngineChange={setVideoEngine}

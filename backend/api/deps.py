@@ -23,6 +23,7 @@ from backend.image_engine import (
 from backend.image_engine.video_utils import cleanup_stale_temp_entries
 from backend.llm import (
     BaseLLMClient,
+    CreativeFormatId,
     ImageEngineId,
     LMStudioClient,
     ModalityId,
@@ -87,6 +88,7 @@ class JobStreamManager:
         quality_preset: str | None = None,
         auto_route: bool = False,
         lock_modality: bool = False,
+        creative_format: CreativeFormatId = "auto",
     ) -> JobState:
         if self.active_job is not None:
             raise RuntimeError(
@@ -120,6 +122,7 @@ class JobStreamManager:
                     quality_preset=quality_preset,
                     auto_route=auto_route,
                     lock_modality=lock_modality,
+                    creative_format=creative_format,
                     progress_callback=on_progress,
                 )
                 job.status = "completed"

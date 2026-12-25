@@ -1,0 +1,727 @@
+"""0-VRAM pixel-faithful WhatsApp viral Chat Story video renderer (Pillow + FFmpeg concat).
+
+Renders authentic WhatsApp chat bubbles with:
+- Classic beige doodle wallpaper in viral centered strip (9:16 Reels/Shorts or 16:9 YouTube) or full chat mode
+- Circular character avatars on left (incoming white bubble) and right (outgoing green bubble + blue ✓✓)
+- Consecutive bubble stacking when the same character sends 2–3 messages in a row
+- Centered WhatsApp group system event pills ("Mike añadió a Carlos", "Carlos salió del grupo")
+- Native Windows Segoe UI Emoji color rendering + smooth 30 fps pop-in slide animation
+- Ultra-fast FFmpeg concat encoding capable of 1–12 minute 1080p stories in seconds at 0 GB VRAM
+"""
+
+from __future__ import annotations
+
+import math
+import subprocess
+from pathlib import Path
+from typing import Any, Literal
+
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+from backend.image_engine.video_utils import find_ffmpeg_executable
+from backend.llm.chat_story_director import ChatCharacterSpec, ChatMessageItem
+
+_FONT_REG_CANDIDATES = (
+    "C:/Windows/Fonts/segoeui.ttf",
+    "C:/Windows/Fonts/arial.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+)
+_FONT_BOLD_CANDIDATES = (
+    "C:/Windows/Fonts/segoeuib.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+)
+_FONT_EMOJI_CANDIDATES = (
+    "C:/Windows/Fonts/seguiemj.ttf",
+)
+
+
+def _load_font(candidates: tuple[str, ...], size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for path in candidates:
+        if Path(path).exists():
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def _hex_to_rgb(hex_color: str, fallback: tuple[int, int, int] = (29, 136, 184)) -> tuple[int, int, int]:
+    s = (hex_color or "").strip().lstrip("#")
+    if len(s) == 6:
+        try:
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+        except ValueError:
+            pass
+    return fallback
+
+
+def _is_emoji_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0x1F300 <= cp <= 0x1FAFF
+        or 0x2600 <= cp <= 0x27BF
+        or cp in (0xFE0F, 0x200D)
+    )
+
+
+def _split_text_emoji_runs(text: str) -> list[tuple[str, bool]]:
+    """Split text into contiguous normal-text runs and emoji runs for native color emoji rendering."""
+    runs: list[tuple[str, bool]] = []
+    buf = ""
+    cur_emoji: bool | None = None
+    for ch in text:
+        is_em = _is_emoji_char(ch)
+        if cur_emoji is None:
+            cur_emoji = is_em
+            buf = ch
+        elif is_em == cur_emoji:
+            buf += ch
+        else:
+            runs.append((buf, cur_emoji))
+            buf = ch
+            cur_emoji = is_em
+    if buf and cur_emoji is not None:
+        runs.append((buf, cur_emoji))
+    return runs
+
+
+def _measure_mixed_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    text_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    emoji_font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None,
+) -> int:
+    total = 0.0
+    for seg, is_em in _split_text_emoji_runs(text):
+        fnt = emoji_font if (is_em and emoji_font is not None) else text_font
+        try:
+            total += draw.textlength(seg, font=fnt)
+        except Exception:  # noqa: BLE001
+            bb = draw.textbbox((0, 0), seg, font=fnt)
+            total += max(0, bb[2] - bb[0])
+    return math.ceil(total)
+
+
+def _draw_mixed_line(
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[int, int],
+    text: str,
+    *,
+    text_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    emoji_font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None,
+    fill: tuple[int, int, int],
+) -> None:
+    x, y = float(xy[0]), float(xy[1])
+    for seg, is_em in _split_text_emoji_runs(text):
+        if is_em and emoji_font is not None:
+            try:
+                draw.text((x, y + 7), seg, font=emoji_font, embedded_color=True)
+            except TypeError:
+                draw.text((x, y), seg, font=text_font, fill=fill)
+            try:
+                x += draw.textlength(seg, font=emoji_font)
+            except Exception:  # noqa: BLE001
+                bb = draw.textbbox((0, 0), seg, font=emoji_font)
+                x += max(0, bb[2] - bb[0])
+        else:
+            draw.text((x, y), seg, font=text_font, fill=fill)
+            try:
+                x += draw.textlength(seg, font=text_font)
+            except Exception:  # noqa: BLE001
+                bb = draw.textbbox((0, 0), seg, font=text_font)
+                x += max(0, bb[2] - bb[0])
+
+
+def _wrap_mixed_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    *,
+    max_width: int,
+    text_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    emoji_font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None,
+) -> list[str]:
+    words = text.split()
+    if not words:
+        return [""]
+    lines: list[str] = []
+    cur = words[0]
+    for w in words[1:]:
+        cand = f"{cur} {w}"
+        if _measure_mixed_width(draw, cand, text_font, emoji_font) <= max_width:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = w
+    lines.append(cur)
+    return lines
+
+
+def _build_whatsapp_doodle_tile(width: int, height: int) -> Image.Image:
+    """Create the iconic warm beige WhatsApp wallpaper with subtle geometric/icon doodles."""
+    img = Image.new("RGB", (width, height), (236, 229, 221))
+    draw = ImageDraw.Draw(img)
+    ink = (223, 214, 203)
+    step = 118
+    for row, y in enumerate(range(-20, height + step, step)):
+        x_off = (step // 2) if (row % 2 == 1) else 0
+        for col, x in enumerate(range(-20 + x_off, width + step, step)):
+            kind = (row * 5 + col * 3) % 6
+            if kind == 0:
+                # Tiny chat bubble outline
+                draw.rounded_rectangle((x, y, x + 38, y + 26), radius=8, outline=ink, width=2)
+                draw.polygon([(x + 6, y + 26), (x + 14, y + 26), (x + 4, y + 34)], outline=ink)
+            elif kind == 1:
+                # Tiny smiley circle
+                draw.ellipse((x + 6, y + 4, x + 34, y + 32), outline=ink, width=2)
+                draw.ellipse((x + 14, y + 13, x + 17, y + 16), fill=ink)
+                draw.ellipse((x + 23, y + 13, x + 26, y + 16), fill=ink)
+                draw.arc((x + 13, y + 15, x + 27, y + 26), 15, 165, fill=ink, width=2)
+            elif kind == 2:
+                # Tiny heart / diamond spark
+                draw.polygon([(x + 20, y + 4), (x + 32, y + 18), (x + 20, y + 32), (x + 8, y + 18)], outline=ink)
+            elif kind == 3:
+                # Tiny phone/camera outline
+                draw.rounded_rectangle((x + 4, y + 8, x + 38, y + 32), radius=5, outline=ink, width=2)
+                draw.ellipse((x + 15, y + 14, x + 27, y + 26), outline=ink, width=2)
+            elif kind == 4:
+                # Tiny musical note / waves
+                draw.ellipse((x + 8, y + 22, x + 18, y + 30), outline=ink, width=2)
+                draw.line((x + 18, y + 26, x + 18, y + 6, x + 32, y + 10, x + 32, y + 22), fill=ink, width=2)
+            else:
+                # Tiny star burst
+                cx, cy = x + 20, y + 18
+                draw.line((cx - 10, cy, cx + 10, cy), fill=ink, width=2)
+                draw.line((cx, cy - 10, cx, cy + 10), fill=ink, width=2)
+                draw.line((cx - 6, cy - 6, cx + 6, cy + 6), fill=ink, width=2)
+                draw.line((cx - 6, cy + 6, cx + 6, cy - 6), fill=ink, width=2)
+    return img
+
+
+def _make_circular_avatar(
+    avatar_path: Path | None,
+    *,
+    name: str,
+    color_hex: str,
+    size: int,
+) -> Image.Image:
+    """Create a crisp anti-aliased circular RGBA avatar from an image or fallback monogram."""
+    ss = size * 2
+    if avatar_path is not None and avatar_path.exists():
+        try:
+            with Image.open(avatar_path) as im:
+                rgb = ImageOps.exif_transpose(im).convert("RGB")
+                fitted = ImageOps.fit(rgb, (ss, ss), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35))
+        except OSError:
+            fitted = None
+    else:
+        fitted = None
+
+    if fitted is None:
+        base_rgb = _hex_to_rgb(color_hex)
+        fitted = Image.new("RGB", (ss, ss), base_rgb)
+        d = ImageDraw.Draw(fitted)
+        # Subtle inner highlight ring
+        hl = tuple(min(255, c + 28) for c in base_rgb)
+        d.ellipse((10, 10, ss - 10, ss - 10), outline=hl, width=6)
+        initials = "".join(w[0].upper() for w in name.split()[:2]) or "?"
+        fnt = _load_font(_FONT_BOLD_CANDIDATES, int(ss * 0.42))
+        bb = d.textbbox((0, 0), initials, font=fnt)
+        tw, th = bb[2] - bb[0], bb[3] - bb[1]
+        d.text(((ss - tw) / 2 - bb[0], (ss - th) / 2 - bb[1]), initials, font=fnt, fill=(255, 255, 255))
+
+    mask = Image.new("L", (ss, ss), 0)
+    md = ImageDraw.Draw(mask)
+    md.ellipse((2, 2, ss - 3, ss - 3), fill=255)
+
+    out_ss = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
+    out_ss.paste(fitted, (0, 0), mask)
+    return out_ss.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def _draw_double_check(draw: ImageDraw.ImageDraw, x: int, y: int, scale: float = 1.0) -> None:
+    """Draw WhatsApp crisp blue read-receipt double checkmarks (✓✓)."""
+    blue = (83, 189, 235)
+    w = max(2, round(2.4 * scale))
+    # First check
+    p1 = (x, y + round(6 * scale))
+    p2 = (x + round(4.5 * scale), y + round(11 * scale))
+    p3 = (x + round(13 * scale), y + round(1 * scale))
+    draw.line([p1, p2, p3], fill=blue, width=w, joint="curve")
+    # Second check shifted +7px right
+    dx = round(7 * scale)
+    q1 = (x + dx + round(1.5 * scale), y + round(8 * scale))
+    q2 = (x + dx + round(4.5 * scale), y + round(11 * scale))
+    q3 = (x + dx + round(13 * scale), y + round(1 * scale))
+    draw.line([q1, q2, q3], fill=blue, width=w, joint="curve")
+
+
+def _measure_and_draw_bubble(
+    canvas: Image.Image | None,
+    *,
+    msg: ChatMessageItem,
+    char: ChatCharacterSpec,
+    strip_w: int,
+    y_top: int,
+    avatar_size: int,
+    show_tail_and_avatar: bool,
+    avatar_img: Image.Image | None,
+    name_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    text_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    emoji_font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None,
+    time_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    y_offset_anim: int = 0,
+    opacity_scale: float = 1.0,
+) -> int:
+    """Measure bubble height (when `canvas` is None) or draw the WhatsApp bubble onto `canvas`."""
+    probe = ImageDraw.Draw(canvas if canvas is not None else Image.new("RGB", (16, 16)))
+    margin_x = max(28, int(strip_w * 0.036))
+    gap_avatar = max(18, int(strip_w * 0.020))
+    pad_x = 26
+    pad_top = 14
+    pad_bot = 16
+    max_bubble_w = int(strip_w - margin_x * 2 - avatar_size - gap_avatar - 24)
+    max_text_w = max(240, max_bubble_w - pad_x * 2 - 20)
+
+    lines = _wrap_mixed_text(
+        probe,
+        msg.text_es,
+        max_width=max_text_w,
+        text_font=text_font,
+        emoji_font=emoji_font,
+    )
+    name_bb = probe.textbbox((0, 0), char.name, font=name_font)
+    name_w = max(0, name_bb[2] - name_bb[0])
+    name_h = max(22, name_bb[3] - name_bb[1])
+
+    line_h = int(getattr(text_font, "size", 36) * 1.32)
+    text_block_h = max(line_h, len(lines) * line_h)
+
+    ts_bb = probe.textbbox((0, 0), msg.timestamp_label, font=time_font)
+    ts_w = max(0, ts_bb[2] - ts_bb[0])
+    ts_h = max(18, ts_bb[3] - ts_bb[1])
+    check_w = 34 if char.side == "right" else 0
+    meta_w = ts_w + check_w + 18
+
+    line_widths = [_measure_mixed_width(probe, ln, text_font, emoji_font) for ln in lines]
+    max_line_w = max(line_widths) if line_widths else 120
+    last_line_w = line_widths[-1] if line_widths else 120
+
+    # Inline timestamp on last line if it fits comfortably; otherwise tuck cleanly on right bottom
+    inline_ts = (last_line_w + meta_w + 16) <= max_text_w
+    content_w = max(
+        name_w + 40,
+        max_line_w,
+        (last_line_w + meta_w + 16) if inline_ts else max(max_line_w, meta_w + 20),
+    )
+    bubble_w = min(max_bubble_w, max(260, content_w + pad_x * 2))
+    bubble_h = pad_top + name_h + 8 + text_block_h + (0 if inline_ts else ts_h + 6) + pad_bot
+
+    if canvas is None:
+        return max(bubble_h, avatar_size if show_tail_and_avatar else bubble_h)
+
+    y0 = y_top + y_offset_anim
+    is_right = char.side == "right"
+    if is_right:
+        av_x = strip_w - margin_x - avatar_size
+        bx1 = av_x - gap_avatar
+        bx0 = bx1 - bubble_w
+        fill_rgb = (217, 253, 211)  # Authentic WhatsApp outgoing light green (#D9FDD3)
+    else:
+        av_x = margin_x
+        bx0 = av_x + avatar_size + gap_avatar
+        bx1 = bx0 + bubble_w
+        fill_rgb = (255, 255, 255)  # Authentic WhatsApp incoming white
+
+    by0 = y0
+    by1 = y0 + bubble_h
+
+    layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    ld = ImageDraw.Draw(layer)
+
+    # Soft bottom elevation shadow
+    ld.rounded_rectangle(
+        (bx0, by0 + 4, bx1, by1 + 4),
+        radius=22,
+        fill=(120, 114, 106, int(48 * opacity_scale)),
+    )
+    # Bubble body
+    ld.rounded_rectangle(
+        (bx0, by0, bx1, by1),
+        radius=22,
+        fill=(*fill_rgb, int(255 * opacity_scale)),
+    )
+    # Classic WhatsApp directional tail
+    if show_tail_and_avatar:
+        if is_right:
+            ld.polygon(
+                [(bx1 - 12, by1 - 24), (bx1 + 14, by1 - 2), (bx1 - 18, by1)],
+                fill=(*fill_rgb, int(255 * opacity_scale)),
+            )
+        else:
+            ld.polygon(
+                [(bx0 + 12, by1 - 24), (bx0 - 14, by1 - 2), (bx0 + 18, by1)],
+                fill=(*fill_rgb, int(255 * opacity_scale)),
+            )
+
+    # Sender name in signature color
+    name_rgb = _hex_to_rgb(char.name_color_hex)
+    ld.text((bx0 + pad_x, by0 + pad_top - name_bb[1]), char.name, font=name_font, fill=(*name_rgb, 255))
+
+    # Message text lines + color emojis
+    cur_y = by0 + pad_top + name_h + 8
+    for ln in lines:
+        _draw_mixed_line(
+            ld,
+            (bx0 + pad_x, cur_y),
+            ln,
+            text_font=text_font,
+            emoji_font=emoji_font,
+            fill=(17, 27, 33),
+        )
+        cur_y += line_h
+
+    # Bottom-right timestamp + optional blue double checks
+    ts_x = bx1 - pad_x - ts_w - check_w
+    ts_y = by1 - pad_bot - ts_h + 2
+    ld.text((ts_x, ts_y - ts_bb[1]), msg.timestamp_label, font=time_font, fill=(102, 119, 129, 255))
+    if is_right:
+        _draw_double_check(ld, ts_x + ts_w + 8, ts_y + 3, scale=1.15)
+
+    # Circular avatar
+    if show_tail_and_avatar and avatar_img is not None:
+        av_y = by0 + 4
+        if opacity_scale < 0.99:
+            faded = avatar_img.copy()
+            alpha = faded.getchannel("A").point(lambda p: int(p * opacity_scale))
+            faded.putalpha(alpha)
+            layer.alpha_composite(faded, (av_x, av_y))
+        else:
+            layer.alpha_composite(avatar_img, (av_x, av_y))
+
+    canvas.alpha_composite(layer)
+    return max(bubble_h, avatar_size if show_tail_and_avatar else bubble_h)
+
+
+def _draw_system_pill(
+    canvas: Image.Image,
+    *,
+    text: str,
+    strip_w: int,
+    y_center: int,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    y_offset_anim: int = 0,
+) -> None:
+    """Draw a centered WhatsApp group system notification pill ('Mike añadió a Carlos')."""
+    d = ImageDraw.Draw(canvas)
+    bb = d.textbbox((0, 0), text, font=font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    px, py = 26, 12
+    pw, ph = min(strip_w - 80, tw + px * 2), th + py * 2
+    x0 = (strip_w - pw) // 2
+    y0 = y_center - ph // 2 + y_offset_anim
+    d.rounded_rectangle((x0, y0 + 2, x0 + pw, y0 + ph + 2), radius=16, fill=(160, 152, 144, 70))
+    d.rounded_rectangle((x0, y0, x0 + pw, y0 + ph), radius=16, fill=(247, 245, 242, 245))
+    d.text(
+        (x0 + (pw - tw) // 2 - bb[0], y0 + (ph - th) // 2 - bb[1]),
+        text,
+        font=font,
+        fill=(84, 101, 111, 255),
+    )
+
+
+def render_chat_story_video(
+    *,
+    messages: list[ChatMessageItem],
+    message_durations_s: list[float],
+    characters: list[ChatCharacterSpec],
+    avatar_paths: dict[str, Path | None],
+    output_path: Path,
+    work_dir: Path,
+    group_name_es: str = "El Grupo",
+    aspect_ratio: Literal["9:16", "16:9"] = "9:16",
+    layout_mode: Literal["viral_strip", "full_chat"] = "viral_strip",
+    fps: int = 30,
+) -> dict[str, Any]:
+    """Render a 1080p WhatsApp viral chat story MP4 (0 VRAM) synced to exact per-message durations."""
+    if not messages:
+        raise ValueError("La historia de chat no tiene mensajes para renderizar.")
+
+    is_portrait = aspect_ratio == "9:16"
+    width, height = (1080, 1920) if is_portrait else (1920, 1080)
+    strip_w = width if is_portrait else 1420
+    strip_x0 = (width - strip_w) // 2
+
+    scale = 1.0 if is_portrait else 1.08
+    avatar_size = int(96 * scale)
+    name_font = _load_font(_FONT_BOLD_CANDIDATES, int(28 * scale))
+    text_font = _load_font(_FONT_REG_CANDIDATES, int(39 * scale))
+    emoji_font = _load_font(_FONT_EMOJI_CANDIDATES, int(37 * scale))
+    time_font = _load_font(_FONT_REG_CANDIDATES, int(23 * scale))
+    sys_font = _load_font(_FONT_BOLD_CANDIDATES, int(25 * scale))
+    header_title_font = _load_font(_FONT_BOLD_CANDIDATES, int(34 * scale))
+    header_sub_font = _load_font(_FONT_REG_CANDIDATES, int(22 * scale))
+
+    char_map = {c.name: c for c in characters}
+    fallback_char = characters[0]
+    avatars: dict[str, Image.Image] = {
+        c.name: _make_circular_avatar(
+            avatar_paths.get(c.slug) or avatar_paths.get(c.name),
+            name=c.name,
+            color_hex=c.name_color_hex,
+            size=avatar_size,
+        )
+        for c in characters
+    }
+
+    # Pre-render reusable WhatsApp doodle tile
+    doodle_bg = _build_whatsapp_doodle_tile(strip_w, height)
+    frames_dir = work_dir / "chat_frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    # Track visible bubble stack per beat:
+    # - In `viral_strip` mode (exact @whatsupmike.ig look): stack up to 3 consecutive messages from
+    #   the same speaker; when speaker changes or a system_event fires, start a fresh crisp strip!
+    # - In `full_chat` mode: show a rolling window of the latest 5–6 messages inside a full phone UI.
+    visible_window: list[ChatMessageItem] = []
+    concat_entries: list[tuple[Path, float]] = []
+    total_duration_s = 0.0
+    pop_steps = 5
+    pop_frame_s = 1.0 / float(fps)
+
+    def _compose_frame(
+        window: list[ChatMessageItem],
+        *,
+        anim_progress: float,
+    ) -> Image.Image:
+        frame = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+        if layout_mode == "full_chat":
+            strip_img = doodle_bg.copy().convert("RGBA")
+            # WhatsApp classic teal header bar
+            header_h = 128 if is_portrait else 102
+            hd = ImageDraw.Draw(strip_img)
+            hd.rectangle((0, 0, strip_w, header_h), fill=(7, 94, 84, 255))
+            hd.text((34, 22), group_name_es, font=header_title_font, fill=(255, 255, 255, 255))
+            members_str = ", ".join(c.name for c in characters[:5])
+            hd.text((34, 68), members_str, font=header_sub_font, fill=(210, 236, 232, 255))
+
+            # Measure total block height to anchor smoothly
+            gap_y = 18
+            heights: list[int] = []
+            for j, item in enumerate(window):
+                if item.kind == "system_event":
+                    heights.append(64)
+                else:
+                    c_item = char_map.get(item.speaker, fallback_char)
+                    show_av = (j == 0) or (window[j - 1].kind != "message") or (window[j - 1].speaker != item.speaker)
+                    heights.append(
+                        _measure_and_draw_bubble(
+                            None,
+                            msg=item,
+                            char=c_item,
+                            strip_w=strip_w,
+                            y_top=0,
+                            avatar_size=avatar_size,
+                            show_tail_and_avatar=show_av,
+                            avatar_img=None,
+                            name_font=name_font,
+                            text_font=text_font,
+                            emoji_font=emoji_font,
+                            time_font=time_font,
+                        )
+                    )
+            avail_h = height - header_h - 60
+            total_h = sum(heights) + gap_y * max(0, len(heights) - 1)
+            cur_y = header_h + 36 if total_h <= avail_h else (height - 40 - total_h)
+            for j, item in enumerate(window):
+                is_newest = j == len(window) - 1
+                ease = 1.0 - (1.0 - anim_progress) ** 3
+                y_anim = round((1.0 - ease) * 28) if is_newest else 0
+                op = max(0.25, ease) if is_newest else 1.0
+                if item.kind == "system_event":
+                    _draw_system_pill(
+                        strip_img,
+                        text=item.text_es,
+                        strip_w=strip_w,
+                        y_center=cur_y + heights[j] // 2,
+                        font=sys_font,
+                        y_offset_anim=y_anim,
+                    )
+                else:
+                    c_item = char_map.get(item.speaker, fallback_char)
+                    show_av = (j == 0) or (window[j - 1].kind != "message") or (window[j - 1].speaker != item.speaker)
+                    _measure_and_draw_bubble(
+                        strip_img,
+                        msg=item,
+                        char=c_item,
+                        strip_w=strip_w,
+                        y_top=cur_y,
+                        avatar_size=avatar_size,
+                        show_tail_and_avatar=show_av,
+                        avatar_img=avatars.get(c_item.name),
+                        name_font=name_font,
+                        text_font=text_font,
+                        emoji_font=emoji_font,
+                        time_font=time_font,
+                        y_offset_anim=y_anim,
+                        opacity_scale=op,
+                    )
+                cur_y += heights[j] + gap_y
+            frame.alpha_composite(strip_img, (strip_x0, 0))
+            return frame.convert("RGB")
+
+        # ── `viral_strip` mode: exact centered WhatsApp band on sleek black canvas (like @whatsupmike.ig) ──
+        pad_band_y = 34
+        gap_y = 14
+        heights = []
+        for j, item in enumerate(window):
+            if item.kind == "system_event":
+                heights.append(66)
+            else:
+                c_item = char_map.get(item.speaker, fallback_char)
+                show_av = (j == 0) or (window[j - 1].kind != "message") or (window[j - 1].speaker != item.speaker)
+                heights.append(
+                    _measure_and_draw_bubble(
+                        None,
+                        msg=item,
+                        char=c_item,
+                        strip_w=strip_w,
+                        y_top=0,
+                        avatar_size=avatar_size,
+                        show_tail_and_avatar=show_av,
+                        avatar_img=None,
+                        name_font=name_font,
+                        text_font=text_font,
+                        emoji_font=emoji_font,
+                        time_font=time_font,
+                    )
+                )
+
+        band_h = max(210, sum(heights) + gap_y * max(0, len(heights) - 1) + pad_band_y * 2)
+        band_h = min(height - 160, band_h)
+        band = doodle_bg.crop((0, 0, strip_w, band_h)).convert("RGBA")
+
+        cur_y = (band_h - (sum(heights) + gap_y * max(0, len(heights) - 1))) // 2
+        for j, item in enumerate(window):
+            is_newest = j == len(window) - 1
+            ease = 1.0 - (1.0 - anim_progress) ** 3
+            y_anim = round((1.0 - ease) * 26) if is_newest else 0
+            op = max(0.25, ease) if is_newest else 1.0
+            if item.kind == "system_event":
+                _draw_system_pill(
+                    band,
+                    text=item.text_es,
+                    strip_w=strip_w,
+                    y_center=cur_y + heights[j] // 2,
+                    font=sys_font,
+                    y_offset_anim=y_anim,
+                )
+            else:
+                c_item = char_map.get(item.speaker, fallback_char)
+                show_av = (j == 0) or (window[j - 1].kind != "message") or (window[j - 1].speaker != item.speaker)
+                _measure_and_draw_bubble(
+                    band,
+                    msg=item,
+                    char=c_item,
+                    strip_w=strip_w,
+                    y_top=cur_y,
+                    avatar_size=avatar_size,
+                    show_tail_and_avatar=show_av,
+                    avatar_img=avatars.get(c_item.name),
+                    name_font=name_font,
+                    text_font=text_font,
+                    emoji_font=emoji_font,
+                    time_font=time_font,
+                    y_offset_anim=y_anim,
+                    opacity_scale=op,
+                )
+            cur_y += heights[j] + gap_y
+
+        band_y0 = (height - band_h) // 2
+        frame.alpha_composite(band, (strip_x0, band_y0))
+        return frame.convert("RGB")
+
+    for idx, msg in enumerate(messages):
+        dur_s = max(0.45, float(message_durations_s[idx]) if idx < len(message_durations_s) else 2.2)
+        if layout_mode == "viral_strip":
+            if (
+                msg.kind == "message"
+                and visible_window
+                and visible_window[-1].kind == "message"
+                and visible_window[-1].speaker == msg.speaker
+                and len(visible_window) < 3
+            ):
+                visible_window = [*visible_window, msg]
+            else:
+                visible_window = [msg]
+        else:
+            visible_window = [*visible_window, msg][-6:]
+
+        # Smooth 5-frame pop-in animation (~0.17s) + crisp hold frame for exact spoken duration
+        anim_total_s = 0.0
+        for step_i in range(pop_steps):
+            prog = (step_i + 1) / float(pop_steps + 1)
+            pop_img = _compose_frame(visible_window, anim_progress=prog)
+            pop_path = frames_dir / f"m{idx:04d}_p{step_i}.png"
+            pop_img.save(pop_path, compress_level=1)
+            concat_entries.append((pop_path, pop_frame_s))
+            anim_total_s += pop_frame_s
+
+        hold_s = max(0.20, dur_s - anim_total_s)
+        hold_img = _compose_frame(visible_window, anim_progress=1.0)
+        hold_path = frames_dir / f"m{idx:04d}_hold.png"
+        hold_img.save(hold_path, compress_level=1)
+        concat_entries.append((hold_path, hold_s))
+        total_duration_s += anim_total_s + hold_s
+
+    # Write FFmpeg concat demuxer script (repeating final frame per FFmpeg concat spec)
+    concat_file = work_dir / "chat_frames.ffconcat"
+    lines_out = ["ffconcat version 1.0"]
+    for img_p, seg_d in concat_entries:
+        safe_p = str(img_p.resolve()).replace("\\", "/").replace("'", "'\\''")
+        lines_out.append(f"file '{safe_p}'")
+        lines_out.append(f"duration {seg_d:.4f}")
+    if concat_entries:
+        last_safe = str(concat_entries[-1][0].resolve()).replace("\\", "/").replace("'", "'\\''")
+        lines_out.append(f"file '{last_safe}'")
+    concat_file.write_text("\n".join(lines_out) + "\n", encoding="utf-8")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_bin = find_ffmpeg_executable()
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(concat_file),
+        "-vf",
+        f"fps={fps},format=yuv420p",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "19",
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+    if proc.returncode != 0 or not output_path.exists() or output_path.stat().st_size < 2048:
+        err = (proc.stderr or proc.stdout or "ffmpeg chat render failed").strip()[:300]
+        raise RuntimeError(f"Error renderizando Historia de Chat: {err}")
+
+    return {
+        "rendered": True,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "duration_s": round(total_duration_s, 3),
+        "message_count": len(messages),
+    }

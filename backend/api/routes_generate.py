@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from backend.api.deps import ContainerDep
 from backend.core.profiles import PROFILES
 from backend.image_engine.publishing import Profile, export_only, export_path, prepare_export
-from backend.llm import AUTO_PROFILE_ID, ImageEngineId, ModalityId, VideoEngineId
+from backend.llm import AUTO_PROFILE_ID, CreativeFormatId, ImageEngineId, ModalityId, VideoEngineId
 
 router = APIRouter(tags=["generation"])
 
@@ -50,6 +50,7 @@ class GenerateRequest(BaseModel):
     mask_asset_id: str | None = None
     auto_route: bool = False
     lock_modality: bool = False
+    creative_format: CreativeFormatId = "auto"
     params: GenerateParamsInput | None = None
 
 
@@ -188,6 +189,7 @@ async def start_generation(
             quality_preset=payload.quality_preset,
             auto_route=payload.auto_route,
             lock_modality=payload.lock_modality,
+            creative_format=payload.creative_format,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

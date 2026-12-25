@@ -1,0 +1,708 @@
+"""Multi-voice WhatsApp Chat Story execution pipeline (1–12 min viral stories, 0-VRAM video render).
+
+Flow:
+1. Script multi-character conversation in Spanish (multi-act for 3–12 min stories).
+2. Resolve each character's voice from `Biblia -> Voces` or `Biblia -> Personajes` (linked voice),
+   auto-designing & persisting a reusable voice on first use so every character keeps 100% voice
+   identity across the entire 12-minute video AND future episodes.
+3. Synthesize dialogue in safe GPU batches (F5-TTS Spanish cloning ~1.8 GB VRAM peak).
+4. Resolve each character's circular avatar from `Biblia -> Personajes` (or generate 1 compact
+   512x512 avatar with Z-Image-Turbo and save to `Biblia` for future reuse; instant crisp monogram
+   fallback if ComfyUI unavailable).
+5. Render 1080p WhatsApp viral strip (or full chat) MP4 on CPU (`0 GB VRAM`) synced to the exact
+   millisecond of every spoken voice line + WhatsApp notification pop SFX + -14 LUFS mastering.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import logging
+import shutil
+import time
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+logger = logging.getLogger(__name__)
+
+from backend.audio_engine import (
+    AudioScript,
+    DialogueLine,
+    SynthesizedLine,
+    VoiceCharacter,
+    mix_audio_into_video,
+)
+from backend.audio_engine.sfx_engine import build_chat_story_sfx_track_wav
+from backend.core.series_pipeline import normalize_spanish_text_for_tts
+from backend.image_engine import (
+    MediaGenerationCancelledError,
+    PipelineProgressEvent,
+    ProgressCallback,
+    publishing,
+)
+from backend.image_engine.chat_story_renderer import render_chat_story_video
+from backend.image_engine.video_utils import probe_video_metadata
+from backend.llm.base import GenerationParams, PromptPlan
+from backend.llm.chat_story_director import (
+    ChatStoryIntent,
+    plan_chat_story,
+)
+
+if TYPE_CHECKING:
+    from backend.core.orchestrator import KronosOrchestrator, OrchestrationResult
+
+
+async def run_chat_story_pipeline(
+    orch: KronosOrchestrator,
+    *,
+    chat: dict[str, Any],
+    user_prompt: str,
+    chat_intent: ChatStoryIntent,
+    provider: Literal["lmstudio", "ollama"],
+    model_id: str,
+    brain_failover_chain: list[tuple[Literal["lmstudio", "ollama"], str]],
+    preferred_image_engine: Literal["z_image_turbo", "flux_kontext", "sdxl_checkpoint"],
+    progress_callback: ProgressCallback | None = None,
+) -> OrchestrationResult:
+    """Execute the complete multi-voice WhatsApp viral Chat Story pipeline."""
+    from backend.core.orchestrator import OrchestrationResult
+
+    chat_id = str(chat["id"])
+    pipeline_t0 = time.perf_counter()
+    stage_t0 = pipeline_t0
+
+    user_msg = orch.repo.add_message(chat_id=chat_id, role="user", content=user_prompt)
+    gen = orch.repo.create_generation(
+        chat_id=chat_id,
+        user_message_id=user_msg["id"],
+        modality="video",
+        mode="video",
+        brain_provider=provider,
+        brain_model=model_id,
+        profile_id="auto",
+        engine_name="kronos_chat_story",
+        checkpoint_name="whatsapp_multi_voice_v1",
+    )
+    gen_id = str(gen["id"])
+    orch._active_generation_id = gen_id
+    orch._cancel_requested_for.discard(gen_id)
+
+    async def emit(
+        stage: str,
+        status: Literal["running", "completed", "failed", "cancelled", "skipped"],
+        message: str,
+        *,
+        step: int | None = None,
+        total_steps: int | None = None,
+        progress_pct: float | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        if progress_callback is None:
+            return
+        snap = await orch.vram.get_snapshot()
+        now = time.perf_counter()
+        ev = PipelineProgressEvent(
+            generation_id=gen_id,
+            stage=stage,
+            status=status,
+            message=message,
+            step=step,
+            total_steps=total_steps,
+            progress_pct=progress_pct,
+            elapsed_ms=int((now - pipeline_t0) * 1000),
+            stage_elapsed_ms=int((now - stage_t0) * 1000),
+            vram_used_mb=snap.gpu.vram_used_mb if snap.gpu.available else None,
+            vram_free_mb=snap.gpu.vram_free_mb if snap.gpu.available else None,
+            ram_available_mb=snap.ram.ram_available_mb,
+            timestamp=datetime.now(UTC).isoformat(),
+            details=details or {},
+        )
+        await progress_callback(ev)
+
+    current_stage_id: int | None = None
+    current_stage_name = "chat_story_plan"
+
+    async def begin_stage(stage_name: str, message: str) -> int:
+        nonlocal stage_t0, current_stage_id, current_stage_name
+        stage_t0 = time.perf_counter()
+        snap = await orch.vram.get_snapshot()
+        row = orch.repo.start_stage(
+            generation_id=gen_id,
+            stage_name=stage_name,
+            vram_used_mb=snap.gpu.vram_used_mb if snap.gpu.available else None,
+            ram_used_mb=snap.ram.ram_used_mb,
+        )
+        sid = int(row["id"])
+        current_stage_id = sid
+        current_stage_name = stage_name
+        await emit(stage_name, "running", message)
+        return sid
+
+    async def end_stage(
+        stage_id: int,
+        stage_name: str,
+        message: str,
+        *,
+        status: Literal["completed", "failed", "skipped"] = "completed",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        nonlocal current_stage_id
+        snap = await orch.vram.get_snapshot()
+        dur_ms = int((time.perf_counter() - stage_t0) * 1000)
+        orch.repo.finish_stage(
+            stage_id,
+            status=status,
+            duration_ms=dur_ms,
+            vram_used_mb=snap.gpu.vram_used_mb if snap.gpu.available else None,
+            ram_used_mb=snap.ram.ram_used_mb,
+            details=details or {},
+        )
+        if current_stage_id == stage_id:
+            current_stage_id = None
+        await emit(stage_name, status, message, details=details)
+
+    work_dir = orch.settings.temp_dir / f"chat_story_{gen_id[:10]}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    comfy_used = False
+
+    async with orch.vram.gpu_lock:
+        try:
+            # ── Stage 1: Multi-Character Spanish Script (Multi-Act for up to 12 min) ──
+            orch._check_cancelled(gen_id)
+            st_plan = await begin_stage(
+                "chat_story_plan",
+                f"Escribiendo historia de chat ({chat_intent.genre} · ~{chat_intent.target_duration_s}s)...",
+            )
+            saved_voices = orch.series_bible.list_voices()
+            saved_entities = orch.series_bible.list_entities(kind="character")
+            voice_names = tuple(v.name for v in saved_voices)
+            char_names = tuple(e.name for e in saved_entities)
+
+            await orch.vram.prepare_for_llm(provider)
+            llm_client = orch.get_llm_client(provider)
+            plan = None
+            attempts = brain_failover_chain or [(provider, model_id)]
+            for cand_prov, cand_model in attempts:
+                try:
+                    c_client = orch.get_llm_client(cand_prov)
+                    await c_client.ensure_model_loaded(cand_model)
+                    plan = await plan_chat_story(
+                        llm_client=c_client,
+                        model_id=cand_model,
+                        user_prompt=user_prompt,
+                        intent=chat_intent,
+                        available_voice_names=voice_names,
+                        known_character_names=char_names,
+                    )
+                    provider, model_id = cand_prov, cand_model
+                    llm_client = c_client
+                    break
+                except Exception as exc:  # noqa: BLE001 - safe failover across installed brains
+                    logger.debug("Chat story brain candidate %s/%s failed: %s", cand_prov, cand_model, exc)
+                    continue
+
+            if plan is None:
+                plan = await plan_chat_story(
+                    llm_client=llm_client,
+                    model_id=model_id,
+                    user_prompt=user_prompt,
+                    intent=chat_intent,
+                    available_voice_names=voice_names,
+                    known_character_names=char_names,
+                )
+
+            # Free LLM VRAM before TTS / avatars
+            with contextlib.suppress(Exception):
+                await llm_client.unload_all()
+
+            await end_stage(
+                st_plan,
+                "chat_story_plan",
+                f"Guión '{plan.story_title_es}': {len(plan.characters)} personajes · {len(plan.messages)} mensajes.",
+                details={
+                    "story_title": plan.story_title_es,
+                    "group_name": plan.group_name_es,
+                    "characters": [c.name for c in plan.characters],
+                    "message_count": len(plan.messages),
+                },
+            )
+
+            # ── Stage 2: Resolve Named Voices & Batched Multi-Speaker Spanish TTS ──
+            orch._check_cancelled(gen_id)
+            st_tts = await begin_stage(
+                "audio_tts",
+                f"Grabando voces de {len(plan.characters)} personajes ({len(plan.messages)} líneas)...",
+            )
+
+            # Resolve reusable voice references per character from Biblia -> Voces / Personajes
+            explicit_prompt_voice = orch.series_bible.find_matching_voice(user_prompt)
+            voice_by_slug = {v.slug: v for v in saved_voices}
+            entity_by_slug = {e.slug: e for e in saved_entities}
+
+            speaker_ids: dict[str, str] = {}
+            voice_refs: dict[str, dict[str, str]] = {}
+            cast_specs: list[VoiceCharacter] = []
+            reused_voices: dict[str, str] = {}
+
+            for idx_c, char in enumerate(plan.characters):
+                sid = f"chat_{char.slug}"
+                speaker_ids[char.name] = sid
+                cast_specs.append(
+                    VoiceCharacter(
+                        speaker_id=sid,
+                        voice_description=char.voice_description,
+                        language="Spanish",
+                    )
+                )
+
+                # Priority 1: Voice in Biblia -> Voces with exact character name/slug
+                chosen_v = voice_by_slug.get(char.slug)
+                # Priority 2: Character in Biblia -> Personajes with linked named voice
+                if chosen_v is None and char.slug in entity_by_slug:
+                    chosen_v = orch.series_bible.resolve_entity_linked_voice(entity_by_slug[char.slug])
+                # Priority 3: If user wrote "con mi voz" / "con la voz de X" and it's the protagonist (right side)
+                if chosen_v is None and explicit_prompt_voice is not None and char.side == "right":
+                    chosen_v = explicit_prompt_voice
+
+                if chosen_v is not None:
+                    wav_p = orch.series_bible.resolve_path(chosen_v.wav_path)
+                    if wav_p is not None and wav_p.exists():
+                        voice_refs[sid] = {
+                            "ref_wav": str(wav_p.resolve()),
+                            "ref_text": chosen_v.ref_text,
+                        }
+                        reused_voices[char.name] = chosen_v.name
+                        continue
+
+                # Priority 4: Per-chat / cross-chat saved voice bank reference
+                bank_refs = orch.voice_bank.resolve_references_for_script(
+                    chat_id=f"chat_cast_{char.slug}",
+                    script=AudioScript(
+                        foley_prompt="",
+                        cast=[cast_specs[-1]],
+                        dialogue_lines=[DialogueLine(speaker_id=sid, text="hola", start_s=0.0, on_camera=False)],
+                        music_prompt="",
+                    ),
+                    allow_single_fallback=True,
+                )
+                if sid in bank_refs:
+                    voice_refs[sid] = bank_refs[sid]
+                    reused_voices[char.name] = f"cast:{char.name}"
+
+            # Build spoken dialogue lines only for `kind == "message"` items
+            spoken_indices: list[int] = []
+            spoken_specs: list[DialogueLine] = []
+            for idx_m, msg in enumerate(plan.messages):
+                if msg.kind != "message":
+                    continue
+                sid = speaker_ids.get(msg.speaker) or next(iter(speaker_ids.values()))
+                clean_txt = normalize_spanish_text_for_tts(msg.spoken_es or msg.text_es)
+                if not clean_txt:
+                    continue
+                spoken_indices.append(idx_m)
+                spoken_specs.append(
+                    DialogueLine(
+                        speaker_id=sid,
+                        text=clean_txt,
+                        start_s=float(len(spoken_specs) * 3.0),
+                        on_camera=False,
+                    )
+                )
+
+            tts_dir = work_dir / "tts"
+            tts_dir.mkdir(parents=True, exist_ok=True)
+            synth_by_msg_idx: dict[int, SynthesizedLine] = {}
+
+            if spoken_specs and orch.tts_client.detect_capabilities().get("available"):
+                # Process in chunks of 20 lines so 12-minute stories (140+ lines) stay fast,
+                # emit progress, and reuse the first generated clip of any new speaker via F5-TTS!
+                chunk_size = 20
+                for start_k in range(0, len(spoken_specs), chunk_size):
+                    orch._check_cancelled(gen_id)
+                    batch_specs = spoken_specs[start_k : start_k + chunk_size]
+                    batch_msg_idxs = spoken_indices[start_k : start_k + chunk_size]
+                    batch_dir = tts_dir / f"batch_{start_k:04d}"
+                    batch_dir.mkdir(parents=True, exist_ok=True)
+
+                    batch_script = AudioScript(
+                        foley_prompt="",
+                        cast=cast_specs,
+                        dialogue_lines=batch_specs,
+                        music_prompt="",
+                    )
+                    try:
+                        batch_out = await orch.tts_client.synthesize_script(
+                            script=batch_script,
+                            output_dir=batch_dir,
+                            voice_references=voice_refs,
+                        )
+                    except RuntimeError:
+                        batch_out = []
+                        for local_i, one_spec in enumerate(batch_specs):
+                            one_dir = batch_dir / f"one_{local_i:02d}"
+                            one_dir.mkdir(parents=True, exist_ok=True)
+                            try:
+                                one_res = await orch.tts_client.synthesize_script(
+                                    script=AudioScript(
+                                        foley_prompt="",
+                                        cast=cast_specs,
+                                        dialogue_lines=[one_spec],
+                                        music_prompt="",
+                                    ),
+                                    output_dir=one_dir,
+                                    voice_references=voice_refs,
+                                )
+                                if one_res:
+                                    batch_out.append(one_res[0].model_copy(update={"index": local_i}))
+                            except RuntimeError:
+                                continue
+
+                    for synth_ln in batch_out:
+                        if 0 <= synth_ln.index < len(batch_msg_idxs):
+                            orig_idx = batch_msg_idxs[synth_ln.index]
+                            synth_by_msg_idx[orig_idx] = synth_ln
+                            # Lock voice identity for any new speaker on their very first synthesized line!
+                            if (
+                                synth_ln.speaker_id not in voice_refs
+                                and synth_ln.wav_path.exists()
+                                and synth_ln.duration_s >= 0.9
+                            ):
+                                char_slug = synth_ln.speaker_id.removeprefix("chat_")
+                                prof = orch.voice_bank.register_voice(
+                                    chat_id=f"chat_cast_{char_slug}",
+                                    speaker_id=synth_ln.speaker_id,
+                                    source_wav=synth_ln.wav_path,
+                                    ref_text=synth_ln.text,
+                                    voice_description="",
+                                    duration_s=synth_ln.duration_s,
+                                    sample_rate=synth_ln.sample_rate,
+                                    overwrite=False,
+                                )
+                                if prof is not None:
+                                    voice_refs[synth_ln.speaker_id] = {
+                                        "ref_wav": prof.ref_wav_path,
+                                        "ref_text": prof.ref_text,
+                                    }
+
+                    pct = min(98.0, ((start_k + len(batch_specs)) / max(1, len(spoken_specs))) * 100.0)
+                    await emit(
+                        "audio_tts",
+                        "running",
+                        f"Voces grabadas: {min(start_k + len(batch_specs), len(spoken_specs))}/{len(spoken_specs)} líneas...",
+                        progress_pct=round(pct, 1),
+                    )
+
+            # Build exact timeline: every bubble starts right when its pop SFX plays, followed by speech + pause
+            message_durations_s: list[float] = []
+            aligned_dialogue: list[SynthesizedLine] = []
+            sfx_events: list[tuple[float, str]] = []
+            char_side_map = {c.name: c.side for c in plan.characters}
+            cursor_s = 0.0
+            for idx_m, msg in enumerate(plan.messages):
+                if msg.kind == "system_event":
+                    sfx_events.append((cursor_s + 0.02, "system"))
+                    seg_dur = 1.45
+                    message_durations_s.append(seg_dur)
+                    cursor_s += seg_dur
+                else:
+                    side = char_side_map.get(msg.speaker, "left")
+                    sfx_events.append((cursor_s + 0.02, "outgoing" if side == "right" else "incoming"))
+                    ln = synth_by_msg_idx.get(idx_m)
+                    if ln is not None and ln.duration_s > 0.2:
+                        speech_start = round(cursor_s + 0.14, 3)
+                        aligned_dialogue.append(ln.model_copy(update={"start_s": speech_start}))
+                        seg_dur = round(0.14 + float(ln.duration_s) + float(msg.pause_after_s), 3)
+                    else:
+                        words = max(3, len(msg.text_es.split()))
+                        seg_dur = round(max(1.4, words / 2.6 + float(msg.pause_after_s)), 3)
+                    message_durations_s.append(seg_dur)
+                    cursor_s += seg_dur
+
+            total_planned_s = round(max(2.0, cursor_s), 3)
+            await end_stage(
+                st_tts,
+                "audio_tts",
+                f"Voces listas ({len(aligned_dialogue)}/{len(spoken_specs)} líneas · ~{total_planned_s:.1f}s totales).",
+                status="completed" if aligned_dialogue else "skipped",
+                details={
+                    "synthesized_lines": len(aligned_dialogue),
+                    "total_duration_s": total_planned_s,
+                    "reused_voices": reused_voices,
+                },
+            )
+
+            # ── Stage 3: Resolve or Generate Circular Character Avatars (reused via Biblia) ──
+            orch._check_cancelled(gen_id)
+            avatar_paths: dict[str, Path | None] = {}
+            chars_needing_avatar = []
+            for char in plan.characters:
+                saved_ent = entity_by_slug.get(char.slug)
+                if saved_ent is not None:
+                    ref_p = orch.series_bible.resolve_path(saved_ent.reference_image_path)
+                    if ref_p is not None and ref_p.exists():
+                        avatar_paths[char.slug] = ref_p
+                        continue
+                chars_needing_avatar.append(char)
+
+            if chars_needing_avatar:
+                st_av = await begin_stage(
+                    "chat_avatars",
+                    f"Preparando avatares de {len(chars_needing_avatar)} personaje(s)...",
+                )
+                av_dir = work_dir / "avatars"
+                av_dir.mkdir(parents=True, exist_ok=True)
+                z_ok = bool(orch.settings.detect_local_z_image_assets().get("available"))
+                generated_av = 0
+                if z_ok:
+                    try:
+                        await orch.vram.prepare_for_comfyui(enforce_thresholds=False)
+                        comfy_used = True
+                        for idx_a, char in enumerate(chars_needing_avatar):
+                            orch._check_cancelled(gen_id)
+                            av_plan = PromptPlan(
+                                modality="image",
+                                mode="t2i",
+                                profile_id="realism",
+                                image_engine="z_image_turbo",
+                                checkpoint_name=orch.settings.z_image_turbo_unet,
+                                scene_context=char.avatar_prompt_en[:180],
+                                positive_prompt=char.avatar_prompt_en,
+                                negative_prompt="text, watermark, blurry, multiple faces",
+                                edit_instruction="",
+                                assistant_reply="",
+                                reasoning=f"Avatar de chat para {char.name}",
+                                params=GenerationParams(
+                                    width=512,
+                                    height=512,
+                                    steps=6,
+                                    guidance=1.0,
+                                    seed=int(uuid.uuid4().int % 2_000_000_000),
+                                    sampler_name="res_multistep",
+                                    scheduler="simple",
+                                    denoise=1.0,
+                                    use_fast_lora=False,
+                                    detailer_mode="off",
+                                    shift=3.0,
+                                ),
+                                brain_provider=provider,
+                                brain_model=model_id,
+                            )
+                            res_av = await orch.image_engine.execute(
+                                plan=av_plan,
+                                generation_id=f"{gen_id[:8]}_av{idx_a}",
+                                output_dir=av_dir,
+                            )
+                            if res_av.output_path.exists():
+                                avatar_paths[char.slug] = res_av.output_path
+                                generated_av += 1
+                                # Save avatar into Biblia -> Personajes so future stories reuse the exact icon!
+                                orch.series_bible.upsert_entity(
+                                    name=char.name,
+                                    kind="character",
+                                    visual_prompt_en=char.avatar_prompt_en,
+                                    source_image_path=res_av.output_path,
+                                    voice_speaker_id=(
+                                        f"voice:{char.linked_voice_slug}"
+                                        if char.linked_voice_slug
+                                        else f"chat_{char.slug}"
+                                    ),
+                                    voice_description=char.voice_description,
+                                    gender=char.gender,
+                                    chat_id=chat_id,
+                                )
+                    except MediaGenerationCancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - safe fallback to monogram avatars
+                        logger.debug("Chat story avatar generation skipped cleanly: %s", exc)
+                    finally:
+                        if comfy_used:
+                            with contextlib.suppress(Exception):
+                                await orch.vram.release_comfyui(free_memory=True)
+                            comfy_used = False
+                await end_stage(
+                    st_av,
+                    "chat_avatars",
+                    f"Avatares listos ({generated_av} nuevos generados, resto reutilizados/monograma).",
+                    details={"generated_avatars": generated_av},
+                )
+
+            # ── Stage 4: 0-VRAM 1080p WhatsApp Video Render (CPU Pillow + FFmpeg concat) ──
+            orch._check_cancelled(gen_id)
+            st_render = await begin_stage(
+                "chat_story_render",
+                f"Renderizando chat estilo WhatsApp ({len(plan.messages)} mensajes · {plan.aspect_ratio} · 0 VRAM)...",
+            )
+            silent_mp4 = work_dir / "chat_story_silent.mp4"
+            render_info = await asyncio.to_thread(
+                render_chat_story_video,
+                messages=plan.messages,
+                message_durations_s=message_durations_s,
+                characters=plan.characters,
+                avatar_paths=avatar_paths,
+                output_path=silent_mp4,
+                work_dir=work_dir,
+                group_name_es=plan.group_name_es,
+                aspect_ratio=plan.aspect_ratio,
+                layout_mode=plan.layout_mode,
+                fps=30,
+            )
+            await end_stage(
+                st_render,
+                "chat_story_render",
+                f"Video WhatsApp renderizado ({render_info['width']}×{render_info['height']} · {render_info['duration_s']:.1f}s).",
+                details=render_info,
+            )
+
+            # ── Stage 5: Notification SFX + Optional Ambient Music + -14 LUFS Mastering ──
+            orch._check_cancelled(gen_id)
+            st_mix = await begin_stage(
+                "audio_mix",
+                "Mezclando voces, sonidos de notificación WhatsApp y masterizando a -14 LUFS...",
+            )
+            sfx_wav = work_dir / "whatsapp_sfx.wav"
+            sfx_info = await asyncio.to_thread(
+                build_chat_story_sfx_track_wav,
+                duration_s=float(render_info["duration_s"]),
+                message_events=sfx_events,
+                output_path=sfx_wav,
+            )
+            foley_path = sfx_wav if sfx_info.get("created") else None
+
+            music_path: Path | None = None
+            if plan.music_prompt_en and orch.music_client.detect_capabilities().get("available"):
+                with contextlib.suppress(Exception):
+                    cand_music = work_dir / "ambient_music.wav"
+                    m_res = await orch.music_client.generate_music(
+                        prompt=plan.music_prompt_en,
+                        duration_s=min(90.0, float(render_info["duration_s"])),
+                        output_path=cand_music,
+                    )
+                    if m_res.get("generated") and cand_music.exists():
+                        music_path = cand_music
+
+            final_out = orch.settings.outputs_dir / f"{gen_id}.mp4"
+            shutil.copy2(silent_mp4, final_out)
+            if aligned_dialogue or foley_path is not None or music_path is not None:
+                await asyncio.to_thread(
+                    mix_audio_into_video,
+                    video_path=final_out,
+                    dialogue_lines=aligned_dialogue,
+                    foley_path=foley_path,
+                    music_path=music_path,
+                    target_lufs=-14.0,
+                )
+
+            await end_stage(
+                st_mix,
+                "audio_mix",
+                f"Audio masterizado a -14 LUFS ({len(aligned_dialogue)} voces + {len(sfx_events)} pops WhatsApp).",
+                details={
+                    "dialogue_lines": len(aligned_dialogue),
+                    "sfx_events": len(sfx_events),
+                    "has_music": music_path is not None,
+                },
+            )
+
+            # Register final MP4 asset in SQLite
+            meta = await asyncio.to_thread(probe_video_metadata, final_out)
+            final_w = int(meta.get("width") or render_info["width"])
+            final_h = int(meta.get("height") or render_info["height"])
+            final_fps = round(float(meta.get("fps") or 30))
+            final_dur_ms = int(meta.get("duration_ms") or round(float(render_info["duration_s"]) * 1000))
+            final_frames = max(1, round((final_dur_ms / 1000.0) * final_fps))
+            sha = hashlib.sha256(final_out.read_bytes()).hexdigest()
+
+            output_asset = orch.repo.create_asset(
+                chat_id=chat_id,
+                asset_type="video",
+                role="output",
+                file_path=f"outputs/{final_out.name}",
+                original_filename=f"kronos_chat_{gen_id[:8]}.mp4",
+                mime_type="video/mp4",
+                width=final_w,
+                height=final_h,
+                duration_ms=final_dur_ms,
+                size_bytes=final_out.stat().st_size,
+                sha256=sha,
+            )
+
+            final_params: dict[str, Any] = {
+                "width": final_w,
+                "height": final_h,
+                "fps": final_fps,
+                "frames": final_frames,
+                "duration_s": round(final_dur_ms / 1000.0, 2),
+                "modality": "video",
+                "creative_format": "chat_story",
+                "chat_story": True,
+                "story_title": plan.story_title_es,
+                "group_name": plan.group_name_es,
+                "genre": plan.genre,
+                "layout_mode": plan.layout_mode,
+                "characters": [c.name for c in plan.characters],
+                "message_count": len(plan.messages),
+                "reused_voices": reused_voices,
+                "audio_has_dialogue": bool(aligned_dialogue),
+                "audio_has_sfx": foley_path is not None,
+                "audio_sfx_events": len(sfx_events),
+                "audio_has_music": music_path is not None,
+                "auto_routed": True,
+                "auto_route_reason": chat_intent.reason,
+            }
+
+            if publishing.targets(user_prompt, video=True, size=(final_w, final_h)):
+                await orch._publish(gen_id, user_prompt, output_asset, final_params, progress_callback)
+
+            cast_str = ", ".join(c.name for c in plan.characters)
+            assistant_msg = orch.repo.add_message(
+                chat_id=chat_id,
+                role="assistant",
+                content=(
+                    f"{plan.assistant_reply_es} Elenco: {cast_str} "
+                    f"({len(plan.messages)} mensajes · {final_dur_ms / 1000.0:.1f}s @ {final_fps} fps · {final_w}×{final_h})."
+                ),
+            )
+            total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
+            orch.repo.update_generation(
+                gen_id,
+                status="completed",
+                assistant_message_id=assistant_msg["id"],
+                output_asset_id=output_asset["id"],
+                positive_prompt=f"WhatsApp Chat Story: {plan.story_title_es} ({cast_str})",
+                negative_prompt="",
+                llm_reasoning=plan.reasoning_es,
+                params=final_params,
+                total_duration_ms=total_ms,
+                completed=True,
+            )
+            return OrchestrationResult(
+                generation=orch.repo.get_generation(gen_id),
+                user_message=user_msg,
+                assistant_message=assistant_msg,
+                output_asset=output_asset,
+                total_duration_ms=total_ms,
+            )
+        except Exception as exc:
+            if comfy_used:
+                with contextlib.suppress(Exception):
+                    await orch.vram.release_comfyui(free_memory=True)
+            status_val: Literal["cancelled", "failed"] = (
+                "cancelled" if isinstance(exc, MediaGenerationCancelledError) else "failed"
+            )
+            if current_stage_id is not None:
+                await end_stage(current_stage_id, current_stage_name, str(exc), status="failed")
+            orch.repo.update_generation(
+                gen_id,
+                status=status_val,
+                error_message=str(exc),
+                total_duration_ms=int((time.perf_counter() - pipeline_t0) * 1000),
+                completed=True,
+            )
+            raise
+        finally:
+            orch._active_generation_id = None
+            orch._cancel_requested_for.discard(gen_id)
+            shutil.rmtree(work_dir, ignore_errors=True)

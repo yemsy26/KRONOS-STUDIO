@@ -191,3 +191,79 @@ def build_editorial_sfx_track_wav(
         "event_count": len(events),
         "events": events,
     }
+
+
+def build_chat_story_sfx_track_wav(
+    *,
+    duration_s: float,
+    message_events: list[tuple[float, str]],
+    output_path: Path,
+) -> dict[str, Any]:
+    """Synthesize ultra-fast 0-VRAM WhatsApp message pop/send/system SFX for 1–12 min chat stories.
+
+    `message_events` contains `(start_s, kind)` where `kind` is:
+    - `'incoming'`: crisp warm two-tone WhatsApp incoming bubble pop
+    - `'outgoing'`: soft quick rising send click
+    - `'system'`: neutral soft group notification chime
+    """
+    dur = max(1.0, float(duration_s))
+    n_samples = round(dur * SAMPLE_RATE)
+    # Zero-initialized stereo 16-bit PCM C-buffer (handles 12-minute videos in < 0.05s)
+    pcm = array.array("h", bytearray(n_samples * 4))
+
+    def _add_sample(idx: int, left: float, right: float) -> None:
+        if 0 <= idx < n_samples:
+            pos = idx * 2
+            l_new = pcm[pos] + round(left * 32767)
+            r_new = pcm[pos + 1] + round(right * 32767)
+            pcm[pos] = max(-32767, min(32767, l_new))
+            pcm[pos + 1] = max(-32767, min(32767, r_new))
+
+    for start_s, kind in message_events:
+        base_idx = round(max(0.0, start_s) * SAMPLE_RATE)
+        if kind == "system":
+            n_len = round(0.22 * SAMPLE_RATE)
+            for i in range(n_len):
+                t = i / float(SAMPLE_RATE)
+                env = min(1.0, t / 0.006) * math.exp(-13.0 * t)
+                val = (
+                    0.65 * math.sin(2.0 * math.pi * 660.0 * t)
+                    + 0.35 * math.sin(2.0 * math.pi * 880.0 * t)
+                ) * env * 0.16
+                _add_sample(base_idx + i, val, val)
+        elif kind == "outgoing":
+            n_len = round(0.095 * SAMPLE_RATE)
+            phase = 0.0
+            for i in range(n_len):
+                t = i / float(SAMPLE_RATE)
+                env = min(1.0, t / 0.003) * math.exp(-34.0 * t)
+                freq = 520.0 + 480.0 * (1.0 - math.exp(-42.0 * t))
+                phase += 2.0 * math.pi * freq / float(SAMPLE_RATE)
+                val = math.sin(phase) * env * 0.21
+                _add_sample(base_idx + i, val * 0.92, val * 1.08)
+        else:
+            # Iconic soft incoming message pop (warm rising bubble + tiny harmonic overtone)
+            n_len = round(0.115 * SAMPLE_RATE)
+            phase = 0.0
+            for i in range(n_len):
+                t = i / float(SAMPLE_RATE)
+                env = min(1.0, t / 0.003) * math.exp(-29.0 * t)
+                freq = 390.0 + 410.0 * (1.0 - math.exp(-36.0 * t))
+                phase += 2.0 * math.pi * freq / float(SAMPLE_RATE)
+                val = (math.sin(phase) + 0.18 * math.sin(phase * 2.0)) * env * 0.23
+                _add_sample(base_idx + i, val * 1.06, val * 0.94)
+
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(dest), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(pcm.tobytes())
+
+    return {
+        "created": dest.exists() and dest.stat().st_size > 44,
+        "output_path": dest,
+        "duration_s": round(dur, 3),
+        "event_count": len(message_events),
+    }

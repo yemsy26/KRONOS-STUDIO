@@ -4,6 +4,7 @@ import type {
   BrainProvider,
   ChatSummary,
   ChatThread,
+  CreativeFormatId,
   DetailerCapabilities,
   ExportRecord,
   GenerationParamsOverride,
@@ -172,6 +173,7 @@ export const api = {
       mask_asset_id?: string | null;
       auto_route?: boolean;
       lock_modality?: boolean;
+      creative_format?: CreativeFormatId;
       params?: GenerationParamsOverride;
     },
   ) =>

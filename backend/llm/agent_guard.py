@@ -2081,6 +2081,7 @@ def resolve_autonomous_route(
     default_provider: Literal["lmstudio", "ollama"] = "ollama",
     source_scene_prompt: str | None = None,
     known_entity_names: tuple[str, ...] = (),
+    creative_format: Literal["auto", "image", "cine_video", "series_tutorial", "chat_story"] = "auto",
 ) -> AutonomousRouteDecision:
     """Autonomously pick modality, LLM/VLM brain, and render engine with zero conflicts."""
     normalized, _ = normalize_user_prompt(user_prompt)
@@ -2091,26 +2092,45 @@ def resolve_autonomous_route(
         has_mask=has_mask,
     )
 
+    from backend.llm.chat_story_director import detect_chat_story_request
     from backend.llm.series_director import detect_series_or_educational_request
 
+    wants_chat_story = (
+        not input_is_video
+        and not has_mask
+        and detect_chat_story_request(
+            normalized,
+            force_format=creative_format,
+            has_input_media=has_input_image,
+            has_mask=has_mask,
+        ).enabled
+    )
     series_ready = z_image_available or flux_available or sdxl_available
     wants_hybrid_series = (
-        series_ready
+        creative_format in ("auto", "series_tutorial")
+        and not wants_chat_story
+        and series_ready
         and not input_is_video
         and not has_mask
-        and detect_series_or_educational_request(
-            normalized,
-            has_input_media=has_input_image,
-            input_is_video=input_is_video,
-            has_mask=has_mask,
-            known_entity_names=known_entity_names,
-        ).enabled
+        and (
+            creative_format == "series_tutorial"
+            or detect_series_or_educational_request(
+                normalized,
+                has_input_media=has_input_image,
+                input_is_video=input_is_video,
+                has_mask=has_mask,
+                known_entity_names=known_entity_names,
+            ).enabled
+        )
     )
     video_ready = wan14b_available or wan5b_available
     wants_video_by_text = (
-        wants_hybrid_series
+        wants_chat_story
+        or wants_hybrid_series
+        or (creative_format == "cine_video" and video_ready)
         or (
-            video_ready
+            creative_format == "auto"
+            and video_ready
             and (
                 any(cue in low for cue in VIDEO_INTENT_CUES)
                 or re.search(r"\b\d+(?:[.,]\d+)?\s*(?:minutos?|mins?|segundos?|segs?|s)\b", low)
@@ -2124,7 +2144,7 @@ def resolve_autonomous_route(
     )
     if input_is_video:
         modality: Literal["image", "video"] = "video"
-    elif has_mask:
+    elif has_mask or creative_format == "image":
         modality = "image"
     elif (explicit_video_requested and video_ready) or wants_video_by_text:
         modality = "video"

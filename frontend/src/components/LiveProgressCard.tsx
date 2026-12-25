@@ -30,6 +30,14 @@ const SERIES_STAGE_ORDER: Array<{ id: string; label: string }> = [
   { id: "series_subtitles", label: "Subtítulos" },
 ];
 
+const CHAT_STORY_STAGE_ORDER: Array<{ id: string; label: string }> = [
+  { id: "chat_story_plan", label: "Guion Chat" },
+  { id: "audio_tts", label: "Voces Multi-Voz" },
+  { id: "chat_avatars", label: "Avatares" },
+  { id: "chat_story_render", label: "Render 1080p" },
+  { id: "audio_mix", label: "Audio -14 LUFS" },
+];
+
 interface LiveProgressCardProps {
   startedAtMs: number;
   events: PipelineProgressEvent[];
@@ -66,6 +74,12 @@ export function LiveProgressCard({
     });
   }
 
+  const hasChatStoryStage = events.some(
+    (e) =>
+      e.stage === "chat_story_plan" ||
+      e.stage === "chat_story_render" ||
+      e.stage === "chat_avatars",
+  );
   const hasSeriesStage = events.some(
     (e) =>
       e.stage === "series_plan" ||
@@ -76,7 +90,9 @@ export function LiveProgressCard({
     (e) => e.stage === "keyframe_plan" || e.stage === "keyframe_execute",
   );
   const stageOrder = [
-    ...(hasSeriesStage
+    ...(hasChatStoryStage
+      ? CHAT_STORY_STAGE_ORDER
+      : hasSeriesStage
       ? SERIES_STAGE_ORDER
       : hasKeyframeStage
         ? KEYFRAME_STAGE_ORDER
