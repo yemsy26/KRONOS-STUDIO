@@ -25,6 +25,7 @@ from backend.audio_engine import (
     AudioScript,
     DialogueLine,
     VoiceCharacter,
+    build_editorial_sfx_track_wav,
     build_speech_track_wav,
     mix_audio_into_video,
 )
@@ -44,6 +45,7 @@ from backend.image_engine.motion_engine import (
 from backend.image_engine.motion_graphics import (
     render_graphic_card_clip,
     render_lower_third_png,
+    render_series_thumbnail,
 )
 from backend.image_engine.presenter_engine import (
     PipCorner,
@@ -881,6 +883,8 @@ async def run_hybrid_series_pipeline(
                             height=target_h,
                             fps=fps,
                             backdrop_image=first_backdrop,
+                            template=beat.card_template,
+                            card_data=beat.card_data,
                         )
                     else:
                         ov_png: Path | None = None
@@ -943,7 +947,7 @@ async def run_hybrid_series_pipeline(
                 details={"beat_windows": beat_windows, "total_duration_s": round(total_video_s, 2)},
             )
 
-            # ── Stage 5: Optional Music Bed + Synchronized -14 LUFS Broadcast Mix ──
+            # ── Stage 5: Optional Music Bed + 0-VRAM Editorial Micro-SFX + -14 LUFS Mix ──
             music_path: Path | None = None
             if plan.wants_music and orch.music_client.detect_capabilities().get("available"):
                 orch._check_cancelled(gen_id)
@@ -969,6 +973,22 @@ async def run_hybrid_series_pipeline(
                 else:
                     await end_stage(st_mus, "audio_music", "Música omitida.", status="skipped")
 
+            sfx_path: Path | None = None
+            sfx_events_count = 0
+            if plan.wants_sfx and beat_windows:
+                cand_sfx = series_tmp / "editorial_sfx.wav"
+                sfx_res = await asyncio.to_thread(
+                    build_editorial_sfx_track_wav,
+                    duration_s=total_video_s,
+                    beat_windows=beat_windows,
+                    beat_kinds=[b.kind for b in plan.beats],
+                    beat_templates=[b.card_template for b in plan.beats],
+                    output_path=cand_sfx,
+                )
+                if sfx_res.get("created") and cand_sfx.exists() and cand_sfx.stat().st_size > 44:
+                    sfx_path = cand_sfx
+                    sfx_events_count = int(sfx_res.get("event_count") or 0)
+
             aligned_lines: list[SynthesizedLine] = []
             narration_segments: list[tuple[float, float, str]] = []
             for idx_b, beat in enumerate(plan.beats):
@@ -984,17 +1004,18 @@ async def run_hybrid_series_pipeline(
                     narration_segments.append((voice_start, max(voice_start + 1.0, win_end - 0.25), beat.narration_es))
 
             work_mp4 = stitched_mp4
-            if aligned_lines or music_path is not None:
+            if aligned_lines or music_path is not None or sfx_path is not None:
                 orch._check_cancelled(gen_id)
                 st_mix = await begin_stage(
                     "audio_mix",
-                    "Mezclando narración sincronizada + música con ducking a -14 LUFS...",
+                    "Mezclando narración + micro-SFX editoriales + música con ducking a -14 LUFS...",
                 )
                 mixed_mp4 = series_tmp / "mixed_audio.mp4"
                 await asyncio.to_thread(
                     mix_audio_into_video,
                     video_path=stitched_mp4,
                     dialogue_lines=aligned_lines or None,
+                    foley_path=sfx_path,
                     music_path=music_path,
                     output_path=mixed_mp4,
                     target_lufs=-14.0,
@@ -1003,8 +1024,16 @@ async def run_hybrid_series_pipeline(
                 await end_stage(
                     st_mix,
                     "audio_mix",
-                    f"Audio maestro mezclado a -14 LUFS ({len(aligned_lines)} locuciones sincronizadas).",
-                    details={"has_dialogue": bool(aligned_lines), "has_music": music_path is not None},
+                    (
+                        f"Audio maestro mezclado a -14 LUFS ({len(aligned_lines)} locuciones"
+                        f"{f' + {sfx_events_count} SFX' if sfx_path is not None else ''})."
+                    ),
+                    details={
+                        "has_dialogue": bool(aligned_lines),
+                        "has_sfx": sfx_path is not None,
+                        "sfx_events": sfx_events_count,
+                        "has_music": music_path is not None,
+                    },
                 )
 
             # ── Stage 6: Dynamic Word-by-Word Social Subtitles (CPU, 0 MB VRAM) ──
@@ -1072,6 +1101,44 @@ async def run_hybrid_series_pipeline(
                 sha256=sha256,
             )
 
+            # ── Automatic Cover / Thumbnail PNG (0 VRAM, <0.4s) saved alongside the episode ──
+            thumbnail_asset: dict[str, Any] | None = None
+            if plan.wants_thumbnail:
+                with contextlib.suppress(Exception):
+                    thumb_path = orch.settings.outputs_dir / f"{gen_id}_cover.png"
+                    kicker_map = {
+                        "tutorial": "TUTORIAL",
+                        "mini_series": "MINI SERIE",
+                        "social_explainer": "GUÍA RÁPIDA",
+                        "educational": "EDUCATIVO",
+                    }
+                    hero_scene = next(iter(scene_images.values()), None)
+                    await asyncio.to_thread(
+                        render_series_thumbnail,
+                        output_path=thumb_path,
+                        title_es=plan.series_title_es,
+                        kicker_es=kicker_map.get(series_intent.format_kind, "KRONOS STUDIO"),
+                        aspect_ratio=plan.aspect_ratio,
+                        hero_image=hero_scene,
+                        presenter_image=presenter_portrait_path,
+                    )
+                    if thumb_path.exists() and thumb_path.stat().st_size > 512:
+                        tw_px, th_px = (1080, 1920) if is_portrait else (1280, 720)
+                        with thumb_path.open("rb") as tfh:
+                            t_sha = hashlib.file_digest(tfh, "sha256").hexdigest()
+                        thumbnail_asset = orch.repo.create_asset(
+                            chat_id=chat_id,
+                            role="output",
+                            asset_type="image",
+                            file_path=f"outputs/{thumb_path.name}",
+                            original_filename=thumb_path.name,
+                            mime_type="image/png",
+                            width=tw_px,
+                            height=th_px,
+                            size_bytes=thumb_path.stat().st_size,
+                            sha256=t_sha,
+                        )
+
             final_params: dict[str, Any] = {
                 "width": final_w,
                 "height": final_h,
@@ -1083,6 +1150,7 @@ async def run_hybrid_series_pipeline(
                 "format_kind": series_intent.format_kind,
                 "series_title": plan.series_title_es,
                 "beat_count": len(plan.beats),
+                "card_templates": [b.card_template for b in plan.beats if b.kind == "graphic_card"],
                 "scene_engine": scene_engine,
                 "presenter_mode": plan.wants_presenter,
                 "presenter_name": saved_char_entity.name if saved_char_entity else plan.presenter_name,
@@ -1092,7 +1160,13 @@ async def run_hybrid_series_pipeline(
                 "presenter_lipsynced": presenter_lipsynced,
                 "set_name": saved_set_entity.name if saved_set_entity else "",
                 "audio_has_dialogue": bool(aligned_lines),
+                "audio_has_sfx": sfx_path is not None,
+                "audio_sfx_events": sfx_events_count,
                 "audio_has_music": music_path is not None,
+                "thumbnail_asset_id": thumbnail_asset["id"] if thumbnail_asset else None,
+                "thumbnail_url": (
+                    f"/api/assets/{thumbnail_asset['id']}/file" if thumbnail_asset else None
+                ),
                 "audio_dialogue_lines": [
                     {
                         "speaker_id": speaker_id,

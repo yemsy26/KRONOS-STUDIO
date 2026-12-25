@@ -17,6 +17,7 @@ from backend.audio_engine.audio_mixer import (
 )
 from backend.audio_engine.lipsync_client import LocalLipSyncClient
 from backend.audio_engine.music_client import LocalMusicClient
+from backend.audio_engine.sfx_engine import build_editorial_sfx_track_wav
 from backend.audio_engine.tts_client import LocalTTSClient, SynthesizedLine
 from backend.audio_engine.voice_bank import ChatVoiceBank, VoiceProfile
 
@@ -31,6 +32,7 @@ __all__ = [
     "SynthesizedLine",
     "VoiceCharacter",
     "VoiceProfile",
+    "build_editorial_sfx_track_wav",
     "build_speech_track_wav",
     "detect_audio_intent",
     "has_audio_stream",

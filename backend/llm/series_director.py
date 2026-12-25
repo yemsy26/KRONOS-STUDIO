@@ -13,6 +13,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from backend.db.series_bible import SeriesEntity, slugify_entity_name
+from backend.image_engine.motion_graphics import CardTemplate
 from backend.llm.agent_guard import (
     STATIC_IMAGE_INTENT_CUES,
     looks_like_english_only,
@@ -301,6 +302,8 @@ class SeriesDirectorIntent(BaseModel):
     use_attached_image_as_presenter: bool = False
     wants_subtitles: bool = True
     wants_music: bool = True
+    wants_sfx: bool = True
+    wants_thumbnail: bool = True
     reason: str = ""
 
 
@@ -309,6 +312,8 @@ class SeriesBeat(BaseModel):
 
     index: int = Field(ge=1)
     kind: BeatKind = "illustrated_motion"
+    card_template: CardTemplate = "bullets"
+    card_data: dict[str, Any] = Field(default_factory=dict)
     title_es: str = ""
     narration_es: str = Field(min_length=3)
     bullets_es: list[str] = Field(default_factory=list)
@@ -333,7 +338,9 @@ class SeriesPlan(BaseModel):
         "no vocals, clean background bed"
     )
     wants_music: bool = True
+    wants_sfx: bool = True
     wants_subtitles: bool = True
+    wants_thumbnail: bool = True
     aspect_ratio: Literal["16:9", "9:16"] = "16:9"
     assistant_reply_es: str = ""
     reasoning_es: str = ""
@@ -454,6 +461,7 @@ def detect_series_or_educational_request(
 
     wants_no_subs = any(k in low for k in ("sin subtítulos", "sin subtitulos", "no subtítulos", "no subtitulos"))
     wants_no_music = any(k in low for k in ("sin música", "sin musica", "solo voz", "sin banda sonora"))
+    wants_no_sfx = any(k in low for k in ("sin efectos", "sin sfx", "solo voz"))
     # In Presenter Mode, Beat 1 is the crisp talking presenter (MuseTalk+GFPGAN); skip heavy Wan 2.2
     # unless the user explicitly requested an animated opening hook.
     if wants_presenter:
@@ -479,6 +487,8 @@ def detect_series_or_educational_request(
         use_attached_image_as_presenter=bool(has_input_media and wants_presenter),
         wants_subtitles=not wants_no_subs,
         wants_music=not wants_no_music,
+        wants_sfx=not wants_no_sfx,
+        wants_thumbnail=True,
         reason=(
             f"Auto Híbrido ({fmt} · {beat_count} bloques · {aspect}{presenter_tag} · Audio-First)"
         ),
@@ -496,8 +506,8 @@ def _detect_narrator_gender(user_prompt: str) -> Literal["female", "male", "neut
 
 _PRODUCTION_DIRECTIVE_RE = re.compile(
     r"(?:,?\s*(?:explicad[oa]|narrad[oa]|hech[oa]|grabado|presentad[oa])?\s*(?:y\s+)?)?"
-    r"\b(?:sin\s+m[uú]sica(?:\s+de\s+fondo)?|sin\s+banda\s+sonora|solo\s+voz|"
-    r"sin\s+subt[ií]tulos?|no\s+subt[ií]tulos?|con\s+subt[ií]tulos?|"
+    r"\b(?:sin\s+m[uú]sica(?:\s+de\s+fondo)?|sin\s+banda\s+sonora|sin\s+efectos(?:\s+de\s+sonido)?|"
+    r"sin\s+sfx|solo\s+voz|sin\s+subt[ií]tulos?|no\s+subt[ií]tulos?|con\s+subt[ií]tulos?|"
     r"sin\s+wan|modo\s+ligero|(?:en\s+)?formato\s+(?:vertical|horizontal|9:16|16:9)|"
     r"(?:en\s+|con\s+)?picture[- ]in[- ]picture|(?:en\s+|con\s+)?pip)\b",
     re.IGNORECASE,
@@ -632,8 +642,16 @@ async def plan_series_episode(
         "NEVER mention technical, audio, or formatting directives in `narration_es`, `title_es`, or `bullets_es` "
         "(NEVER say 'sin música', 'sin banda sonora', 'solo voz', 'sin subtítulos', 'sin Wan', '9:16', '16:9', or 'PiP').\n"
         "3. `title_es` MUST be a punchy short SPANISH header (2-5 words, max 38 chars) for that beat.\n"
-        "4. For `graphic_card` beats, `bullets_es` MUST contain 2-4 crisp SPANISH points (max 44 chars each); "
-        "for `illustrated_motion` / `presenter_full` beats, `bullets_es` can be empty `[]`.\n"
+        "4. For `graphic_card` beats, pick the BEST visual `card_template` for that beat's content:\n"
+        "   - `comparison`: two-column A vs B / Myth vs Fact / Before vs After; set `card_data`: "
+        '{"left_title":"...","left_items":["..."],"right_title":"...","right_items":["..."]}\n'
+        "   - `steps`: connected 1->2->3->4 process timeline using `bullets_es` (2-4 crisp Spanish steps)\n"
+        "   - `stat`: giant animated number/KPI; set `card_data`: "
+        '{"stat_value":"80%","stat_label":"<short Spanish context>","stat_percent":80}\n'
+        "   - `code`: dark IDE/terminal snippet for coding/tech tutorials; set `card_data`: "
+        '{"code_filename":"ejemplo.py","code_lines":["line1","line2","line3"]}\n'
+        "   - `bullets`: classic numbered takeaways using `bullets_es` (2-4 crisp Spanish points, max 44 chars each).\n"
+        "   For `illustrated_motion` / `presenter_full` beats, `bullets_es` can be empty `[]`.\n"
         "5. `visual_prompt_en` MUST be 30-60 words of vivid, concrete 100% ENGLISH visual photography/cinematography "
         "describing ONLY the pure subject, environment, lighting, and camera framing for that beat — "
         "NEVER include on-screen text, captions, watermarks, Spanish words, or ANY picture-in-picture, "
@@ -649,6 +667,7 @@ async def plan_series_episode(
         '"assistant_reply_es":"<1 concise Spanish sentence summarizing the planned episode>",'
         '"reasoning_es":"<1 short Spanish sentence explaining structure & pacing>",'
         '"beats":[{"index":1,"kind":"presenter_full|illustrated_motion|graphic_card|hero_video",'
+        '"card_template":"bullets|comparison|steps|stat|code","card_data":{},'
         '"show_pip_presenter":false,"title_es":"<short Spanish header>","narration_es":"<natural Spanish voiceover>",'
         '"bullets_es":["<optional bullet>"],"visual_prompt_en":"<concrete English visual scene>",'
         '"camera_motion":"zoom_in|zoom_out|pan_left|pan_right|pan_up|drift"}]}'
@@ -741,10 +760,28 @@ async def plan_series_episode(
                 bullets: list[str] = []
                 if isinstance(raw_bullets, list):
                     bullets = [_trim_word_boundary(str(b), 52) for b in raw_bullets if str(b).strip()][:4]
-                if kind_raw == "graphic_card" and not bullets:
-                    # Derive concise visual bullets from narration sentences when card forgot bullets
-                    parts = [p.strip() for p in re.split(r"[.;:]+", narration) if len(p.strip()) >= 6]
-                    bullets = [_trim_word_boundary(p, 52) for p in parts[:3]] or [title]
+
+                tpl_raw = str(item.get("card_template") or "bullets").strip().lower()
+                if tpl_raw not in ("bullets", "comparison", "steps", "stat", "code"):
+                    tpl_raw = "bullets"
+                raw_cd = item.get("card_data")
+                card_data: dict[str, Any] = dict(raw_cd) if isinstance(raw_cd, dict) else {}
+
+                if kind_raw == "graphic_card":
+                    # Smart template inference when LLM left default "bullets" on comparison/step/code/stat content
+                    combined_low = f" {title.lower()} {narration.lower()} {' '.join(b.lower() for b in bullets)} "
+                    if tpl_raw == "bullets":
+                        if any(k in combined_low for k in (" vs ", " versus ", "comparaci", "mito y realidad", "antes y despu", "diferencia entre")):
+                            tpl_raw = "comparison"
+                        elif any(k in combined_low for k in ("código", "codigo", "python", "javascript", "terminal", "comando", "git ", "docker ")):
+                            tpl_raw = "code"
+                        elif re.search(r"\b\d+(?:[.,]\d+)?\s*(?:%|x|×|km/s|mil|millones)\b", combined_low):
+                            tpl_raw = "stat"
+                        elif intent.format_kind == "tutorial" and len(bullets) >= 2:
+                            tpl_raw = "steps"
+                    if not bullets and tpl_raw in ("bullets", "steps"):
+                        parts = [p.strip() for p in re.split(r"[.;:]+", narration) if len(p.strip()) >= 6]
+                        bullets = [_trim_word_boundary(p, 52) for p in parts[:3]] or [title]
 
                 vis_en = str(item.get("visual_prompt_en") or "").strip()
                 if kind_raw == "illustrated_motion" and vis_en:
@@ -771,6 +808,8 @@ async def plan_series_episode(
                     SeriesBeat(
                         index=idx_b,
                         kind=kind_raw,  # type: ignore[arg-type]
+                        card_template=tpl_raw,  # type: ignore[arg-type]
+                        card_data=card_data,
                         title_es=title,
                         narration_es=narration,
                         bullets_es=bullets,
@@ -894,7 +933,9 @@ async def plan_series_episode(
         set_prompt_en=set_prompt_en,
         music_prompt_en=music_en,
         wants_music=intent.wants_music,
+        wants_sfx=intent.wants_sfx,
         wants_subtitles=intent.wants_subtitles,
+        wants_thumbnail=intent.wants_thumbnail,
         aspect_ratio=intent.aspect_ratio,
         assistant_reply_es=reply_es,
         reasoning_es=reasoning_es,

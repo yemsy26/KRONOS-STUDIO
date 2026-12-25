@@ -36,6 +36,14 @@ const STAGE_LABELS: Record<string, string> = {
   comfy_boot: "ComfyUI Boot",
   comfy_execute: "Render GPU",
   post_cleanup: "Limpieza GPU",
+  series_plan: "Guion Episodio",
+  audio_tts: "Voz F5-TTS",
+  series_visuals: "Escenarios IA",
+  audio_lipsync: "Presentador Lip-Sync",
+  series_compose: "Montaje 1080p",
+  audio_music: "Música Instrumental",
+  audio_mix: "Mezcla -14 LUFS",
+  series_subtitles: "Subtítulos Karaoke",
   export: "Exportación local",
 };
 
@@ -344,21 +352,31 @@ function AssistantGenerationCard({
     gen?.engine_name === "comfyui_wan22_a14b" ||
     gen?.engine_name === "ffmpeg_stitch" ||
     gen?.output_asset?.asset_type === "video";
+  const isHybridSeries =
+    Boolean(gen?.params?.hybrid_series) || gen?.engine_name === "kronos_hybrid_series";
+  const thumbnailUrl =
+    typeof gen?.params?.thumbnail_url === "string" && gen.params.thumbnail_url.trim().length > 0
+      ? gen.params.thumbnail_url.trim()
+      : null;
   const isStitched = Boolean(gen?.params?.stitched) || gen?.engine_name === "ffmpeg_stitch";
   const isA14bCine =
     gen?.engine_name === "comfyui_wan22_a14b" || gen?.params?.video_engine === "wan22_a14b_cine";
   const isContinuation = Boolean(gen?.params?.is_continuation);
   const stitchedClipCount =
     typeof gen?.params?.clip_count === "number" ? gen.params.clip_count : null;
-  const videoModeLabel = isStitched
-    ? `Escena Unida${stitchedClipCount ? ` (${stitchedClipCount} clips)` : ""}`
-    : isContinuation
-      ? "Continuación"
-      : gen?.params?.video_mode === "t2v_keyframe" || gen?.params?.auto_keyframe_t2v
-        ? "T2V · Keyframe"
-        : gen?.params?.video_mode === "i2v"
-          ? "I2V"
-          : "T2V";
+  const videoModeLabel = isHybridSeries
+    ? gen?.params?.presenter_mode
+      ? "Serie · Presentador"
+      : "Serie Híbrida"
+    : isStitched
+      ? `Escena Unida${stitchedClipCount ? ` (${stitchedClipCount} clips)` : ""}`
+      : isContinuation
+        ? "Continuación"
+        : gen?.params?.video_mode === "t2v_keyframe" || gen?.params?.auto_keyframe_t2v
+          ? "T2V · Keyframe"
+          : gen?.params?.video_mode === "i2v"
+            ? "I2V"
+            : "T2V";
   const videoFrames = typeof gen?.params?.frames === "number" ? gen.params.frames : null;
   const videoFps = typeof gen?.params?.fps === "number" ? gen.params.fps : null;
   const videoShift = typeof gen?.params?.shift === "number" ? gen.params.shift : null;
@@ -375,17 +393,19 @@ function AssistantGenerationCard({
     !isVideo &&
     !isZImage &&
     (gen?.engine_name === "comfyui_sdxl" || gen?.params?.image_engine === "sdxl_checkpoint");
-  const engineShortName = isStitched
-    ? "FFmpeg Concat"
-    : isA14bCine
-      ? "Wan 2.2 Cine 14B"
-      : isVideo
-        ? "Wan 2.2 TI2V 5B"
-        : isZImage
-          ? "Z-Image-Turbo"
-          : isSdxl
-            ? "SDXL"
-            : "FLUX.1 Kontext";
+  const engineShortName = isHybridSeries
+    ? "KRONOS Serie Híbrida"
+    : isStitched
+      ? "FFmpeg Concat"
+      : isA14bCine
+        ? "Wan 2.2 Cine 14B"
+        : isVideo
+          ? "Wan 2.2 TI2V 5B"
+          : isZImage
+            ? "Z-Image-Turbo"
+            : isSdxl
+              ? "SDXL"
+              : "FLUX.1 Kontext";
   const totalStageMs =
     gen?.stages?.reduce((acc, s) => acc + Math.max(0, s.duration_ms ?? 0), 0) ||
     gen?.total_duration_ms ||
@@ -579,6 +599,28 @@ function AssistantGenerationCard({
                 <Download className="h-3.5 w-3.5" />
                 Original {isVideo ? "MP4" : "PNG"}
               </a>
+              {isVideo && thumbnailUrl && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onInspectUrl(thumbnailUrl)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/20"
+                    title="Ver portada automática generada para redes sociales"
+                  >
+                    <Maximize2 className="h-3.5 w-3.5" />
+                    Ver portada
+                  </button>
+                  <a
+                    href={thumbnailUrl}
+                    download={`kronos_portada_${gen.id.slice(0, 8)}.png`}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/20"
+                    title="Descargar miniatura/portada en PNG"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Portada PNG
+                  </a>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => setShowRecipe((v) => !v)}
