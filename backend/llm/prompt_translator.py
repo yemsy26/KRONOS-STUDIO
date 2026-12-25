@@ -63,6 +63,7 @@ from backend.llm.base import (
     VideoEngineId,
     strip_thinking_tags,
 )
+from backend.llm.translation_bridge import LocalTranslationBridge
 
 VIDEO_NEGATIVE_BASELINE = (
     "static image, frozen frame, still photo, blurry, low quality, overexposed, jpeg artifacts, "
@@ -1199,6 +1200,41 @@ def _generate_seed() -> int:
 class PromptTranslator:
     """Translates Spanish/English user chat instructions into validated FLUX.1 Kontext PromptPlans."""
 
+    def __init__(self, *, translation_bridge: LocalTranslationBridge | None = None) -> None:
+        self.translation_bridge = translation_bridge
+
+    def _has_translation_bridge(self) -> bool:
+        return bool(
+            self.translation_bridge is not None
+            and self.translation_bridge.detect_capabilities().get("available")
+        )
+
+    async def _localize_plan_to_spanish(
+        self,
+        plan: PromptPlan,
+        *,
+        fallback_reply: str,
+        user_is_english: bool = False,
+    ) -> PromptPlan:
+        """Translate English LLM chat reply & reasoning into natural Spanish on CPU (0 MB VRAM)."""
+        if user_is_english or not self._has_translation_bridge() or self.translation_bridge is None:
+            return plan
+        reply = plan.assistant_reply
+        if reply:
+            es_reply, _ = await self.translation_bridge.en_to_es(reply)
+            if es_reply and not looks_predominantly_english(es_reply):
+                reply = es_reply
+            elif looks_like_english_only(reply) or looks_predominantly_english(reply):
+                reply = fallback_reply
+        reasoning = plan.reasoning
+        if reasoning:
+            es_reason, _ = await self.translation_bridge.en_to_es(reasoning)
+            if es_reason and not looks_predominantly_english(es_reason):
+                reasoning = es_reason
+        if reply != plan.assistant_reply or reasoning != plan.reasoning:
+            return plan.model_copy(update={"assistant_reply": reply, "reasoning": reasoning})
+        return plan
+
     def build_system_prompt(
         self,
         *,
@@ -1213,6 +1249,7 @@ class PromptTranslator:
         intent: PromptIntentSpec | None = None,
         source_scene_prompt: str | None = None,
         has_mask: bool = False,
+        llm_english_only: bool = False,
     ) -> str:
         engine_label = (
             "SDXL photorealistic checkpoint (real CFG + active negative_prompt)"
@@ -1439,18 +1476,19 @@ class PromptTranslator:
             "- Keep `positive_prompt` concrete and visual (50–100 words, 100% English).\n"
         )
 
+        reply_lang = "English" if llm_english_only else "Spanish"
         json_format_block = (
             '{"scene_context":"<concise English scene/blueprint anchor>",'
             '"positive_prompt":"<direct English visual description>","negative_prompt":"<English avoid list>",'
             '"edit_instruction":"<English edit summary or empty string>",'
             '"edit_region_boxes":[[x1,y1,x2,y2]],"edit_region_label":"<short English label or empty>",'
             '"edit_region_prompt":"<15-35 word patch-only English prompt or empty>",'
-            '"assistant_reply":"<1 Spanish sentence>","reasoning":"<1 short Spanish sentence>"}'
+            f'"assistant_reply":"<1 {reply_lang} sentence>","reasoning":"<1 short {reply_lang} sentence>"}}'
             if allow_auto_mask
             else '{"scene_context":"<concise English scene/blueprint anchor>",'
             '"positive_prompt":"<direct English visual description>","negative_prompt":"<English avoid list>",'
-            '"edit_instruction":"<English edit summary or empty string>","assistant_reply":"<1 Spanish sentence>",'
-            '"reasoning":"<1 short Spanish sentence>"}'
+            f'"edit_instruction":"<English edit summary or empty string>","assistant_reply":"<1 {reply_lang} sentence>",'
+            f'"reasoning":"<1 short {reply_lang} sentence>"}}'
         )
 
         return (
@@ -1473,8 +1511,8 @@ class PromptTranslator:
             "1. `scene_context` MUST be 1 concise English sentence anchoring the current image elements (in edit) or the 6-point subject/setting blueprint (in T2I).\n"
             "2. `positive_prompt` MUST be 100% ENGLISH visual description — never Spanish, never 'I will generate'.\n"
             "3. `negative_prompt` MUST be comma-separated ENGLISH artifacts to avoid.\n"
-            "4. `assistant_reply` MUST be concise Spanish (1 sentence) describing what will be generated.\n"
-            "5. `reasoning` MUST be 1 short Spanish sentence explaining visual choices.\n"
+            f"4. `assistant_reply` MUST be concise {reply_lang} (1 sentence) describing what will be generated.\n"
+            f"5. `reasoning` MUST be 1 short {reply_lang} sentence explaining visual choices.\n"
             "6. Output ONLY a single valid JSON object with NO markdown fences and NO extra text.\n\n"
             "REQUIRED JSON FORMAT:\n"
             f"{json_format_block}"
@@ -1499,6 +1537,7 @@ class PromptTranslator:
         is_continuation: bool = False,
         concept_hints: list[tuple[str, str]] | None = None,
         requested_effects: list[SceneEffectSpec] | None = None,
+        llm_english_only: bool = False,
     ) -> str:
         duration_s = round(frames / max(fps, 1), 1)
         has_requested_effects = bool(requested_effects)
@@ -1691,6 +1730,7 @@ class PromptTranslator:
             eff_lines = "\n".join(f"- {eff.prompt_guidance}" for eff in requested_effects)
             effect_guidance_block = f"\nPHYSICAL EFFECT & LIGHTING INTERACTION:\n{eff_lines}\n"
 
+        reply_lang = "English" if llm_english_only else "Spanish"
         return (
             "You are the Lead Video Cinematographer & Motion Prompt Engineer inside KRONOS STUDIO.\n"
             "Translate the user's request into ONE strict JSON object for ComfyUI running Wan 2.2 TI2V 5B.\n"
@@ -1708,14 +1748,14 @@ class PromptTranslator:
             "2. `positive_prompt` MUST be 100% ENGLISH motion/cinematography description — never Spanish, never 'I will generate'.\n"
             "3. `negative_prompt` MUST be comma-separated ENGLISH video artifacts to avoid (static frame, morphing, flicker, deformed hands).\n"
             "4. `edit_instruction` MUST be empty string `\"\"` for T2V or a 1-sentence ENGLISH motion/effect summary for I2V.\n"
-            "5. `assistant_reply` MUST be concise Spanish (1 sentence) describing the video clip being generated.\n"
-            "6. `reasoning` MUST be 1 short Spanish sentence explaining scene coherence, camera, and motion choices.\n"
+            f"5. `assistant_reply` MUST be concise {reply_lang} (1 sentence) describing the video clip being generated.\n"
+            f"6. `reasoning` MUST be 1 short {reply_lang} sentence explaining scene coherence, camera, and motion choices.\n"
             "7. Output ONLY a single valid JSON object with NO markdown fences and NO extra text.\n\n"
             "REQUIRED JSON FORMAT:\n"
             '{"scene_context":"<concise English scene/blueprint anchor>",'
             '"positive_prompt":"<direct English video motion & camera description>","negative_prompt":"<English video avoid list>",'
-            '"edit_instruction":"<English I2V motion summary or empty string>","assistant_reply":"<1 Spanish sentence>",'
-            '"reasoning":"<1 short Spanish sentence>"}'
+            f'"edit_instruction":"<English I2V motion summary or empty string>","assistant_reply":"<1 {reply_lang} sentence>",'
+            f'"reasoning":"<1 short {reply_lang} sentence>"}}'
         )
 
     async def translate(
@@ -1837,6 +1877,12 @@ class PromptTranslator:
             input_image_path is not None and model_meta is not None and model_meta.supports_vision
         )
 
+        use_bridge = self._has_translation_bridge()
+        llm_prompt_text = clean_prompt
+        if use_bridge and self.translation_bridge is not None and not is_english_input:
+            llm_prompt_text, bridge_in_ms = await self.translation_bridge.es_to_en(clean_prompt)
+            proofread_ms += bridge_in_ms
+
         system_prompt = self.build_system_prompt(
             profile=profile,
             mode=mode,
@@ -1849,6 +1895,7 @@ class PromptTranslator:
             intent=intent,
             source_scene_prompt=source_scene_prompt,
             has_mask=has_mask,
+            llm_english_only=use_bridge,
         )
 
         messages: list[ChatMessageInput] = [
@@ -1862,7 +1909,7 @@ class PromptTranslator:
             if role in ("user", "assistant") and content:
                 messages.append(ChatMessageInput(role=role, content=content[:800]))
 
-        user_instruction = clean_prompt
+        user_instruction = llm_prompt_text
         if is_video_keyframe:
             user_instruction += (
                 "\n[System note: this is a clean opening keyframe for video animation. "
@@ -1921,9 +1968,19 @@ class PromptTranslator:
         )
 
         total_duration_ms = proofread_ms + response.duration_ms
+        engine_display_es = (
+            "SDXL"
+            if image_engine == "sdxl_checkpoint"
+            else ("Z-Image-Turbo" if image_engine == "z_image_turbo" else "FLUX.1 Kontext Dev")
+        )
+        fallback_reply_es = (
+            f"Editando imagen con perfil {profile.name} en {engine_display_es}."
+            if mode == "edit"
+            else f"Generando imagen con perfil {profile.name} en {engine_display_es}."
+        )
         try:
             raw_obj = extract_json_object(response.content)
-            return self._validate_plan(
+            plan = self._validate_plan(
                 raw_obj=raw_obj,
                 profile=profile,
                 preset_id=preset.id,
@@ -1946,6 +2003,12 @@ class PromptTranslator:
                 intent=intent,
                 source_scene_prompt=source_scene_prompt,
                 has_mask=has_mask,
+                allow_english_reply=use_bridge,
+            )
+            return await self._localize_plan_to_spanish(
+                plan,
+                fallback_reply=fallback_reply_es,
+                user_is_english=is_english_input,
             )
         except (PromptTranslationError, ValidationError) as first_err:
             scene_ctx = (
@@ -1969,7 +2032,7 @@ class PromptTranslator:
                 ChatMessageInput(
                     role="user",
                     content=(
-                        f"Original user request: {clean_prompt}{scene_ctx}\n"
+                        f"Original user request: {llm_prompt_text}{scene_ctx}\n"
                         f"Previous attempt error to fix: {first_err}\n"
                         f"Snippet of previous attempt (do NOT repeat errors or loops): {response.content[:350]}"
                     ),
@@ -1987,7 +2050,7 @@ class PromptTranslator:
             total_duration_ms += repair_resp.duration_ms
             try:
                 repaired_obj = extract_json_object(repair_resp.content)
-                return self._validate_plan(
+                plan = self._validate_plan(
                     raw_obj=repaired_obj,
                     profile=profile,
                     preset_id=preset.id,
@@ -2010,6 +2073,12 @@ class PromptTranslator:
                     intent=intent,
                     source_scene_prompt=source_scene_prompt,
                     has_mask=has_mask,
+                    allow_english_reply=use_bridge,
+                )
+                return await self._localize_plan_to_spanish(
+                    plan,
+                    fallback_reply=fallback_reply_es,
+                    user_is_english=is_english_input,
                 )
             except (PromptTranslationError, ValidationError) as second_err:
                 raise PromptTranslationError(
@@ -2078,6 +2147,8 @@ class PromptTranslator:
         concept_hints = resolve_recognizable_concept_hints(clean_spanish)
         requested_effects = detect_scene_effects(clean_spanish)
 
+        use_bridge = self._has_translation_bridge()
+        user_is_english = looks_like_english_only(clean_spanish)
         system_prompt = self.build_video_system_prompt(
             video_mode=video_mode,
             has_vision=has_vision,
@@ -2095,6 +2166,7 @@ class PromptTranslator:
             is_continuation=is_continuation,
             concept_hints=concept_hints,
             requested_effects=requested_effects,
+            llm_english_only=use_bridge,
         )
         messages: list[ChatMessageInput] = [ChatMessageInput(role="system", content=system_prompt)]
         for turn in (chat_history or [])[-4:]:
@@ -2106,8 +2178,12 @@ class PromptTranslator:
 
         wants_on_camera_lipsync = detect_audio_intent(clean_spanish).wants_lipsync
         visual_spanish = strip_spoken_dialogue_for_visuals(clean_spanish)
+        visual_for_llm = visual_spanish
+        if use_bridge and self.translation_bridge is not None and not user_is_english:
+            visual_for_llm, bridge_vid_ms = await self.translation_bridge.es_to_en(visual_spanish)
+            proofread_ms += bridge_vid_ms
         if wants_on_camera_lipsync:
-            visual_spanish += (
+            visual_for_llm += (
                 "\n[LIP-SYNC CANVAS RULE: Keep the character's mouth calmly closed and relaxed "
                 "(focus on natural eye contact, subtle breathing, blinking, hair/rain/atmosphere) — "
                 "NEVER describe speaking, talking, or moving lips in the video prompt, because "
@@ -2116,7 +2192,7 @@ class PromptTranslator:
         messages.append(
             ChatMessageInput(
                 role="user",
-                content=visual_spanish,
+                content=visual_for_llm,
                 image_path=input_image_path if has_vision else None,
             )
         )
@@ -2365,8 +2441,27 @@ class PromptTranslator:
                 context_length=ctx_len,
             )
 
+        engine_label_vid_es = (
+            "Wan 2.2 Cine 14B (LightX2V)"
+            if video_engine == "wan22_a14b_cine"
+            else "Wan 2.2 TI2V 5B"
+        )
+        fallback_vid_reply_es = (
+            f"Continuando escena desde el último cuadro con {engine_label_vid_es}."
+            if is_continuation
+            else (
+                f"Animando imagen con {engine_label_vid_es}."
+                if video_mode == "i2v"
+                else f"Generando video con {engine_label_vid_es}."
+            )
+        )
         try:
-            return _build_validated(extract_json_object(response.content), response.context_length)
+            vid_plan = _build_validated(extract_json_object(response.content), response.context_length)
+            return await self._localize_plan_to_spanish(
+                vid_plan,
+                fallback_reply=fallback_vid_reply_es,
+                user_is_english=user_is_english,
+            )
         except (PromptTranslationError, ValidationError) as first_err:
             scene_ctx = (
                 f"\nVerified starting frame scene: {source_scene_prompt[:550]}"
@@ -2389,7 +2484,7 @@ class PromptTranslator:
                 ChatMessageInput(
                     role="user",
                     content=(
-                        f"User video request: {clean_spanish}{scene_ctx}\n"
+                        f"User video request: {visual_for_llm}{scene_ctx}\n"
                         f"Previous attempt error to fix: {first_err}\n"
                         f"Snippet: {response.content[:300]}"
                     ),
@@ -2406,9 +2501,14 @@ class PromptTranslator:
             )
             total_duration_ms += repair_resp.duration_ms
             try:
-                return _build_validated(
+                vid_plan = _build_validated(
                     extract_json_object(repair_resp.content),
                     repair_resp.context_length or response.context_length,
+                )
+                return await self._localize_plan_to_spanish(
+                    vid_plan,
+                    fallback_reply=fallback_vid_reply_es,
+                    user_is_english=user_is_english,
                 )
             except (PromptTranslationError, ValidationError) as second_err:
                 raise PromptTranslationError(
@@ -2440,6 +2540,7 @@ class PromptTranslator:
         intent: PromptIntentSpec | None = None,
         source_scene_prompt: str | None = None,
         has_mask: bool = False,
+        allow_english_reply: bool = False,
     ) -> PromptPlan:
         positive = str(raw_obj.get("positive_prompt") or "").strip()
         if len(positive) < 12:
@@ -2684,7 +2785,8 @@ class PromptTranslator:
 
         assistant_reply = str(raw_obj.get("assistant_reply") or "").strip()
         if not assistant_reply or (
-            user_prompt
+            not allow_english_reply
+            and user_prompt
             and not looks_like_english_only(user_prompt)
             and (looks_like_english_only(assistant_reply) or looks_predominantly_english(assistant_reply))
         ):

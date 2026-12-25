@@ -41,6 +41,12 @@ from backend.llm.base import (
 )
 from backend.llm.lmstudio_client import LMStudioClient
 from backend.llm.prompt_translator import PromptTranslator
+from backend.llm.translation_bridge import (
+    LocalTranslationBridge,
+    polish_cinema_english,
+    protect_quoted_dialogues,
+    restore_quoted_dialogues,
+)
 from backend.main import create_app
 
 
@@ -434,3 +440,110 @@ async def test_auto_mode_heals_deleted_brain_and_cross_provider_failover(
 
 async def _async_val(value: Any) -> Any:
     return value
+
+
+def test_translation_bridge_dialogue_protection_and_cinema_idioms(tmp_path: Path) -> None:
+    src = 'Haz un video donde la detective dice "Esta ciudad guarda secretos" bajo la lluvia.'
+    protected, mapping = protect_quoted_dialogues(src)
+    assert '"Esta ciudad guarda secretos"' not in protected
+    assert "ZDLGA" in protected
+    restored = restore_quoted_dialogues(
+        "Make a video where the detective says ZDLGA in the rain.", mapping
+    )
+    assert '"Esta ciudad guarda secretos"' in restored
+
+    assert "full-body (head to toe)" in polish_cinema_english(
+        "generates a full-bodied young woman standing",
+        "genera una mujer joven de cuerpo completo de pie",
+    )
+    assert polish_cinema_english("first plane of a face", "primer plano de un rostro") == "close-up shot of a face"
+
+    # Capabilities report unavailable cleanly when model weights are absent
+    settings = Settings(_env_file=None, comfyui_models_root=tmp_path / "models")
+    bridge = LocalTranslationBridge(settings)
+    caps = bridge.detect_capabilities()
+    assert caps["available"] is False
+    assert caps["engine"] == "ctranslate2_marian_int8_cpu"
+
+
+@pytest.mark.asyncio
+async def test_prompt_translator_uses_english_bridge_in_and_spanish_out() -> None:
+    class _StubBridge(LocalTranslationBridge):
+        def __init__(self) -> None:
+            self.es2en_calls: list[str] = []
+            self.en2es_calls: list[str] = []
+
+        def detect_capabilities(self) -> dict[str, Any]:
+            return {"enabled": True, "available": True, "engine": "stub_cpu"}
+
+        async def es_to_en(self, text: str, *, preserve_dialogues: bool = True) -> tuple[str, int]:
+            self.es2en_calls.append(text)
+            return "Generate an image of SpongeBob wearing a Spider-Man superhero costume", 45
+
+        async def en_to_es(self, text: str) -> tuple[str, int]:
+            self.en2es_calls.append(text)
+            if "spider-man" in text.lower():
+                return "Generando una foto realista de Bob Esponja con traje de Spider-Man.", 40
+            return "Mapeo completo del traje rojo y azul preservando el rostro.", 35
+
+    captured_messages: list[list[ChatMessageInput]] = []
+
+    class _EnglishOnlyBrain(_ConfigurableBrainClient):
+        async def chat(
+            self,
+            *,
+            model_id: str,
+            messages: list[ChatMessageInput],
+            temperature: float = 0.35,
+            max_tokens: int = 2048,
+            context_length: int | None = None,
+            json_mode: bool = False,
+        ) -> LLMResponse:
+            captured_messages.append(messages)
+            return LLMResponse(
+                provider="ollama",
+                model=model_id,
+                content=json.dumps(
+                    {
+                        "scene_context": "SpongeBob in Spider-Man suit on a sunny city street.",
+                        "positive_prompt": (
+                            "Full-body shot of SpongeBob dressed completely in Spider-Man's crimson red "
+                            "and royal blue webbed bodysuit covering his torso, arms, gloves, legs, and boots "
+                            "with black spider chest emblem; cheerful porous yellow sponge face visible."
+                        ),
+                        "negative_prompt": "blurry, watermark, text",
+                        "edit_instruction": "",
+                        "assistant_reply": "Generating a realistic photo of SpongeBob wearing a Spider-Man suit.",
+                        "reasoning": "Mapped full red-and-blue suit while keeping unmasked face visible.",
+                    }
+                ),
+                duration_ms=25,
+                context_length=4096,
+            )
+
+    bridge = _StubBridge()
+    brain = _EnglishOnlyBrain(
+        "ollama",
+        [LLMModelInfo(id="english-only:4b", provider="ollama", display_name="english-only:4b")],
+    )
+    translator = PromptTranslator(translation_bridge=bridge)
+    plan = await translator.translate(
+        client=brain,
+        model_id="english-only:4b",
+        user_prompt="genera una imagen de bob esponga con traje de super herore de esparden man",
+        profile_id="auto",
+        modality="image",
+        image_engine="z_image_turbo",
+        quality_preset="fast",
+    )
+    # 1. Input to English-only LLM was translated to clean English & system prompt asked for English reply
+    assert len(bridge.es2en_calls) == 1
+    assert "Spider-Man" in bridge.es2en_calls[0]
+    assert captured_messages[0][0].content.find("<1 English sentence>") != -1
+    assert captured_messages[0][-1].content == "Generate an image of SpongeBob wearing a Spider-Man superhero costume"
+    # 2. Output reply & reasoning translated cleanly back to Spanish; interpreted_spanish stays Spanish
+    assert plan.assistant_reply == "Generando una foto realista de Bob Esponja con traje de Spider-Man."
+    assert plan.reasoning == "Mapeo completo del traje rojo y azul preservando el rostro."
+    assert "Bob Esponja" in plan.interpreted_spanish
+    assert "Spider-Man" in plan.interpreted_spanish
+

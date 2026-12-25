@@ -88,6 +88,8 @@ class Settings(BaseSettings):
     wan_a14b_t2v_lora_low: str = "wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors"
     video_upscale_model: str = "2xNomosUni_span_multijpg_ldl.safetensors"
     lipsync_face_restorer: str = "GFPGANv1.4.pth"
+    translation_models_subdir: str = "translation"
+    translation_bridge_enabled: bool = True
     video_auto_upscale: bool = True
     music_model_dir: str = "musicgen_stereo_medium"
     kronos_kaggle: bool = False

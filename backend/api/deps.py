@@ -30,6 +30,7 @@ from backend.llm import (
     PromptTranslator,
     VideoEngineId,
 )
+from backend.llm.translation_bridge import LocalTranslationBridge
 
 
 @dataclass
@@ -187,7 +188,8 @@ class AppContainer:
         self.image_engine: BaseMediaEngine = image_engine or ComfyUIClient(self.settings)
         if isinstance(self.image_engine, ComfyUIClient) and isinstance(self.vram, VRAMManager):
             self.vram.comfy_url = lambda: self.image_engine.base_url
-        self.translator = PromptTranslator()
+        self.translation_bridge = LocalTranslationBridge(self.settings)
+        self.translator = PromptTranslator(translation_bridge=self.translation_bridge)
         self.orchestrator = KronosOrchestrator(
             repository=self.repo,
             settings=self.settings,
@@ -201,6 +203,7 @@ class AppContainer:
 
     async def shutdown(self) -> None:
         await self.jobs.shutdown()
+        await self.translation_bridge.close()
         if isinstance(self.image_engine, ComfyUIClient):
             self.image_engine.stop_managed_process()
         cleanup_stale_temp_entries(self.settings.temp_dir, max_age_hours=2.0)
