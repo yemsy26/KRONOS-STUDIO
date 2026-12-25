@@ -46,8 +46,10 @@ from backend.llm.base import (
     PromptPlan,
 )
 from backend.llm.series_director import (
+    _sanitize_narration_es,
     detect_series_or_educational_request,
     extract_named_presenter,
+    strip_production_directives_for_script,
 )
 from backend.main import create_app
 
@@ -195,6 +197,23 @@ def test_presenter_detection_name_extraction_and_attached_photo_routing() -> Non
         known_entity_names=("Profesor Kronos",),
     )
     assert route.modality == "video"
+
+    # Production directives ("sin música", "sin subtítulos", "en formato 9:16") must NEVER leak into spoken script
+    brief = strip_production_directives_for_script(
+        "Haz un tutorial con Profesor Kronos sobre energía solar en formato 9:16 sin música y sin subtítulos"
+    )
+    assert "sin música" not in brief.lower()
+    assert "sin subtítulos" not in brief.lower()
+    assert "9:16" not in brief.lower()
+    assert "energía solar" in brief.lower()
+
+    nar1 = _sanitize_narration_es("Así funciona la energía solar, explicado sin música ni complicaciones.")
+    assert "sin música" not in nar1.lower()
+    assert "sin complicaciones" in nar1.lower()
+
+    nar2 = _sanitize_narration_es("Todo explicado de forma clara, sin música de fondo.")
+    assert "sin música" not in nar2.lower()
+    assert nar2.endswith("clara.")
 
 
 def test_presenter_studio_loop_slicing_and_pip_overlay(tmp_path: Path) -> None:

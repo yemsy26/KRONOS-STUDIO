@@ -494,6 +494,32 @@ def _detect_narrator_gender(user_prompt: str) -> Literal["female", "male", "neut
     return "neutral"
 
 
+_PRODUCTION_DIRECTIVE_RE = re.compile(
+    r"(?:,?\s*(?:explicad[oa]|narrad[oa]|hech[oa]|grabado|presentad[oa])?\s*(?:y\s+)?)?"
+    r"\b(?:sin\s+m[uú]sica(?:\s+de\s+fondo)?|sin\s+banda\s+sonora|solo\s+voz|"
+    r"sin\s+subt[ií]tulos?|no\s+subt[ií]tulos?|con\s+subt[ií]tulos?|"
+    r"sin\s+wan|modo\s+ligero|(?:en\s+)?formato\s+(?:vertical|horizontal|9:16|16:9)|"
+    r"(?:en\s+|con\s+)?picture[- ]in[- ]picture|(?:en\s+|con\s+)?pip)\b",
+    re.IGNORECASE,
+)
+
+_SIN_MUSICA_NI_RE = re.compile(
+    r"\bsin\s+(?:m[uú]sica(?:\s+de\s+fondo)?|banda\s+sonora|subt[ií]tulos?)\s+ni\s+",
+    re.IGNORECASE,
+)
+
+
+def strip_production_directives_for_script(text: str) -> str:
+    """Remove studio/technical audio or format directives so the narrator never speaks them aloud."""
+    out = _SIN_MUSICA_NI_RE.sub("sin ", text or "")
+    out = _PRODUCTION_DIRECTIVE_RE.sub(" ", out)
+    out = re.sub(r"\s*,\s*(?=[.,!?]|$)", "", out)
+    out = re.sub(r"\s+([.,!?])", r"\1", out)
+    out = re.sub(r",\s*,+", ", ", out)
+    out = re.sub(r"\s+", " ", out).strip(" ,;-")
+    return out
+
+
 def _sanitize_narration_es(text: str) -> str:
     cleaned = re.sub(
         r"\[[^\]]+\]|\([^)]*(?:música|musica|pausa|efecto|voz|plano)[^)]*\)",
@@ -501,6 +527,7 @@ def _sanitize_narration_es(text: str) -> str:
         text,
         flags=re.IGNORECASE,
     )
+    cleaned = strip_production_directives_for_script(cleaned)
     # Replace em-dashes/semicolons that can trigger early pauses or skips in Spanish TTS
     cleaned = re.sub(r"\s*[—–]\s*", ", ", cleaned)
     cleaned = cleaned.replace(";", ",")
@@ -601,7 +628,9 @@ async def plan_series_episode(
         "STRICT RULES:\n"
         f"1. Create EXACTLY {n} ordered beats (index 1..{n}) flowing naturally from Hook -> Main Topics/Scenes -> Closing.\n"
         f"2. `narration_es` MUST be natural, punchy spoken SPANISH ({words_per_beat} words max, "
-        "1-2 short clear sentences using ONLY commas and periods — NO em-dashes, NO brackets, NO markdown).\n"
+        "1-2 short clear sentences using ONLY commas and periods — NO em-dashes, NO brackets, NO markdown). "
+        "NEVER mention technical, audio, or formatting directives in `narration_es`, `title_es`, or `bullets_es` "
+        "(NEVER say 'sin música', 'sin banda sonora', 'solo voz', 'sin subtítulos', 'sin Wan', '9:16', '16:9', or 'PiP').\n"
         "3. `title_es` MUST be a punchy short SPANISH header (2-5 words, max 38 chars) for that beat.\n"
         "4. For `graphic_card` beats, `bullets_es` MUST contain 2-4 crisp SPANISH points (max 44 chars each); "
         "for `illustrated_motion` / `presenter_full` beats, `bullets_es` can be empty `[]`.\n"
@@ -625,7 +654,8 @@ async def plan_series_episode(
         '"camera_motion":"zoom_in|zoom_out|pan_left|pan_right|pan_up|drift"}]}'
     )
 
-    user_msg = user_prompt.strip()
+    clean_brief = strip_production_directives_for_script(user_prompt) or user_prompt.strip()
+    user_msg = clean_brief
     if (
         translation_bridge is not None
         and translation_bridge.detect_capabilities().get("available")
@@ -752,7 +782,7 @@ async def plan_series_episode(
 
     # Deterministic safe fallback if local LLM failed to produce >= 2 valid beats
     if len(beats_out) < 2:
-        topic_short = re.sub(r"\s+", " ", user_prompt.strip())[:80]
+        topic_short = re.sub(r"\s+", " ", clean_brief)[:80]
         beats_out = [
             SeriesBeat(
                 index=1,
