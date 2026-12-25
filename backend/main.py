@@ -1,4 +1,4 @@
-"""KRONOS STUDIO (V1) FastAPI application entry point."""
+"""KRONOS STUDIO FastAPI application entry point."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from backend import __version__
 from backend.api import AppContainer, chats_router, generate_router, system_router
 from backend.config import PROJECT_ROOT
 
@@ -28,7 +29,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
     app = FastAPI(
         title="KRONOS STUDIO",
-        version="1.0.0",
+        version=__version__,
         description="Local AI image generation and editing studio (LM Studio / Ollama + ComfyUI FLUX.1 Kontext).",
         lifespan=lifespan,
     )

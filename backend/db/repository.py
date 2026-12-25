@@ -183,7 +183,11 @@ class KronosRepository:
             row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
         return dict(row) if row else None
 
-    def get_latest_chat_output_asset(self, chat_id: str) -> dict[str, Any] | None:
+    def list_chat_assets(self, chat_id: str) -> list[dict[str, Any]]:
+        with self.db.read_connection() as conn:
+            return [dict(row) for row in conn.execute("SELECT * FROM assets WHERE chat_id = ?", (chat_id,))]
+
+    def get_latest_chat_output_asset(self, chat_id: str, asset_type: str | None = None) -> dict[str, Any] | None:
         """Return the most recent generated output asset (image or video) in `chat_id`."""
         with self.db.read_connection() as conn:
             row = conn.execute(
@@ -191,10 +195,11 @@ class KronosRepository:
                 SELECT *
                 FROM assets
                 WHERE chat_id = ? AND role = 'output'
+                  AND (? IS NULL OR asset_type = ?)
                 ORDER BY created_at DESC, rowid DESC
                 LIMIT 1
                 """,
-                (chat_id,),
+                (chat_id, asset_type, asset_type),
             ).fetchone()
         return dict(row) if row else None
 

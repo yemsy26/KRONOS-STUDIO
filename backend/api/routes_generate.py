@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from backend.api.deps import ContainerDep
 from backend.core.profiles import PROFILES
+from backend.image_engine.publishing import Profile, export_only, export_path, prepare_export
 from backend.llm import AUTO_PROFILE_ID, ImageEngineId, ModalityId, VideoEngineId
 
 router = APIRouter(tags=["generation"])
@@ -104,6 +105,37 @@ async def get_asset_file(
     )
 
 
+@router.post("/api/chats/{chat_id}/assets/{asset_id}/exports/{profile}")
+async def export_asset(chat_id: str, asset_id: str, profile: Profile, container: ContainerDep) -> dict:
+    asset = container.repo.get_asset(asset_id)
+    if not asset or asset["chat_id"] != chat_id or asset["role"] == "mask":
+        raise HTTPException(status_code=404, detail="Archivo no encontrado en este chat.")
+    if container.jobs.active_job or container.vram.gpu_lock.locked():
+        raise HTTPException(status_code=409, detail="Espera a que termine el trabajo activo e inténtalo de nuevo.")
+    async with container.vram.gpu_lock:
+        container.export_chat_id = chat_id
+        try:
+            return await prepare_export(container.settings.data_path, asset, profile)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Falta el original o una herramienta de conversión.") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail="No se pudo exportar. El original sigue intacto.") from exc
+        finally:
+            container.export_chat_id = None
+
+
+@router.get("/api/assets/{asset_id}/exports/{profile}")
+async def download_export(asset_id: str, profile: Profile, container: ContainerDep) -> FileResponse:
+    asset = container.repo.get_asset(asset_id)
+    if not asset or asset["role"] == "mask":
+        raise HTTPException(status_code=404, detail="Archivo no encontrado.")
+    path = export_path(container.settings.data_path, asset, profile)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Vuelve a preparar la copia para descargarla.")
+    return FileResponse(path, filename=f"kronos_{profile}_{asset_id[:8]}{path.suffix}",
+                        media_type={".mp4": "video/mp4", ".jpg": "image/jpeg", ".webp": "image/webp"}[path.suffix])
+
+
 @router.post("/api/chats/{chat_id}/generate", status_code=202)
 async def start_generation(
     chat_id: str,
@@ -122,7 +154,7 @@ async def start_generation(
         asset = container.repo.get_asset(payload.input_asset_id)
         if not asset or asset["chat_id"] != chat_id:
             raise HTTPException(status_code=422, detail="Archivo adjunto inválido para este chat.")
-        if asset.get("asset_type") == "video" and payload.modality != "video":
+        if asset.get("asset_type") == "video" and payload.modality != "video" and not export_only(payload.prompt):
             raise HTTPException(
                 status_code=422,
                 detail="Un clip de video solo puede usarse en modo Video (Continuar escena).",

@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from backend.api.deps import ContainerDep
 from backend.core.profiles import PROFILES
+from backend.image_engine import publishing
 from backend.llm import AUTO_PROFILE_ID
 
 router = APIRouter(prefix="/api/chats", tags=["chats"])
@@ -128,26 +129,26 @@ async def delete_chat(
     container: ContainerDep,
 ) -> dict[str, Any]:
     active = container.jobs.active_job
+    if container.export_chat_id == chat_id:
+        raise HTTPException(status_code=409, detail="Espera a que termine la exportación de este chat.")
     if active and active.chat_id == chat_id:
         raise HTTPException(
             status_code=409,
             detail="Cancela la generación activa de este chat antes de eliminarlo.",
         )
 
-    thread = container.repo.get_chat_thread(chat_id)
-    if not thread:
+    if not container.repo.get_chat(chat_id):
         raise HTTPException(status_code=404, detail="Chat no encontrado.")
 
     # Collect disk files linked to this chat before cascade delete
-    file_paths: set[str] = set()
-    for msg in thread.get("messages", []):
-        if msg.get("input_asset"):
-            file_paths.add(str(msg["input_asset"]["file_path"]))
-    for gen in thread.get("generations", []):
-        if gen.get("input_asset"):
-            file_paths.add(str(gen["input_asset"]["file_path"]))
-        if gen.get("output_asset"):
-            file_paths.add(str(gen["output_asset"]["file_path"]))
+    assets = container.repo.list_chat_assets(chat_id)
+    file_paths = {a["file_path"] for a in assets}
+    root = container.settings.data_path
+    for asset in assets:
+        for profile in publishing.PROFILES:
+            path = publishing.export_path(root, asset, profile)
+            if path.is_file():
+                file_paths.add(str(path))
 
     deleted = container.repo.delete_chat(chat_id)
     if deleted:

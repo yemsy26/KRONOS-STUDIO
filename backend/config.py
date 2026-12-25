@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -86,8 +87,10 @@ class Settings(BaseSettings):
     wan_a14b_t2v_lora_high: str = "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors"
     wan_a14b_t2v_lora_low: str = "wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors"
     video_upscale_model: str = "2xNomosUni_span_multijpg_ldl.safetensors"
+    lipsync_face_restorer: str = "GFPGANv1.4.pth"
     video_auto_upscale: bool = True
     music_model_dir: str = "musicgen_stereo_medium"
+    kronos_kaggle: bool = False
 
     # Memory guardrails (tuned for 8 GB VRAM GPU + 16-32 GB RAM)
     vram_min_free_mb_for_comfy: int = 5500
@@ -97,6 +100,16 @@ class Settings(BaseSettings):
     # Defaults for new chat threads
     default_brain_provider: Literal["lmstudio", "ollama"] = "lmstudio"
     default_profile_id: str = "realism"
+
+    @model_validator(mode="after")
+    def require_kaggle_launcher(self):
+        if self.kronos_kaggle:
+            if os.getenv("CUDA_VISIBLE_DEVICES") != "-1" or self.comfyui_base_url != "http://127.0.0.1:18188":
+                raise ValueError("Usa INICIAR_KRONOS_T4.bat para aislar la GPU local y abrir el túnel.")
+            self.comfyui_auto_start = False
+            self.comfyui_use_sage_attention = False
+            self.default_brain_provider = "ollama"
+        return self
 
     @field_validator("comfyui_launch_script", "sdxl_extra_checkpoints_dir", mode="before")
     @classmethod

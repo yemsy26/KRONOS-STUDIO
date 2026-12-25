@@ -193,6 +193,16 @@ export interface ChatSummary {
   generation_count?: number;
 }
 
+export interface ExportRecord {
+  profile: string;
+  label: string;
+  url: string;
+  format: "MP4" | "JPG" | "WEBP";
+  size_bytes: number;
+  width: number;
+  height: number;
+}
+
 export interface AssetRecord {
   id: string;
   chat_id: string;

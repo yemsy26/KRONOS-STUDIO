@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from backend.audio_engine.audio_director import AudioScript
 from backend.config import Settings, get_settings
@@ -28,6 +28,7 @@ class SynthesizedLine(BaseModel):
     text: str = ""
     on_camera: bool = False
     engine: str = "qwen3_tts_voicedesign"
+    voice_check: dict[str, Any] = Field(default_factory=dict)
 
 
 class LocalTTSClient:
@@ -83,11 +84,16 @@ class LocalTTSClient:
         script: AudioScript,
         output_dir: Path,
         voice_references: dict[str, dict[str, str]] | None = None,
-        timeout_sec: float = 240.0,
+        timeout_sec: float | None = None,
     ) -> list[SynthesizedLine]:
         """Synthesize all dialogue lines in `script` into WAV files inside `output_dir`."""
         if not script.dialogue_lines:
             return []
+        if timeout_sec is None:
+            words = sum(len(line.text.split()) for line in script.dialogue_lines)
+            timeout_sec = max(240, 120 + 5 * words + 16 * len(script.dialogue_lines))
+            if self.settings.kronos_kaggle:
+                timeout_sec *= 3  # CPU synthesis
         caps = self.detect_capabilities()
         if not caps["available"]:
             return []
@@ -138,12 +144,12 @@ class LocalTTSClient:
                 await proc.wait()
                 raise RuntimeError(f"TTS worker timed out after {timeout_sec}s") from exc
 
-            if proc.returncode != 0 or not res_file.exists():
+            if not res_file.exists():
                 err_txt = stderr_bytes.decode("utf-8", errors="ignore").strip()[-400:]
                 raise RuntimeError(f"TTS worker failed (rc={proc.returncode}): {err_txt}")
 
             data = json.loads(res_file.read_text(encoding="utf-8"))
-            if not data.get("ok"):
+            if proc.returncode or not data.get("ok"):
                 raise RuntimeError(f"TTS worker error: {data.get('error')}")
 
             synthesized: list[SynthesizedLine] = []
@@ -172,6 +178,7 @@ class LocalTTSClient:
                             text=line_text,
                             on_camera=line_on_cam,
                             engine=str(row.get("engine") or "qwen3_tts_voicedesign"),
+                            voice_check=row.get("voice_check", {}),
                         )
                     )
             return synthesized

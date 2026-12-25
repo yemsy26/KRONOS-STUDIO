@@ -202,6 +202,14 @@ def test_audio_intent_detection_and_mmaudio_workflow_builder(tmp_path: Path) -> 
     i_mute = detect_audio_intent("haz un video de un lobo sin audio")
     assert i_mute.enabled is False and i_mute.wants_foley is False and i_mute.wants_dialogue is False
 
+    conversation = detect_audio_intent(
+        "Mantén su identidad, vestuario y ambiente lluvioso mientras conversa con otro investigador. "
+        "Utiliza voces naturales en español, cambios de cámara y música de suspenso."
+    )
+    assert conversation.wants_dialogue and conversation.wants_lipsync and conversation.wants_music
+    assert detect_audio_intent("Ella conversa con otro investigador.").wants_lipsync
+    assert detect_audio_intent("Utiliza voces naturales en español.").wants_dialogue
+    assert not detect_audio_intent("Escena sin diálogos con lluvia").wants_dialogue
     i_foley = detect_audio_intent("un samurái caminando bajo la lluvia en Tokio")
     assert i_foley.enabled is True and i_foley.wants_foley is True and i_foley.wants_dialogue is False
 
@@ -235,6 +243,36 @@ def test_audio_intent_detection_and_mmaudio_workflow_builder(tmp_path: Path) -> 
     assert wf["4"]["inputs"]["images"] == ["1", 0]
     assert wf["4"]["inputs"]["force_offload"] is True
     assert wf["5"]["class_type"] == "SaveAudio"
+
+
+async def test_detective_conversation_with_rain():
+    from backend.llm.prompt_translator import rain_contact_prompt
+
+    prompt = (
+        "Genera un video cinematográfico de 30 segundos con la misma detective del video anterior. "
+        "Mantén su identidad, vestuario y ambiente lluvioso mientras conversa con otro investigador. "
+        "Utiliza voces naturales en español, cambios de cámara y música de suspenso."
+    )
+    assert "wet fabric" in rain_contact_prompt(prompt)
+    assert not rain_contact_prompt('Ella dice "me gusta la lluvia"')
+    assert not rain_contact_prompt("Calle sin lluvia")
+    intent = detect_audio_intent(prompt)
+    llm = ScriptedAudioLLM(responses=[(
+        '{"cast":[{"speaker_id":"detective","language":"English","voice_description":"Calm, warm voice"}],'
+        '"dialogue_lines":[{"speaker_id":"detective","text":"¿Lo viste?","start_s":0.4,'
+        '"shot_index":1,"face_position":"left"},{"speaker_id":"investigador","text":"Sí, salió por ahí.",'
+        '"start_s":5.2,"shot_index":2,"face_position":"right"}]}'
+    )])
+    script = await plan_audio_script(
+        client=llm, model_id="stub", user_prompt=prompt, scene_context="two detectives",
+        duration_s=30, wants_dialogue=intent.wants_dialogue, wants_lipsync=intent.wants_lipsync,
+        wants_music=True, shot_actions=["Detective a la izquierda", "Investigador a la derecha"],
+    )
+    assert [actor.language for actor in script.cast] == ["Spanish", "Spanish"]
+    assert [(line.on_camera, line.face_position, line.shot_index) for line in script.dialogue_lines] == [
+        (True, "left", 1), (True, "right", 2)
+    ]
+    assert "English speech" in script.foley_negative
 
 
 async def test_audio_director_multi_voice_script_and_lufs_sidechain_mixer(tmp_path: Path) -> None:

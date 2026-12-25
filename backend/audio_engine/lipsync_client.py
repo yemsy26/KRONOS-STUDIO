@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.config import Settings, get_settings
+from backend.image_engine.video_utils import probe_video_metadata
 
 LIPSYNC_WORKER_PATH = Path(__file__).resolve().parent / "lipsync_worker.py"
 
@@ -50,6 +51,15 @@ class LocalLipSyncClient:
             / self.settings.video_upscale_model
         )
 
+    @property
+    def face_restorer_path(self) -> Path:
+        return (
+            self.settings.comfyui_models_root
+            / "lipsync"
+            / "gfpgan"
+            / self.settings.lipsync_face_restorer
+        )
+
     def detect_capabilities(self) -> dict[str, Any]:
         py_ok = self.runtime_python.exists()
         unet_ok = (self.musetalk_dir / "musetalkV15" / "unet.pth").exists()
@@ -58,6 +68,7 @@ class LocalLipSyncClient:
         whisper_ok = (self.musetalk_dir / "whisper-tiny" / "model.safetensors").exists()
         yolo_ok = self.face_yolo_path.exists()
         landmarks_ok = self.landmark_onnx_path.exists()
+        restorer_ok = self.face_restorer_path.exists()
         available = bool(py_ok and unet_ok and cfg_ok and vae_ok and whisper_ok and yolo_ok)
         return {
             "available": available,
@@ -67,6 +78,7 @@ class LocalLipSyncClient:
             "whisper_ready": whisper_ok,
             "face_detector_ready": yolo_ok,
             "landmarks_106_ready": landmarks_ok,
+            "face_restorer_ready": restorer_ok,
             "musetalk_dir": str(self.musetalk_dir),
         }
 
@@ -78,7 +90,12 @@ class LocalLipSyncClient:
         output_path: Path,
         active_intervals: list[tuple[float, float]] | None = None,
         batch_size: int = 8,
-        timeout_sec: float = 240.0,
+        timeout_sec: float | None = None,
+        full_frame_upscale: bool = False,
+        shot_starts: list[float] | None = None,
+        speakers: list[tuple[str, str]] | None = None,
+        opening: Path | None = None,
+        anchors: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         """Synchronize visible character lips in `video_path` to `speech_wav_path` using MuseTalk 1.5."""
         caps = self.detect_capabilities()
@@ -87,6 +104,12 @@ class LocalLipSyncClient:
         if not video_path.exists() or not speech_wav_path.exists():
             return {"synced": False, "reason": "missing_input_media"}
 
+        if timeout_sec is None:
+            meta = await asyncio.to_thread(probe_video_metadata, video_path)
+            duration = (meta.get("duration_ms") or 0) / 1000
+            timeout_sec = max(240, 120 + duration * (meta.get("fps") or 32) * 0.65)
+            if self.settings.kronos_kaggle:
+                timeout_sec *= 4  # CPU MuseTalk
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=str(output_path.parent)) as td:
             td_path = Path(td)
@@ -94,6 +117,7 @@ class LocalLipSyncClient:
             res_file = td_path / "lipsync_result.json"
 
             upscale_p = self.upscale_model_path
+            restorer_p = self.face_restorer_path
             payload = {
                 "video_path": str(video_path),
                 "speech_wav_path": str(speech_wav_path),
@@ -102,8 +126,15 @@ class LocalLipSyncClient:
                 "face_yolo_path": str(self.face_yolo_path),
                 "landmark_onnx_path": str(self.landmark_onnx_path) if caps["landmarks_106_ready"] else None,
                 "upscale_model_path": str(upscale_p) if upscale_p.exists() else None,
+                "face_restorer_path": str(restorer_p) if restorer_p.exists() else None,
                 "active_intervals": [[float(a), float(b)] for a, b in (active_intervals or [])],
                 "batch_size": int(batch_size),
+                "full_frame_upscale": full_frame_upscale,
+                "shot_starts": shot_starts or [],
+                "identity_models": str(self.settings.data_path / "identity"),
+                "speakers": speakers or [],
+                "opening": str(opening) if opening else None,
+                "anchors": anchors or {},
             }
             job_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 

@@ -182,6 +182,7 @@ class OllamaClient(BaseLLMClient):
             "stream": False,
             "keep_alive": 0,  # Mandatory immediate unload from VRAM/RAM after response
             "options": {
+                **({"num_gpu": 0} if self.settings.kronos_kaggle else {}),
                 "num_ctx": load_info["context_length"],
                 "temperature": temperature,
                 "num_predict": max_tokens,
@@ -247,6 +248,7 @@ class OllamaClient(BaseLLMClient):
             "think": False,
             "keep_alive": "30s",  # Stays warm for the immediate `chat()` call (which sets keep_alive=0)
             "options": {
+                **({"num_gpu": 0} if self.settings.kronos_kaggle else {}),
                 "num_ctx": target_ctx,
                 "temperature": 0.05,
                 "num_predict": 160,

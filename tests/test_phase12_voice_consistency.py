@@ -534,3 +534,49 @@ async def test_talking_video_keyframe_anchors_chest_up_medium_closeup_and_16_9()
     assert "text overlay" not in low_pos
     assert "shallow depth-of-field" not in low_pos
 
+
+def test_gfpgan_face_restorer_capability_and_stale_temp_cleanup(tmp_path: Path) -> None:
+    import os
+    import time
+
+    from backend.audio_engine.lipsync_client import LocalLipSyncClient
+    from backend.image_engine.video_utils import cleanup_stale_temp_entries
+
+    models = tmp_path / "models"
+    settings = Settings(
+        _env_file=None,
+        kronos_data_dir=tmp_path / "data",
+        comfyui_models_root=models,
+    )
+    client = LocalLipSyncClient(settings)
+    assert client.detect_capabilities()["face_restorer_ready"] is False
+
+    gfp_path = models / "lipsync" / "gfpgan" / settings.lipsync_face_restorer
+    gfp_path.parent.mkdir(parents=True, exist_ok=True)
+    gfp_path.write_bytes(b"stub-gfpgan")
+    assert client.detect_capabilities()["face_restorer_ready"] is True
+
+    # Stale temp cleanup removes old managed dirs/files and keeps fresh/unmanaged entries
+    temp_root = settings.temp_dir
+    temp_root.mkdir(parents=True, exist_ok=True)
+    old_comfy = temp_root / "comfy_51234"
+    old_voices = temp_root / "abc123_voices"
+    fresh_audio = temp_root / "audio_fresh123"
+    keep_custom = temp_root / "user_notes.txt"
+    for d in (old_comfy, old_voices, fresh_audio):
+        d.mkdir()
+        (d / "dummy.bin").write_bytes(b"x")
+    keep_custom.write_text("keep", encoding="utf-8")
+
+    old_ts = time.time() - 5 * 3600
+    for target in (old_comfy, old_voices, keep_custom):
+        os.utime(target, (old_ts, old_ts))
+
+    removed = cleanup_stale_temp_entries(temp_root, max_age_hours=2.0)
+    assert removed == 2
+    assert not old_comfy.exists()
+    assert not old_voices.exists()
+    assert fresh_audio.exists()
+    assert keep_custom.exists()
+
+

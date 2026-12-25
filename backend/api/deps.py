@@ -20,6 +20,7 @@ from backend.image_engine import (
     MediaGenerationCancelledError,
     PipelineProgressEvent,
 )
+from backend.image_engine.video_utils import cleanup_stale_temp_entries
 from backend.llm import (
     BaseLLMClient,
     ImageEngineId,
@@ -175,13 +176,17 @@ class AppContainer:
     ) -> None:
         self.settings = settings or get_settings()
         self.settings.ensure_data_dirs()
+        cleanup_stale_temp_entries(self.settings.temp_dir, max_age_hours=2.0)
         self.db = db or Database(self.settings.db_path)
         self.db.initialize()
         self.repo = repo or KronosRepository(self.db)
         self.vram = vram or VRAMManager(self.settings)
+        self.export_chat_id: str | None = None
         self.lmstudio: BaseLLMClient = lmstudio or LMStudioClient(self.settings)
         self.ollama: BaseLLMClient = ollama or OllamaClient(self.settings)
         self.image_engine: BaseMediaEngine = image_engine or ComfyUIClient(self.settings)
+        if isinstance(self.image_engine, ComfyUIClient) and isinstance(self.vram, VRAMManager):
+            self.vram.comfy_url = lambda: self.image_engine.base_url
         self.translator = PromptTranslator()
         self.orchestrator = KronosOrchestrator(
             repository=self.repo,
@@ -198,6 +203,7 @@ class AppContainer:
         await self.jobs.shutdown()
         if isinstance(self.image_engine, ComfyUIClient):
             self.image_engine.stop_managed_process()
+        cleanup_stale_temp_entries(self.settings.temp_dir, max_age_hours=2.0)
 
 
 def get_container(request: Request) -> AppContainer:

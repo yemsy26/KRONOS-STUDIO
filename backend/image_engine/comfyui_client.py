@@ -9,7 +9,9 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import shutil
+import socket
 import subprocess
 import time
 import uuid
@@ -33,6 +35,7 @@ from backend.image_engine.base import (
     ProgressCallback,
 )
 from backend.image_engine.workflow_builder import FluxKontextWorkflowBuilder
+from backend.kaggle import prepare_stage
 from backend.llm.base import PromptPlan
 
 logger = logging.getLogger(__name__)
@@ -106,11 +109,25 @@ class ComfyUIClient(BaseMediaEngine):
         self.settings = settings or get_settings()
         self.workflow_builder = workflow_builder or FluxKontextWorkflowBuilder(self.settings)
         self._managed_proc: subprocess.Popen[bytes] | None = None
+        self._isolated_url = ""
+        self._isolated_temp_dir: Path | None = None
+        self._boot_lock = asyncio.Lock()
         self._log_file_handle: Any = None
+        self._kaggle_stage = ""
+
+    async def _prepare_stage(self, stage: str) -> None:
+        if self.settings.kronos_kaggle and stage != self._kaggle_stage:
+            status = await self.health()
+            if not status.online or status.queue_running or status.queue_pending:
+                raise MediaEngineError("Kaggle está ocupado o sin conexión. Se conservaron los pesos.")
+            self._kaggle_stage = ""
+            await self.free_memory()
+            await prepare_stage(stage)
+            self._kaggle_stage = stage
 
     @property
     def base_url(self) -> str:
-        return self.settings.comfyui_base_url.rstrip("/")
+        return self._isolated_url or self.settings.comfyui_base_url.rstrip("/")
 
     @property
     def ws_base_url(self) -> str:
@@ -153,10 +170,50 @@ class ComfyUIClient(BaseMediaEngine):
                 error=str(exc),
             )
 
+    async def _stale_external_cache(self, status: EngineHealthStatus) -> bool:
+        if (os.name != "nt" or self._is_managed_proc_alive() or not self.settings.comfyui_auto_start
+                or urlparse(self.base_url).hostname not in ("localhost", "127.0.0.1")
+                or status.queue_running or status.queue_pending):
+            return False
+        config = self.settings.comfyui_root / "extra_model_paths.yaml"
+        try:
+            roots = re.findall(r"""(?im)^\s*base_path:\s*['"]?([a-z]:[\\/])""",
+                               config.read_text(encoding="utf-8-sig"))
+            if not any(not Path(root).exists() for root in set(roots)):
+                return False
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                for node in ("VAELoader", "UnetLoaderGGUF"):
+                    response = await client.get(f"{self.base_url}/object_info/{node}")
+                    if response.status_code != 500:
+                        return False
+                queue = (await client.get(f"{self.base_url}/queue")).json()
+                return queue.get("queue_running") == [] and queue.get("queue_pending") == []
+        except (OSError, ValueError, httpx.HTTPError):
+            return False
+
     async def ensure_running(self, *, startup_timeout_sec: float = 90.0) -> dict[str, Any]:
-        """Return immediately if ComfyUI is reachable; otherwise launch it cleanly with `--lowvram`."""
+        async with self._boot_lock:
+            if not self._is_managed_proc_alive():
+                self._isolated_url = ""
+            try:
+                return await self._ensure_running(startup_timeout_sec)
+            except (Exception, asyncio.CancelledError):
+                if self._isolated_url:
+                    self.stop_managed_process()
+                    self._isolated_url = ""
+                raise
+
+    async def _ensure_running(self, startup_timeout_sec: float) -> dict[str, Any]:
         status = await self.health()
-        if status.online:
+        if self.settings.kronos_kaggle and (not status.online or "T4" not in (status.gpu_name or "")):
+            raise MediaEngineError("ComfyUI en Kaggle no responde con una T4. GPU local desactivada.")
+        if status.online and await self._stale_external_cache(status):
+            # An older server may belong to another app. Never kill or reconfigure it.
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                self._isolated_url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+            logger.warning("Caché externa inaccesible. ComfyUI local aislado en %s", self.base_url)
+        elif status.online:
             return {
                 "started": False,
                 "already_running": True,
@@ -181,6 +238,11 @@ class ComfyUIClient(BaseMediaEngine):
         port = parsed.port or 8188
         runtime_root = self.settings.comfyui_root.parent
         temp_dir = runtime_root / "temp"
+        if self._isolated_url:
+            temp_dir = self.settings.temp_dir / f"comfy_{port}"
+            self._isolated_temp_dir = temp_dir
+        else:
+            self._isolated_temp_dir = None
         comfy_output_dir = temp_dir / "comfy_output"
         temp_dir.mkdir(parents=True, exist_ok=True)
         comfy_output_dir.mkdir(parents=True, exist_ok=True)
@@ -208,6 +270,7 @@ class ComfyUIClient(BaseMediaEngine):
         )
         cmd = [
             str(self.settings.comfyui_python),
+            str(Path(__file__).with_name("comfy_boot.py").resolve()),
             str(main_py),
             "--listen",
             host,
@@ -222,6 +285,12 @@ class ComfyUIClient(BaseMediaEngine):
             "--reserve-vram",
             str(self.settings.comfyui_reserve_vram_gb),
         ]
+        if self._isolated_url:
+            for name in ("input", "user"):
+                path = temp_dir / name
+                path.mkdir(exist_ok=True)
+                cmd.extend([f"--{name}-directory", str(path.resolve())])
+            cmd.append("--disable-auto-launch")
         if self.settings.comfyui_lowvram:
             cmd.append("--lowvram")
         if use_sage:
@@ -340,6 +409,7 @@ class ComfyUIClient(BaseMediaEngine):
         if not self._is_managed_proc_alive() or self._managed_proc is None:
             return False
         self._managed_proc.terminate()
+        self._isolated_url = ""
         try:
             self._managed_proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -350,6 +420,9 @@ class ComfyUIClient(BaseMediaEngine):
             except OSError:
                 pass
             self._log_file_handle = None
+        if self._isolated_temp_dir is not None:
+            shutil.rmtree(self._isolated_temp_dir, ignore_errors=True)
+            self._isolated_temp_dir = None
         return True
 
     async def upload_image(self, image_path: Path) -> str:
@@ -562,14 +635,18 @@ class ComfyUIClient(BaseMediaEngine):
         seed: int = 42,
         chunk_max_s: float = 9.0,
         disable_visual_sync: bool = False,
+        speech_intervals: list[tuple[float, float]] | None = None,
     ) -> Path | None:
         """Synthesize 44.1 kHz Foley/SFX via ComfyUI-MMAudio (auto-chunking long videos)."""
+        await self._prepare_stage("foley")
         caps = await self.get_audio_capabilities()
         if not caps.get("available"):
             return None
 
         total_dur = max(1.0, float(duration_s))
         output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        from backend.audio_engine.ambience import join_ambience, speech_safe, windows
 
         async def _run_chunk(start_s: float, dur_s: float, dest: Path, chunk_idx: int) -> Path:
             wf = self.workflow_builder.build_mmaudio_foley(
@@ -580,7 +657,7 @@ class ComfyUIClient(BaseMediaEngine):
                 seed=seed + chunk_idx,
                 start_time_s=start_s,
                 filename_prefix=f"kronos_foley_{uuid.uuid4().hex[:8]}",
-                disable_visual_sync=disable_visual_sync,
+                disable_visual_sync=disable_visual_sync and speech_safe(start_s, dur_s, speech_intervals),
             )
             client_id = uuid.uuid4().hex
             ws_url = f"{self.ws_base_url}/ws?clientId={client_id}"
@@ -605,52 +682,19 @@ class ComfyUIClient(BaseMediaEngine):
             dest.write_bytes(audio_bytes)
             return dest
 
-        if total_dur <= chunk_max_s + 0.5:
+        if total_dur <= min(10.0, chunk_max_s + 0.5):
             return await _run_chunk(0.0, total_dur, output_path, 0)
 
-        # Chunk long videos (>9.5s) into <=9s windows to stay comfortably inside 8 GB VRAM, then concat
+        segments = windows(total_dur, chunk_max_s)
         chunk_paths: list[Path] = []
-        cursor = 0.0
-        idx = 0
         try:
-            while cursor < total_dur - 0.25:
-                seg_dur = min(chunk_max_s, total_dur - cursor)
-                if seg_dur < 1.0:
-                    break
-                c_path = output_path.with_name(f"{output_path.stem}_c{idx:02d}.flac")
-                await _run_chunk(cursor, seg_dur, c_path, idx)
-                chunk_paths.append(c_path)
-                cursor += seg_dur
-                idx += 1
-
-            if not chunk_paths:
-                return None
-            if len(chunk_paths) == 1:
-                chunk_paths[0].replace(output_path)
-                return output_path
-
-            ffmpeg_exe = shutil.which("ffmpeg")
-            if not ffmpeg_exe:
-                chunk_paths[0].replace(output_path)
-                return output_path
-            concat_cmd: list[str] = [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-y"]
-            for cp in chunk_paths:
-                concat_cmd.extend(["-i", str(cp)])
-            streams = "".join(f"[{i}:a]" for i in range(len(chunk_paths)))
-            concat_cmd.extend(
-                [
-                    "-filter_complex",
-                    f"{streams}concat=n={len(chunk_paths)}:v=0:a=1[aout]",
-                    "-map",
-                    "[aout]",
-                    str(output_path),
-                ]
+            for idx, (start, length) in enumerate(segments):
+                path = output_path.with_name(f"{output_path.stem}_c{idx:02d}.flac")
+                chunk_paths.append(path)
+                await _run_chunk(start, length, path, idx)
+            await asyncio.to_thread(
+                join_ambience, chunk_paths, [length for _, length in segments], total_dur, output_path
             )
-            proc = await asyncio.to_thread(
-                subprocess.run, concat_cmd, capture_output=True, text=True, timeout=60.0, check=False
-            )
-            if proc.returncode != 0 or not output_path.exists():
-                return None
             return output_path
         finally:
             for cp in chunk_paths:
@@ -713,6 +757,7 @@ class ComfyUIClient(BaseMediaEngine):
         short_id = generation_id[:10]
 
         is_video = plan.modality == "video"
+        await self._prepare_stage("wan" if is_video else "image")
         enable_detailer = False
         if not is_video and plan.params.detailer_mode != "off":
             caps = await self.get_detailer_capabilities()

@@ -15,6 +15,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .voice_check import spanish_duration, verified_synthesis
+else:
+    from voice_check import spanish_duration, verified_synthesis
+
 
 def _speaker_seed(speaker_id: str) -> int:
     digest = hashlib.sha256(speaker_id.encode("utf-8")).digest()
@@ -160,7 +165,9 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
                 )
                 language = str(item.get("language") or cast_info.get("language") or "Spanish")
 
-                seed = _speaker_seed(sid)
+                if job.get("repair"):
+                    instruct += " Speak at a measured conversational pace. Enunciate every word clearly."
+                seed = _speaker_seed(f"{sid}_repair" if job.get("repair") else sid)
                 torch.manual_seed(seed)
                 if torch.cuda.is_available():
                     torch.cuda.manual_seed_all(seed)
@@ -218,6 +225,8 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
                     continue
                 ref_wav, ref_txt = ref
                 try:
+                    repair = bool(job.get("repair"))
+                    duration = spanish_duration(text, sf.info(str(ref_wav)).duration, repair)
                     wav, sr, _spec = f5_model.infer(
                         ref_file=str(ref_wav),
                         ref_text=ref_txt,
@@ -225,7 +234,8 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
                         file_wave=str(out_wav),
                         nfe_step=32,
                         cfg_strength=2.0,
-                        seed=_speaker_seed(f"{sid}_{item['index']}"),
+                        seed=_speaker_seed(f"{sid}_{item.get('repair_seed', item['index'])}" + ("_repair" if repair else "")),
+                        fix_duration=duration,
                     )
                     wav = _trim_edge_silence(wav, int(sr))
                     sf.write(str(out_wav), wav, int(sr))
@@ -314,7 +324,11 @@ def main() -> int:
     job_path = Path(sys.argv[1])
     res_path = Path(sys.argv[2])
     job = json.loads(job_path.read_text(encoding="utf-8"))
-    payload = _run_hybrid_tts(job)
+
+    try:
+        payload = verified_synthesis(job, _run_hybrid_tts)
+    except ValueError as exc:
+        payload = {"ok": False, "error": str(exc)}
 
     res_path.parent.mkdir(parents=True, exist_ok=True)
     res_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

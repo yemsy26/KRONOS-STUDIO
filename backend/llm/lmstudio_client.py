@@ -214,6 +214,8 @@ class LMStudioClient(BaseLLMClient):
         self, model_id: str, *, context_length: int | None = None
     ) -> dict[str, Any]:
         """Load target LM Studio model forcing context <= `settings.lmstudio_context_length` (8192)."""
+        if self.settings.kronos_kaggle:
+            raise LLMError("LM Studio local está desactivado en modo T4.")
         max_ctx = self.settings.lmstudio_context_length
         target_ctx = min(context_length or max_ctx, max_ctx)
 

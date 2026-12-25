@@ -2,15 +2,39 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import subprocess
 import uuid
+import wave
 from pathlib import Path
 from typing import Any
 
 from backend.audio_engine.tts_client import SynthesizedLine
 from backend.image_engine.base import MediaEngineError
 from backend.image_engine.video_utils import find_ffmpeg_executable, probe_video_metadata
+
+
+def _music_source(index: int, path: Path, duration: float) -> str:
+    """Overlap the score's end and start fades instead of repeating a silent seam."""
+    src = f"[{index}:a]"
+    try:
+        with wave.open(str(path), "rb") as wav:
+            frames = wav.getnframes()
+            length = frames / wav.getframerate()
+    except (OSError, EOFError, wave.Error):
+        return src
+    if length >= duration or length < 2:
+        return src
+    overlap = min(1.4, length / 4)
+    count = math.ceil((duration - overlap) / (length - overlap))
+    parts = [f"{src}atrim=end_sample={frames},asplit={count}"
+             + "".join(f"[score{i}]" for i in range(count))]
+    prev = "score0"
+    for i in range(1, count):
+        parts.append(f"[{prev}][score{i}]acrossfade=d={overlap:.5f}:c1=qsin:c2=qsin[loop{i}]")
+        prev = f"loop{i}"
+    return ";".join(parts) + f";[{prev}]"
 
 
 def _resolve_non_overlapping_starts(lines: list[SynthesizedLine], min_gap_s: float = 0.14) -> list[tuple[SynthesizedLine, float]]:
@@ -225,6 +249,9 @@ def mix_audio_into_video(
     if has_music and music_path is not None:
         cmd.extend(["-stream_loop", "-1", "-i", str(music_path)])
         music_vol = "0.32" if voice_bus_label else "0.78"
+        # MusicGen's output level varies with the score. Set its level before
+        # applying the dialogue reduction, leaving music-only masters unchanged.
+        score_level = "loudnorm=I=-18:TP=-2:LRA=9,aresample=44100," if voice_bus_label or has_foley else ""
         fade_in_d = min(0.35, video_dur_s * 0.12)
         fade_out_d = min(0.85, video_dur_s * 0.22)
         fade_out_st = max(0.0, video_dur_s - fade_out_d)
@@ -232,9 +259,9 @@ def mix_audio_into_video(
             "equalizer=f=2400:t=q:w=1.2:g=-3.0," if voice_bus_label else ""
         )
         filter_parts.append(
-            f"[{input_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"{_music_source(input_idx, music_path, video_dur_s)}aformat=sample_rates=44100:channel_layouts=stereo,"
             f"atrim=0:{video_dur_s:.3f},asetpts=PTS-STARTPTS,"
-            f"{vocal_pocket}volume={music_vol},"
+            f"{score_level}{vocal_pocket}volume={music_vol},"
             f"afade=t=in:st=0:d={fade_in_d:.2f},afade=t=out:st={fade_out_st:.2f}:d={fade_out_d:.2f}[music_raw]"
         )
         music_bus_label = "music_raw"
@@ -398,12 +425,15 @@ def mix_music_under_existing_audio(
                 f"apad=whole_dur={video_dur_s:.3f},atrim=0:{video_dur_s:.3f},asplit=2[orig_mix][orig_sc]"
             ),
             (
-                f"[1:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+                f"{_music_source(1, src_music, video_dur_s)}aformat=sample_rates=44100:channel_layouts=stereo,"
                 f"atrim=0:{video_dur_s:.3f},asetpts=PTS-STARTPTS,"
+                f"loudnorm=I=-16:TP=-2:LRA=9,aresample=44100,"
                 f"equalizer=f=2400:t=q:w=1.2:g=-3.0,volume={music_volume:.2f},"
                 f"afade=t=in:st=0:d={fade_in_d:.2f},afade=t=out:st={fade_out_st:.2f}:d={fade_out_d:.2f}[music_raw]"
             ),
-            "[music_raw][orig_sc]sidechaincompress=threshold=0.022:ratio=6.0:attack=30:release=420[music_duck]",
+            # The original is a mastered mix. Continuous ambience is not a clean voice key.
+            "[orig_sc]highpass=f=150,lowpass=f=3400[voice_band]",
+            "[music_raw][voice_band]sidechaincompress=threshold=0.12:ratio=2.5:attack=30:release=300[music_duck]",
             (
                 "[orig_mix][music_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
                 f"loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11[aout]"

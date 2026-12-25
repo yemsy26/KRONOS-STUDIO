@@ -402,6 +402,34 @@ async def test_orchestrator_dispatches_sdxl_checkpoint(tmp_path: Path) -> None:
     assert engine.last_plan.params.steps == 20
 
 
+async def test_automatic_exports_keep_master_after_partial_failure(tmp_path: Path, monkeypatch) -> None:
+    from backend.image_engine import publishing
+
+    settings = Settings(kronos_data_dir=tmp_path / "data")
+    settings.ensure_data_dirs()
+    db = Database(settings.db_path)
+    db.initialize()
+    repo = KronosRepository(db)
+    engine = StubImageEngine()
+    orch = KronosOrchestrator(repository=repo, settings=settings, vram_manager=StubVRAMManager(settings),
+                              lmstudio_client=StubLLM(), image_engine=engine)
+    chat = repo.create_chat(title="Social", brain_provider="lmstudio", brain_model="stub-vlm")
+    prepare = publishing.prepare_export
+
+    async def fail_one(root, asset, profile):
+        if profile == "feed":
+            raise OSError("disk full")
+        return await prepare(root, asset, profile)
+
+    monkeypatch.setattr(publishing, "prepare_export", fail_one)
+    result = await orch.run_generation(chat_id=chat["id"], user_prompt="Una foto de un reloj para Instagram y web")
+    assert result.generation["status"] == "completed"
+    assert result.output_asset["width"] < result.output_asset["height"]
+    assert orch.resolve_asset_path(result.output_asset).is_file()
+    assert result.generation["params"]["export_errors"] == ["feed"]
+    assert result.generation["params"]["exports"][0]["profile"] == "web"
+
+
 async def test_orchestrator_end_to_end_t2i_edit_and_stage_persistence(tmp_path: Path) -> None:
     settings = Settings(kronos_data_dir=tmp_path / "data")
     settings.ensure_data_dirs()

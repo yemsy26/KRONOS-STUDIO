@@ -60,7 +60,11 @@ export function LiveProgressCard({
   const hasKeyframeStage = events.some(
     (e) => e.stage === "keyframe_plan" || e.stage === "keyframe_execute",
   );
-  const stageOrder = hasKeyframeStage ? KEYFRAME_STAGE_ORDER : BASE_STAGE_ORDER;
+  const stageOrder = [...(hasKeyframeStage ? KEYFRAME_STAGE_ORDER : BASE_STAGE_ORDER)];
+  if (stageState.has("export")) {
+    if (stageState.size === 1) stageOrder.length = 0;
+    stageOrder.push({ id: "export", label: "Exportar copias" });
+  }
 
   // Latest KSampler step progress if present
   const stepEvent = [...events].reverse().find((e) => e.step !== null && e.total_steps !== null);

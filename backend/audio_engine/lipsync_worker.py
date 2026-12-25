@@ -15,21 +15,28 @@ import math
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
+from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import cv2
-import librosa
 import numpy as np
-import onnxruntime as ort
 import torch
 from diffusers import AutoencoderKL, UNet2DConditionModel
 from einops import rearrange
 from torch import nn
 from transformers import AutoFeatureExtractor, WhisperModel
 from ultralytics import YOLO
+
+if __package__:
+    from .face_landmarks import detect_landmarks, landmark_session
+else:
+    from face_landmarks import detect_landmarks, landmark_session
 
 
 class PositionalEncoding(nn.Module):
@@ -77,34 +84,6 @@ def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float,
     area_a = max(1.0, (a[2] - a[0]) * (a[3] - a[1]))
     area_b = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
     return inter / max(1.0, area_a + area_b - inter)
-
-
-def _detect_106_landmarks(
-    sess: ort.InferenceSession,
-    frame_bgr: np.ndarray,
-    yolo_box: tuple[float, float, float, float],
-) -> np.ndarray | None:
-    """Run InsightFace 2d106det.onnx on a YOLO face crop and map 106 (x, y) points back to frame."""
-    x1, y1, x2, y2 = yolo_box
-    bw, bh = x2 - x1, y2 - y1
-    if bw < 20.0 or bh < 20.0:
-        return None
-    cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
-    scale = 192.0 / (max(bw, bh) * 1.5)
-    mat = np.array(
-        [[scale, 0.0, 96.0 - cx * scale], [0.0, scale, 96.0 - cy * scale]],
-        dtype=np.float32,
-    )
-    crop = cv2.warpAffine(frame_bgr, mat, (192, 192), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
-    blob = cv2.dnn.blobFromImage(crop, 1.0, (192, 192), (0.0, 0.0, 0.0), swapRB=True)
-    inp_name = sess.get_inputs()[0].name
-    raw = sess.run(None, {inp_name: blob})[0][0].reshape(-1, 2)
-    pts_crop = (raw + 1.0) * 96.0
-    inv_mat = cv2.invertAffineTransform(mat)
-    pts = np.hstack([pts_crop, np.ones((pts_crop.shape[0], 1), dtype=np.float32)]) @ inv_mat.T
-    if not np.isfinite(pts).all():
-        return None
-    return pts.astype(np.float32)
 
 
 def _estimate_eye_roll_deg(pts: np.ndarray | None) -> float:
@@ -240,6 +219,26 @@ def _smooth_landmarks(values: list[np.ndarray | None]) -> list[np.ndarray | None
     return smoothed
 
 
+def _compose_isotropic_ffhq_512_matrix(
+    cx: float,
+    cy: float,
+    bw: float,
+    bh: float,
+    angle_deg: float,
+) -> np.ndarray:
+    """Isotropic 1:1 FFHQ-aligned square affine matrix `(cx, cy, side=1.44*max(bw,bh)) -> (512, 512)`.
+
+    Preserves exact 1:1 aspect ratio and natural forehead/chin/neck context expected by GFPGAN v1.4
+    (preventing stretched-face artifacts, dark-lip shifts, or chin speckles).
+    """
+    side = max(48.0, max(float(bw), float(bh)) * 1.44)
+    scale = 512.0 / side
+    mat = cv2.getRotationMatrix2D((cx, cy), angle_deg, scale)
+    mat[0, 2] += 256.0 - cx
+    mat[1, 2] += 256.0 - cy
+    return mat.astype(np.float32)
+
+
 def _compose_upright_rect_256_matrix(
     cx: float,
     cy: float,
@@ -260,7 +259,76 @@ def _compose_upright_rect_256_matrix(
     return mat.astype(np.float32)
 
 
-def _build_organic_mouth_mask_256(pts_256: np.ndarray | None) -> np.ndarray:
+def _profile_cues(poses, landmarks, active, cuts, intervals, fps, wav):
+    """Use sonority as a weak jaw prior only where a static profile biases the reference."""
+    if __package__:
+        from .sync_quality import reference_angle, still_profile_runs
+    else:
+        from sync_quality import reference_angle, still_profile_runs
+    boundaries = set(cuts)
+    boundaries.update(round(a * fps) for a, _ in intervals)
+    samples = []
+    for i in active:
+        if landmarks[i] is None:
+            continue
+        mat = _compose_upright_rect_256_matrix(*poses[i])
+        lips = _transform_points(landmarks[i][52:72], mat)
+        samples.append((i, lips[:, 0].mean()-128, np.ptp(lips[:, 0]), lips[8, 1]-lips[10, 1], poses[i][4]))
+    cues = {}
+    source_gaps = {i: gap for i, _, _, gap, _ in samples}
+    window = np.hanning(720)
+    for run in still_profile_runs(samples, boundaries, fps):
+        # A 45 ms Hann window on the isolated voice. Favor vowel resonances over
+        # sibilants and low-frequency voicing during bilabial closures.
+        bands, ratios = [], []
+        for i in run:
+            center = round((i + .5) * 16000 / fps)
+            segment = wav[max(0, center-360):center+360]
+            if len(segment) != len(window):
+                bands.append(0.)
+                ratios.append(0.)
+                continue
+            spec = np.abs(np.fft.rfft(segment * window))**2
+            power = spec[13:45].sum()
+            bands.append(power)
+            ratios.append(math.sqrt(power / (spec[4:].sum() + .01)))
+        floor = max(8., np.percentile(bands, 90) * .38)
+        signal = np.minimum(1., np.sqrt(np.array(bands) / floor)) * ratios
+        # Centered filtering keeps articulation independent of inference batch boundaries.
+        sigma = max(.4, fps * .017)
+        kernel = np.exp(-.5 * (np.arange(-2, 3) / sigma)**2)
+        smooth = np.convolve(signal, kernel/kernel.sum(), mode="same")
+        # A held, parted reference needs closures as well as vowels. Compensate
+        # for its resting gap in the conditioning image only, never the final face.
+        rest = float(np.median([source_gaps[i] for i in run]))
+        # A tightly closed profile can bias the decoder as strongly as parted lips.
+        # Use each utterance's own vowel and closure levels for sustained views.
+        sustained = len(run) >= max(12, round(.7 * fps))
+        parted = rest > 2.5 and max(source_gaps[i] for i in run) > 3
+        peak = max(.35, float(np.percentile(smooth, 90)))
+        baseline = min(.18, float(np.percentile(smooth, 15))) if sustained else 0.
+        fade = max(1, round(.09 * fps))
+        for k, i in enumerate(run):
+            angle = min(.105, .15 * float(smooth[k]))
+            if parted or sustained:
+                angle = reference_angle(float(smooth[k]), baseline, peak, rest)
+            cues[i] = (min(1., (k+1)/fade, (len(run)-k)/fade), angle)
+    return cues
+
+
+def _jaw_reference(crop, center, angle):
+    """Guide the unmasked VAE reference. Never deform the source or the rendered face."""
+    cx, cy = center
+    y, x = np.mgrid[:256, :256].astype(np.float32)
+    hinge = cx + 109
+    weight = np.clip((y-cy+2)/15, 0, 1) * np.clip((252-y)/35, 0, 1)
+    weight *= np.clip((hinge-x)/105, 0, 1) * np.clip(x/42, 0, 1)
+    # Inverse rotation around the jaw joint, tapering to the adjacent cheek.
+    a = weight * angle
+    return cv2.remap(crop, x-a*(y-cy+37), y-a*(hinge-x), cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _build_organic_mouth_mask_256(pts_256: np.ndarray | None, profile: float = 0.) -> np.ndarray:
     """Build a tight asymmetric C1 cosine-falloff mouth mask in 256x256 space.
 
     Hugs the upper lip tightly (keeping nostrils, philtrum sheen, cheeks, eyes, and hair 100%
@@ -294,7 +362,12 @@ def _build_organic_mouth_mask_256(pts_256: np.ndarray | None) -> np.ndarray:
         mcx, mcy, rx, ry_top, ry_bot = 128.0, 186.0, 48.0, 20.0, 38.0
 
     ry_map = np.where(yy < mcy, ry_top, ry_bot).astype(np.float32)
-    d = np.sqrt(((xx - mcx) / max(8.0, rx)) ** 2 + ((yy - mcy) / np.maximum(8.0, ry_map)) ** 2)
+    radius = max(8., rx)
+    if profile:
+        # Mild cheek/jaw allowance on profile views without leaking into background silhouette.
+        radius = radius * (1.0 + 0.16 * profile * np.clip((xx - mcx) / radius, 0.0, 1.0))
+        ry_map += 3.0 * profile * np.clip((yy - mcy) / ry_bot, 0.0, 1.0)
+    d = np.sqrt(((xx - mcx) / radius) ** 2 + ((yy - mcy) / np.maximum(8.0, ry_map)) ** 2)
     mask = np.clip((d_zero - d) / (d_zero - d_core), 0.0, 1.0)
     mask = (0.5 - 0.5 * np.cos(mask * math.pi)).astype(np.float32)
     mask[:8, :] = 0.0
@@ -330,20 +403,29 @@ def _local_ring_lab_match(orig_bgr: np.ndarray, gen_bgr: np.ndarray, base_mask: 
     return cv2.cvtColor(out.astype(np.uint8), cv2.COLOR_LAB2BGR)
 
 
+def _mouth_motion(points, i, boundaries):
+    """Native pixels per frame, measured before synthesis and within one speaking turn."""
+    if points[i] is None:
+        return (0., 0.)
+    deltas = []
+    for a, b in ((i-1, i), (i, i+1)):
+        if a < 0 or b >= len(points) or b in boundaries or points[a] is None or points[b] is None:
+            continue
+        deltas.append(np.median(points[b][52:87] - points[a][52:87], axis=0))
+    return np.mean(deltas, axis=0) if deltas else (0., 0.)
+
+
 def _restore_lip_sharpness_and_grain(
     orig_bgr: np.ndarray,
     gen_bgr: np.ndarray,
     base_mask: np.ndarray,
     *,
     span_used: bool = True,
+    gfpgan_used: bool = False,
     skirt_grain_strength: float = 0.50,
+    motion=(0., 0.),
 ) -> np.ndarray:
-    """Calibrate lip/teeth crispness to native 1080p skin detail and preserve natural micro-grain.
-
-    MuseTalk's `sd-vae-ft-mse` inherently softens fine lip creases/teeth compared to razor-sharp
-    1080p frames. Measuring high-frequency luminance variance on the perioral skin ring lets us
-    adaptively match lip crispness to the exact frame without ever oversharpening or haloing.
-    """
+    """Match synthesized lips to native texture and crispness without washing out teeth/lips."""
     o_ycc = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2YCrCb)
     g_ycc = cv2.cvtColor(gen_bgr, cv2.COLOR_BGR2YCrCb)
     o_y = o_ycc[:, :, 0].astype(np.float32)
@@ -358,15 +440,38 @@ def _restore_lip_sharpness_and_grain(
         g_std = max(1.0, float(g_hf[ring].std()))
         hf_ratio = max(0.85, min(1.85, o_std / g_std))
     else:
-        o_std = 2.0
-        hf_ratio = 1.15
+        hf_ratio = 1.10
 
-    # Two-band luminance restoration: crisp lip edges/teeth (sigma=0.85) + subtle 3D clarity (sigma=2.0)
-    base_fine = 0.72 if span_used else 0.95
-    fine_amt = max(0.58, min(1.40, base_fine * hf_ratio))
+    # Apply directional exposure blur ONLY on genuine fast head/camera sweeps (>3.5 px/frame),
+    # keeping normal speaking and subtle head nods 100% razor sharp.
+    dx, dy = motion
+    speed = math.hypot(dx, dy)
+    turn = min(1.0, max(0.0, (speed - 3.5) / 6.5))
+    if turn > 0.0:
+        along = min(2.0, 0.14 * speed)
+        across = 0.30 + 0.35 * turn
+        radius = math.ceil(2.5 * max(along, across))
+        y, x = np.mgrid[-radius : radius + 1, -radius : radius + 1]
+        kernel = np.exp(
+            -0.5
+            * (((x * dx + y * dy) / (speed * along)) ** 2 + ((y * dx - x * dy) / (speed * across)) ** 2)
+        )
+        filtered = cv2.filter2D(g_ycc, -1, (kernel / kernel.sum()).astype(np.float32))
+        g_ycc = cv2.addWeighted(g_ycc, 1.0 - turn, filtered, turn, 0.0)
+        g_y = g_ycc[:, :, 0].astype(np.float32)
+
+    # GFPGAN v1.4 already restores true 512px lip/tooth/beard detail -> use gentle calibration;
+    # fallback SPAN/raw MuseTalk receives stronger adaptive crispness recovery.
+    if gfpgan_used:
+        fine_amt = max(0.28, min(0.75, 0.42 * hf_ratio))
+        mid_amt = 0.10
+    else:
+        base_fine = 0.72 if span_used else 0.95
+        fine_amt = max(0.58, min(1.40, base_fine * hf_ratio))
+        mid_amt = 0.18
     g_fine = g_y - cv2.GaussianBlur(g_y, (0, 0), sigmaX=0.85)
     g_mid = g_y - cv2.GaussianBlur(g_y, (0, 0), sigmaX=2.0)
-    y_sharp = g_y + fine_amt * g_fine + 0.18 * g_mid
+    y_sharp = g_y + (1.0 - turn) * (fine_amt * g_fine + mid_amt * g_mid)
 
     # Re-inject native micro-grain on the feather skirt so skin pores/wet sheen transition seamlessly
     skirt = (4.0 * base_mask * (1.0 - base_mask)).astype(np.float32)
@@ -374,16 +479,40 @@ def _restore_lip_sharpness_and_grain(
         y_hf_after = y_sharp - cv2.GaussianBlur(y_sharp, (0, 0), sigmaX=1.2)
         y_sharp = y_sharp + (o_hf - y_hf_after) * skirt * float(skirt_grain_strength)
 
-    # Match subtle luminance micro-texture floor inside the lip core so lips never look waxy/plastic
-    core = (base_mask * base_mask).astype(np.float32)
-    if o_std > 1.2 and float(core.max()) >= 0.25:
-        rng = np.random.default_rng(int(o_y.mean() * 100.0) & 0xFFFF)
-        micro_noise = rng.normal(0.0, min(2.4, o_std * 0.28), size=y_sharp.shape).astype(np.float32)
-        micro_noise = cv2.GaussianBlur(micro_noise, (3, 3), sigmaX=0.55)
-        y_sharp = y_sharp + micro_noise * core
+    # Anti-ringing clamp (+/-14 instead of +/-3) preserves crisp lip/tooth edges while blocking halos.
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    y_sharp = np.clip(y_sharp, cv2.erode(g_y, kernel) - 14.0, cv2.dilate(g_y, kernel) + 14.0)
 
     g_ycc[:, :, 0] = np.clip(y_sharp, 0.0, 255.0).round().astype(np.uint8)
     return cv2.cvtColor(g_ycc, cv2.COLOR_YCrCb2BGR)
+
+
+def _merge_gfpgan_luminance_preserving_chroma(
+    base_bgr: np.ndarray,
+    gfp_bgr: np.ndarray,
+    weight: float,
+) -> np.ndarray:
+    """Take GFPGAN's crisp luminance detail (lip creases, teeth) while blocking FFHQ lipstick color shift."""
+    w = float(np.clip(weight, 0.0, 1.0))
+    if w <= 1e-4:
+        return base_bgr
+    base_lab = cv2.cvtColor(base_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    gfp_lab = cv2.cvtColor(gfp_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    out_lab = base_lab.copy()
+    # Full requested weight on luminance (L) for photographic lip texture, contour & teeth sharpness.
+    out_lab[:, :, 0] = base_lab[:, :, 0] * (1.0 - w) + gfp_lab[:, :, 0] * w
+
+    # On chroma (a, b), never let GFPGAN inject higher-saturation FFHQ lipstick; only allow
+    # desaturation toward neutral (e.g. crisp white teeth / dark mouth cavity where c_gfp < c_base).
+    c_base = np.hypot(base_lab[:, :, 1] - 128.0, base_lab[:, :, 2] - 128.0)
+    c_gfp = np.hypot(gfp_lab[:, :, 1] - 128.0, gfp_lab[:, :, 2] - 128.0)
+    desat_mask = np.clip((c_base - c_gfp) / 6.0, 0.0, 1.0)
+    w_chroma = w * 0.55 * desat_mask
+    out_lab[:, :, 1] = base_lab[:, :, 1] + w_chroma * (gfp_lab[:, :, 1] - base_lab[:, :, 1])
+    out_lab[:, :, 2] = base_lab[:, :, 2] + w_chroma * (gfp_lab[:, :, 2] - base_lab[:, :, 2])
+
+    return cv2.cvtColor(np.clip(out_lab, 0.0, 255.0).round().astype(np.uint8), cv2.COLOR_LAB2BGR)
 
 
 def _laplacian_pyramid_blend(
@@ -446,22 +575,25 @@ def _compute_speech_alpha(
             if len(pair) != 2:
                 continue
             t0, t1 = float(pair[0]), float(pair[1])
-            i0 = max(0, math.floor((t0 - 0.12) * fps))
-            i1 = min(num_frames, math.ceil((t1 + 0.14) * fps))
+            # Limit blended lead-in/out to one frame. Never span the inter-speaker pause.
+            i0 = max(0, round(t0 * fps) - 1)
+            i1 = min(num_frames, round(t1 * fps) + 1)
             if i1 > i0:
                 interval_mask[i0:i1] = True
-        active = active & interval_mask if interval_mask.any() else active
+        active &= interval_mask
 
-    pad_frames = max(3, min(7, round(fps * 0.14)))
+    pad_frames = max(1, round(fps * 0.05))
     dilated = active.astype(np.float32)
     if dilated.any():
-        kernel = np.ones(pad_frames * 2 + 1, dtype=np.float32)
+        kernel = np.ones(min(num_frames, pad_frames * 2 + 1), dtype=np.float32)
         dilated = (np.convolve(dilated, kernel, mode="same") > 0).astype(np.float32)
-        ramp_w = max(5, min(11, round(fps * 0.18) | 1))
+        ramp_w = min(num_frames, max(3, min(9, round(fps * 0.12) | 1)))
         ramp_k = np.hanning(ramp_w + 2)[1:-1].astype(np.float32)
         ramp_k /= max(1e-6, float(ramp_k.sum()))
         alpha = np.convolve(dilated, ramp_k, mode="same")
         alpha = np.clip(alpha, 0.0, 1.0)
+        if active_intervals:
+            alpha *= interval_mask
         return alpha.astype(np.float32)
     return np.zeros(num_frames, dtype=np.float32)
 
@@ -495,7 +627,7 @@ def _extract_whisper_chunks(
             inp = feature_extractor(seg, return_tensors="pt", sampling_rate=sr).input_features
             inp = inp.to(device=device, dtype=weight_dtype)
             hs = whisper.encoder(inp, output_hidden_states=True).hidden_states
-            whisper_feats.append(torch.stack(hs, dim=2))
+            whisper_feats.append(torch.stack(hs, dim=2).cpu())
 
     del whisper
     if device.type == "cuda":
@@ -503,14 +635,15 @@ def _extract_whisper_chunks(
 
     whisper_feature = torch.cat(whisper_feats, dim=1)
     audio_fps = 50.0
-    whisper_idx_multiplier = audio_fps / max(1.0, float(fps))
     actual_length = max(1, math.floor((len(wav_padded) / sr) * audio_fps))
     whisper_feature = whisper_feature[:, :actual_length, ...]
 
     pad_left = 2
     pad_right = 2
     feat_len_per_frame = 2 * (pad_left + pad_right + 1)  # 10
-    padding_nums = max(2, math.ceil(whisper_idx_multiplier))
+    # The conditioning window is always ten 50 Hz features, even for 16/24 fps video.
+    # Growing the left pad with ceil(50 / fps) delayed speech by 80 ms at 16 fps.
+    padding_nums = 2
     whisper_feature = torch.cat(
         [
             torch.zeros(
@@ -528,15 +661,74 @@ def _extract_whisper_chunks(
         dim=1,
     )
 
-    chunks: list[torch.Tensor] = []
-    max_start = max(0, whisper_feature.shape[1] - feat_len_per_frame)
-    for frame_idx in range(num_frames):
-        audio_idx = min(max_start, math.floor(frame_idx * whisper_idx_multiplier))
-        clip = whisper_feature[:, audio_idx : audio_idx + feat_len_per_frame]
-        chunks.append(clip)
+    # A strided CPU view avoids duplicating ten overlapping features for every video frame.
+    return whisper_feature[0].unfold(0, feat_len_per_frame, 1).permute(0, 3, 1, 2)
 
-    audio_prompts = torch.cat(chunks, dim=0)  # [T, 10, 5, 384]
-    return rearrange(audio_prompts, "b c h w -> b (c h) w")  # [T, 50, 384]
+
+def _decode(path: Path, count: int) -> Iterator[np.ndarray]:
+    cap = cv2.VideoCapture(str(path))
+    try:
+        for i in range(count):
+            ok, frame = cap.read()
+            if not ok:
+                if i > 0 and i == count - 1:
+                    # Some MP4s round the frame count up at EOF. Use the decoded count.
+                    break
+                raise RuntimeError(f"Cannot decode frame {i} of {count}")
+            yield frame
+    finally:
+        cap.release()
+
+
+@contextmanager
+def _encode(output_path: Path, frame_w: int, frame_h: int, fps: float) -> Iterator[BinaryIO]:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_exe = _find_ffmpeg()
+    cmd = [
+        ffmpeg_exe,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-vcodec",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-s",
+        f"{frame_w}x{frame_h}",
+        "-r",
+        f"{fps:.4f}",
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "15",
+        "-preset",
+        "medium",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errors)
+        assert proc.stdin is not None
+        try:
+            yield proc.stdin
+            proc.stdin.close()
+            proc.wait(timeout=120)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdin.close()
+        if proc.returncode or not output_path.exists() or output_path.stat().st_size < 1024:
+            errors.seek(0)
+            raise RuntimeError(f"FFmpeg encode failed: {errors.read()[-400:]!r}")
 
 
 def run_job(job_path: Path, result_path: Path) -> None:
@@ -549,6 +741,7 @@ def run_job(job_path: Path, result_path: Path) -> None:
     face_yolo_path = Path(job["face_yolo_path"])
     landmark_onnx_path = Path(job["landmark_onnx_path"]) if job.get("landmark_onnx_path") else None
     upscale_model_path = Path(job["upscale_model_path"]) if job.get("upscale_model_path") else None
+    face_restorer_path = Path(job["face_restorer_path"]) if job.get("face_restorer_path") else None
     active_intervals = job.get("active_intervals")
     batch_size = max(1, min(16, int(job.get("batch_size", 8))))
 
@@ -562,20 +755,20 @@ def run_job(job_path: Path, result_path: Path) -> None:
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
     if not math.isfinite(fps) or fps <= 1.0:
         fps = 24.0
-    frames: list[np.ndarray] = []
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        frames.append(frame)
+    num_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cap.release()
-    num_frames = len(frames)
-    if num_frames == 0:
-        raise RuntimeError("Input video contains 0 frames.")
-    frame_h, frame_w = frames[0].shape[:2]
+    if min(num_frames, frame_h, frame_w) <= 0:
+        raise RuntimeError("Invalid video metadata.")
 
     # 2. Load speech audio & compute active speaking alpha envelope
-    wav_16k, _ = librosa.load(str(speech_wav), sr=16000, mono=True)
+    # Reuse the mixer decoder without importing librosa/Numba or compiling a disk cache.
+    pcm = subprocess.check_output(
+        [_find_ffmpeg(), "-v", "error", "-i", str(speech_wav), "-ac", "1",
+         "-ar", "16000", "-f", "f32le", "-"], timeout=60
+    )
+    wav_16k = np.frombuffer(pcm, dtype="<f4")
     speech_alpha = _compute_speech_alpha(wav_16k, num_frames, fps, active_intervals)
     if float(speech_alpha.max()) < 0.02:
         result_path.write_text(
@@ -595,9 +788,9 @@ def run_job(job_path: Path, result_path: Path) -> None:
 
     # 3. Track primary foreground face via YOLO + 106-point ONNX landmarks + eye-line roll alignment
     yolo = YOLO(str(face_yolo_path))
-    lm_sess: ort.InferenceSession | None = None
+    lm_sess = None
     if landmark_onnx_path is not None and landmark_onnx_path.exists():
-        lm_sess = ort.InferenceSession(str(landmark_onnx_path), providers=["CPUExecutionProvider"])
+        lm_sess = landmark_session(landmark_onnx_path)
 
     # Upright rectangular face pose vector per frame: [cx, cy, bw, bh, angle_deg]
     raw_poses: list[np.ndarray | None] = []
@@ -605,13 +798,74 @@ def run_job(job_path: Path, result_path: Path) -> None:
     prev_yolo_box: tuple[float, float, float, float] | None = None
     faces_detected = 0
     tiny_faces_skipped = 0
+    narrow_faces = set()
     min_face_px = _min_lipsync_face_px(frame_w, frame_h)
+    cuts = sorted({round(t * fps) for t in job.get("shot_starts", []) if 0 < round(t * fps) < num_frames})
+    shot_cuts = cuts.copy()
+    speakers = job.get("speakers") or []
+    staging = {}
+    for name, side in speakers:
+        if side in ("left", "right"):
+            staging.setdefault(name, side)
+    if len({s[0] for s in speakers}) != 2 or set(staging.values()) != {"left", "right"}:
+        staging = {}
+    stride = max(1, round(fps / 4))
+    tracker = None
+    ambiguous_frames = 0
+    previous_speaker = ""
+    if (len(speakers) == len(active_intervals or [])
+            and (job.get("anchors") or len({s[0] for s in speakers}) > 1
+                 or any(s[1] in ("left", "right") for s in speakers))
+            and job.get("identity_models") and Path(job["identity_models"]).is_dir()):
+        try:
+            if __package__:
+                from .face_analysis import SpeakerTracker
+            else:
+                from face_analysis import SpeakerTracker
+            tracker = SpeakerTracker(Path(job["identity_models"]))
+        except (ImportError, OSError, cv2.error, AttributeError):
+            tracker = None
+    if tracker and job.get("opening") and job.get("anchors"):
+        try:
+            tracker.seed(Path(job["opening"]), job["anchors"])
+        except (OSError, cv2.error, ValueError):
+            tracker.cut()
+    if tracker and staging and lm_sess is not None and tracker.templates:
+        # A turn foreshortens face width. Allow SFace to look for both people;
+        # smaller boxes still need independent YOLO and mouth checks below.
+        tracker.analysis.min_side = 48
 
-    for idx, frame in enumerate(frames):
+    for idx, frame in enumerate(_decode(video_path, num_frames)):
+        if idx in cuts:
+            prev_yolo_box = None
+            if tracker:
+                tracker.cut()
         if speech_alpha[idx] < 0.02:
+            if tracker and staging and idx % stride == 0:
+                tracker.update(frame, staging)
+            prev_yolo_box = None
             raw_poses.append(None)
             landmarks_list.append(None)
             continue
+
+        if tracker:
+            t = (idx + 0.5) / fps
+            turn = min(range(len(speakers)), key=lambda k: max(
+                0, active_intervals[k][0] - t, t - active_intervals[k][1]
+            ))
+            speaker, position = speakers[turn]
+            if previous_speaker != speaker:
+                if idx and idx not in cuts:
+                    cuts.append(idx)
+                previous_speaker = speaker
+                prev_yolo_box = None
+            if prev_yolo_box is None or idx % stride == 0 or (idx-1 in narrow_faces and idx % 2 == 0):
+                prev_yolo_box = tracker.locate(frame, speaker, position, staging)
+                if prev_yolo_box is None:
+                    ambiguous_frames += 1
+                    raw_poses.append(None)
+                    landmarks_list.append(None)
+                    continue
 
         det = yolo(frame, conf=0.35, verbose=False)[0]
         chosen_box: tuple[float, float, float, float] | None = None
@@ -621,34 +875,55 @@ def run_job(job_path: Path, result_path: Path) -> None:
             best_score = -1.0
             for b, c in zip(xyxy, confs):
                 bw, bh = float(b[2] - b[0]), float(b[3] - b[1])
-                if min(bw, bh) < min_face_px:
+                cand = (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
+                if min(bw, bh) < min_face_px and not (
+                    tracker and staging and lm_sess is not None and len(tracker.templates) == 2
+                    and bh >= min_face_px and bw >= max(48, .64*min_face_px)
+                    and float(c) >= .65 and prev_yolo_box is not None
+                    and _box_iou(prev_yolo_box, cand) >= .42
+                ):
                     if min(bw, bh) >= 24.0:
                         tiny_faces_skipped += 1
                     continue
-                cand = (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
                 area_norm = (bw * bh) / float(frame_w * frame_h)
                 score = float(c) * (0.4 + 3.0 * area_norm)
                 if prev_yolo_box is not None:
-                    score += 1.2 * _box_iou(prev_yolo_box, cand)
+                    overlap = _box_iou(prev_yolo_box, cand)
+                    if tracker and overlap < 0.18:
+                        continue
+                    score += 1.2 * overlap
                 if score > best_score:
                     best_score = score
                     chosen_box = cand
 
         if chosen_box is None:
+            if tracker:
+                prev_yolo_box = None
             raw_poses.append(None)
             landmarks_list.append(None)
             continue
 
+        pts = detect_landmarks(lm_sess, frame, chosen_box) if lm_sess is not None else None
+        if chosen_box[2] - chosen_box[0] < min_face_px:
+            x1, y1, x2, y2 = chosen_box
+            if (pts is None or np.ptp(pts[52:72, 0]) < 8
+                    or not x1 <= pts[52:72, 0].mean() <= x2
+                    or not y1+.48*(y2-y1) <= pts[52:72, 1].mean() <= y2):
+                prev_yolo_box = None
+                raw_poses.append(None)
+                landmarks_list.append(None)
+                continue
+            narrow_faces.add(idx)
         prev_yolo_box = chosen_box
         faces_detected += 1
-        pts = _detect_106_landmarks(lm_sess, frame, chosen_box) if lm_sess is not None else None
         angle_deg = _estimate_eye_roll_deg(pts)
         cx, cy, bw, bh, clean_ang = _compute_upright_rect_pose(pts, chosen_box, angle_deg)
         raw_poses.append(np.array([cx, cy, bw, bh, clean_ang], dtype=np.float32))
         landmarks_list.append(pts)
 
-    del yolo
-    del lm_sess
+    num_frames = len(raw_poses)
+    cuts = [cut for cut in cuts if cut < num_frames]
+    del frame, yolo
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
@@ -672,8 +947,13 @@ def run_job(job_path: Path, result_path: Path) -> None:
         )
         return
 
-    smooth_poses = _smooth_rect_poses(raw_poses)
-    smooth_landmarks = _smooth_landmarks(landmarks_list)
+    smooth_poses = []
+    smooth_landmarks = []
+    start = 0
+    for end in [*sorted(cuts), num_frames]:
+        smooth_poses.extend(_smooth_rect_poses(raw_poses[start:end]))
+        smooth_landmarks.extend(_smooth_landmarks(landmarks_list[start:end]))
+        start = end
     active_indices = [
         i for i in range(num_frames) if smooth_poses[i] is not None and speech_alpha[i] >= 0.02
     ]
@@ -730,10 +1010,24 @@ def run_job(job_path: Path, result_path: Path) -> None:
     pe = PositionalEncoding(d_model=384).to(device=device, dtype=weight_dtype).eval()
     timesteps = torch.tensor([0], device=device)
 
-    # Optional tiny SPAN 2x LDL model (~8.5 MB, ~80 MiB VRAM) to restore HD 512px crispness on
-    # MuseTalk's 256px SD-VAE decoded lips so mouth texture matches 1080p frames seamlessly.
+    # Primary face/mouth neural restorer: GFPGAN v1.4 (512x512 via spandrel, ~1 GB VRAM, zero extra deps)
+    # reconstructs real photographic lip creases, teeth, pores, and beard stubble on top of MuseTalk's
+    # 256px SD-VAE output. Falls back cleanly to SPAN-512 when GFPGAN weights are absent.
+    gfpgan_desc: Any | None = None
+    gfpgan_used = False
+    if face_restorer_path is not None and face_restorer_path.exists():
+        try:
+            import spandrel
+
+            loaded_gfp = spandrel.ModelLoader(device="cpu").load_from_file(str(face_restorer_path))
+            if str(loaded_gfp.architecture.id).upper() == "GFPGAN":
+                gfpgan_desc = loaded_gfp.eval().to(device)
+        except Exception:  # noqa: BLE001
+            gfpgan_desc = None
+
     span_model: torch.nn.Module | None = None
-    if upscale_model_path is not None and upscale_model_path.exists():
+    use_local_span = False
+    if gfpgan_desc is None and upscale_model_path is not None and upscale_model_path.exists():
         try:
             import spandrel
 
@@ -749,16 +1043,41 @@ def run_job(job_path: Path, result_path: Path) -> None:
     half_mask[:, :, :128, :] = 1.0
 
     # Batched upright encode -> single-step UNet -> decode -> optional SPAN-512 -> Laplacian pyramid blend
-    out_frames = list(frames)
-    with torch.no_grad():
-        for b_start in range(0, len(active_indices), batch_size):
-            batch_ids = active_indices[b_start : b_start + batch_size]
+    if __package__:
+        from .sync_quality import mouth_crop, speech_position, sync_report
+    else:
+        from sync_quality import mouth_crop, speech_position, sync_report
+    active = set(active_indices)
+    profile_cues = _profile_cues(smooth_poses, smooth_landmarks, active_indices, cuts,
+                                 active_intervals or [], fps, wav_16k)
+    rendered = np.zeros(num_frames, dtype=bool)
+    movement = np.zeros(num_frames, dtype=np.float32)
+    openings = {}
+    last_mouth = None
+    mirrored = False
+    prior_crop = -2
+    motion_boundaries = set(cuts) | {round(a * fps) for a, _ in (active_intervals or [])}
+    last_index = -2
+    synced_count = 0
+    decoder = _decode(video_path, num_frames)
+    with torch.no_grad(), _encode(output_path, frame_w, frame_h, fps) as sink:
+        for start in range(0, num_frames, batch_size):
+            frames = dict(enumerate(islice(decoder, batch_size), start))
+            batch_ids = [i for i in frames if i in active]
+            if not batch_ids:
+                for fr in frames.values():
+                    sink.write(memoryview(fr))
+                continue
             crops_rgb: list[np.ndarray] = []
+            references = []
             affine_mats: list[np.ndarray] = []
             face_scales: list[float] = []
 
             for fi in batch_ids:
                 pose = smooth_poses[fi]
+                if fi != prior_crop + 1 or fi in cuts:
+                    mirrored = False
+                prior_crop = fi
                 assert pose is not None
                 cx, cy, bw, bh, angle = (
                     float(pose[0]),
@@ -767,7 +1086,29 @@ def run_job(job_path: Path, result_path: Path) -> None:
                     float(pose[3]),
                     float(pose[4]),
                 )
-                mat = _compose_upright_rect_256_matrix(cx, cy, bw, bh, angle)
+                profile, excursion = profile_cues.get(fi, (0., 0.))
+                # Eye roll is poorly conditioned when the far eye is occluded.
+                mat = _compose_upright_rect_256_matrix(cx, cy, bw, bh, angle*(1-profile))
+                # Reserve room for the hidden lip corner on profile views. Translate the
+                # model crop, not the output face. Compositing uses this same inverse.
+                if smooth_landmarks[fi] is not None:
+                    lips = _transform_points(smooth_landmarks[fi][52:72], mat)
+                    left, top = lips.min(axis=0)
+                    right, bottom = lips.max(axis=0)
+                    dx, dy, mirrored = mouth_crop(left, top, right, bottom, mirrored)
+                    mat[0, 2] += dx
+                    mat[1, 2] += dy
+                    if mirrored:
+                        mat[0] *= -1
+                        mat[0, 2] += 255
+                    if profile:
+                        center = _transform_points(smooth_landmarks[fi][52:72], mat).mean(axis=0)
+                        # Keep profile mouths inside MuseTalk's trained zone (never slam into x=66 edge)
+                        shift = ((92.0, 180.0) - center) * (profile * 0.55)
+                        mat[:, 2] += shift
+                        center += shift
+                else:
+                    mirrored = False
                 crop_bgr = cv2.warpAffine(
                     frames[fi],
                     mat,
@@ -778,10 +1119,16 @@ def run_job(job_path: Path, result_path: Path) -> None:
                 affine_mats.append(mat)
                 face_scales.append(max(bw, bh))
                 crops_rgb.append(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB))
+                references.append(_jaw_reference(crops_rgb[-1], center, profile*excursion)
+                                  if profile and excursion else crops_rgb[-1])
 
             arr = np.stack(crops_rgb, axis=0).astype(np.float32) / 255.0
-            ref_t = torch.from_numpy(arr).permute(0, 3, 1, 2).to(device=device)
-            masked_t = ref_t * half_mask
+            orig_face_t = torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous().to(device=device)
+            ref_t = orig_face_t
+            masked_t = orig_face_t * half_mask
+            if any(fi in profile_cues for fi in batch_ids):
+                refs = np.stack(references).astype(np.float32) / 255.0
+                ref_t = torch.from_numpy(refs).permute(0, 3, 1, 2).to(device=device)
             ref_norm = ((ref_t - 0.5) / 0.5).to(dtype=weight_dtype)
             masked_norm = ((masked_t - 0.5) / 0.5).to(dtype=weight_dtype)
 
@@ -789,7 +1136,18 @@ def run_job(job_path: Path, result_path: Path) -> None:
             ref_lat = vae.encode(ref_norm).latent_dist.mean * scaling_factor
             latent_in = torch.cat([masked_lat, ref_lat], dim=1)
 
-            w_batch = whisper_chunks[batch_ids].to(device=device, dtype=weight_dtype)
+            # At 25 fps every window lands on an exact Whisper step. At 32 fps
+            # rounding jumps between 20 and 40 ms. Interpolate the audio features
+            # on CPU, never the mouth pixels or the video timestamps.
+            positions = [speech_position(i, fps) for i in batch_ids]
+            offsets = [i for i, _ in positions]
+            features = whisper_chunks[offsets]
+            if any(weight for _, weight in positions):
+                weights = features.new_tensor([w for _, w in positions]).view(-1, 1, 1, 1)
+                features.lerp_(whisper_chunks[[i + 1 for i in offsets]], weights)
+            w_batch = rearrange(features, "b c h w -> b (c h) w").to(
+                device=device, dtype=weight_dtype
+            )
             audio_cond = pe(w_batch)
             pred_lat = unet(latent_in, timesteps, encoder_hidden_states=audio_cond).sample
             recon = vae.decode(pred_lat / scaling_factor).sample
@@ -797,6 +1155,7 @@ def run_job(job_path: Path, result_path: Path) -> None:
 
             recon_512_bgr_batch: np.ndarray | None = None
             if span_model is not None:
+                use_local_span = True
                 span_in = recon.to(dtype=torch.float16 if device.type == "cuda" else torch.float32)
                 span_out = span_model(span_in).clamp(0.0, 1.0)
                 span_np = (
@@ -809,16 +1168,17 @@ def run_job(job_path: Path, result_path: Path) -> None:
             recon_np = (recon.detach().cpu().permute(0, 2, 3, 1).float().numpy() * 255.0).round().astype(np.uint8)
             recon_bgr_batch = recon_np[..., ::-1]
 
+            # Pass 1: Composite MuseTalk lips cleanly onto native frames[fi]; collect ROIs for Pass 2 GFPGAN.
+            orig_rois_by_fi: dict[int, np.ndarray] = {}
+            gfp_jobs: list[tuple[int, np.ndarray, tuple[int, int, int, int], np.ndarray, np.ndarray, np.ndarray, float]] = []
             for local_i, fi in enumerate(batch_ids):
                 mat_256 = affine_mats[local_i]
                 lm_fi = smooth_landmarks[fi]
+                prof_val = profile_cues.get(fi, (0.0, 0.0))[0]
                 pts_256 = _transform_points(lm_fi, mat_256) if lm_fi is not None else None
-                base_mask_256 = _build_organic_mouth_mask_256(pts_256)
+                base_mask_256 = _build_organic_mouth_mask_256(pts_256, prof_val)
                 sp_alpha = float(speech_alpha[fi])
 
-                # Compute exact native-frame ROI around the organic mouth oval with generous 32px
-                # zero-mask margin so 3-level Laplacian pyramid blends directly onto untouched 1080p
-                # pixels (ZERO double-resampling of cheeks/skin, ZERO outer edge cut!).
                 nz_y, nz_x = np.nonzero(base_mask_256 > 0.002)
                 if len(nz_x) < 16:
                     continue
@@ -860,6 +1220,8 @@ def run_job(job_path: Path, result_path: Path) -> None:
                 inv_mask_roi[1, 2] -= float(ry1)
 
                 orig_roi = frames[fi][ry1:ry2, rx1:rx2]
+                orig_roi_copy = orig_roi.copy()
+                orig_rois_by_fi[fi] = orig_roi_copy
                 warped_gen = cv2.warpAffine(
                     gen_src,
                     inv_gen_roi,
@@ -876,23 +1238,134 @@ def run_job(job_path: Path, result_path: Path) -> None:
                     borderValue=0.0,
                 )
 
-                # Match LAB strictly on un-scaled perioral skin ring, adaptively match 1080p lip
-                # crispness + micro-grain to surrounding skin, and Laplacian-blend directly onto orig_roi.
-                gen_matched = _local_ring_lab_match(orig_roi, warped_gen, roi_mask_base)
+                gen_matched = _local_ring_lab_match(orig_roi_copy, warped_gen, roi_mask_base)
                 gen_textured = _restore_lip_sharpness_and_grain(
-                    orig_roi,
+                    orig_roi_copy,
                     gen_matched,
                     roi_mask_base,
                     span_used=use_span,
+                    gfpgan_used=(gfpgan_desc is not None),
+                    motion=_mouth_motion(smooth_landmarks, fi, motion_boundaries),
                     skirt_grain_strength=0.50,
                 )
                 eff_mask = (roi_mask_base * sp_alpha).astype(np.float32)
                 pyr_levels = min(3, max(1, math.floor(math.log2(max(8, min(rw, rh)))) - 2))
-                blended = _laplacian_pyramid_blend(orig_roi, gen_textured, eff_mask, levels=pyr_levels)
+                blended = _laplacian_pyramid_blend(orig_roi_copy, gen_textured, eff_mask, levels=pyr_levels)
+                orig_roi[:] = blended
 
-                composed = frames[fi].copy()
-                composed[ry1:ry2, rx1:rx2] = blended
-                out_frames[fi] = composed
+                if gfpgan_desc is not None:
+                    pose = smooth_poses[fi]
+                    assert pose is not None
+                    iso_mat = _compose_isotropic_ffhq_512_matrix(
+                        float(pose[0]), float(pose[1]), float(pose[2]), float(pose[3]),
+                        float(pose[4]) * (1.0 - prof_val),
+                    )
+                    gfp_jobs.append((fi, iso_mat, (rx1, ry1, rx2, ry2), orig_roi_copy, roi_mask_base, eff_mask, prof_val))
+
+            # Pass 2: True 1:1 isotropic FFHQ-aligned GFPGAN v1.4 mouth restoration (zero stretching,
+            # zero eye drift — composited strictly inside the organic mouth oval via Laplacian pyramid).
+            if gfpgan_desc is not None and gfp_jobs:
+                gfpgan_used = True
+                iso_crops: list[np.ndarray] = []
+                for fi, iso_mat, *_ in gfp_jobs:
+                    crop512 = cv2.warpAffine(
+                        frames[fi],
+                        iso_mat,
+                        (512, 512),
+                        flags=cv2.INTER_CUBIC,
+                        borderMode=cv2.BORDER_REPLICATE,
+                    )
+                    iso_crops.append(cv2.cvtColor(crop512, cv2.COLOR_BGR2RGB))
+                iso_arr = np.stack(iso_crops, axis=0).astype(np.float32) / 255.0
+                iso_t = torch.from_numpy(iso_arr).permute(0, 3, 1, 2).contiguous().to(device=device)
+                gfp_chunks: list[torch.Tensor] = []
+                gfp_bs = min(4, len(gfp_jobs))
+                for gi in range(0, len(gfp_jobs), gfp_bs):
+                    gfp_chunks.append(gfpgan_desc(iso_t[gi : gi + gfp_bs].contiguous()).clamp(0.0, 1.0))
+                gfp_out_np = (
+                    (torch.cat(gfp_chunks, dim=0).detach().cpu().permute(0, 2, 3, 1).numpy() * 255.0)
+                    .round()
+                    .astype(np.uint8)
+                )[..., ::-1]
+
+                for j_idx, (fi, iso_mat, (rx1, ry1, rx2, ry2), orig_roi_copy, roi_mask_base, eff_mask, prof_val) in enumerate(gfp_jobs):
+                    rw, rh = rx2 - rx1, ry2 - ry1
+                    inv_iso = cv2.invertAffineTransform(iso_mat)
+                    inv_iso[0, 2] -= float(rx1)
+                    inv_iso[1, 2] -= float(ry1)
+                    warped_gfp = cv2.warpAffine(
+                        gfp_out_np[j_idx],
+                        inv_iso,
+                        (rw, rh),
+                        flags=cv2.INTER_CUBIC,
+                        borderMode=cv2.BORDER_REPLICATE,
+                    )
+                    # Preserve exact native cinematic color (block FFHQ lipstick saturation) while
+                    # injecting GFPGAN v1.4 luminance sharpness (lip texture, contour, white teeth).
+                    gfp_matched = _local_ring_lab_match(orig_roi_copy, warped_gfp, roi_mask_base)
+                    gfp_w = 0.72 * (1.0 - 0.45 * prof_val)
+                    cur_roi = frames[fi][ry1:ry2, rx1:rx2]
+                    mixed_gen = _merge_gfpgan_luminance_preserving_chroma(cur_roi, gfp_matched, gfp_w)
+                    pyr_levels = min(3, max(1, math.floor(math.log2(max(8, min(rw, rh)))) - 2))
+                    cur_roi[:] = _laplacian_pyramid_blend(orig_roi_copy, mixed_gen, eff_mask, levels=pyr_levels)
+
+            # Measure final mouth articulation & inner-lip openings on the restored composite frames.
+            for local_i, fi in enumerate(batch_ids):
+                mat_256 = affine_mats[local_i]
+                lm_fi = smooth_landmarks[fi]
+                prof_val = profile_cues.get(fi, (0.0, 0.0))[0]
+                pts_256 = _transform_points(lm_fi, mat_256) if lm_fi is not None else None
+                base_mask_256 = _build_organic_mouth_mask_256(pts_256, prof_val)
+                sp_alpha = float(speech_alpha[fi])
+                nz_y, nz_x = np.nonzero(base_mask_256 > 0.002)
+                if len(nz_x) < 16:
+                    continue
+                mx0, mx1 = float(nz_x.min()), float(nz_x.max())
+                my0, my1 = float(nz_y.min()), float(nz_y.max())
+                inv_mat_256 = cv2.invertAffineTransform(mat_256)
+                m_corners = (
+                    np.array(
+                        [[mx0, my0, 1.0], [mx1, my0, 1.0], [mx1, my1, 1.0], [mx0, my1, 1.0]],
+                        dtype=np.float32,
+                    )
+                    @ inv_mat_256.T
+                )
+                pad_px = max(28, min(48, round(face_scales[local_i] * 0.14)))
+                rx1 = max(0, math.floor(float(np.min(m_corners[:, 0]))) - pad_px)
+                ry1 = max(0, math.floor(float(np.min(m_corners[:, 1]))) - pad_px)
+                rx2 = min(frame_w, math.ceil(float(np.max(m_corners[:, 0]))) + pad_px)
+                ry2 = min(frame_h, math.ceil(float(np.max(m_corners[:, 1]))) + pad_px)
+                if (rx2 - rx1) < 16 or (ry2 - ry1) < 16:
+                    continue
+
+                # Subtract original pre-sync crop via orig_face_t or measure articulation on restored mouth
+                x_center, y_center = (mx0 + mx1) / 2, (my0 + my1) / 2
+                transform = mat_256.copy()
+                transform[:, 2] += transform[:, :2] @ (rx1, ry1)
+                transform[:, 2] -= (x_center - 32, y_center - 16)
+                blended = frames[fi][ry1:ry2, rx1:rx2]
+                orig_cmp = orig_rois_by_fi.get(fi, blended)
+                residual = cv2.subtract(blended, orig_cmp, dtype=cv2.CV_32F)
+                mouth = cv2.warpAffine(residual, transform, (64, 32))
+                if (lm_sess is not None and sp_alpha >= 0.5 and lm_fi is not None
+                        and fi % max(1, round(fps / 12)) == 0):
+                    cx, cy, bw, bh, _ = smooth_poses[fi]
+                    box = (cx-bw/2, cy-bh/2, cx+bw/2, cy+bh/2)
+                    measured = detect_landmarks(lm_sess, frames[fi], box)
+                    if measured is not None:
+                        inner = _transform_points(measured[[60, 62]], mat_256)
+                        gap = float(inner[0, 1] - inner[1, 1])
+                        if -1 <= gap <= 50:
+                            openings[fi] = max(0.0, gap)
+                if last_index == fi - 1 and fi not in cuts:
+                    movement[fi] = cv2.absdiff(last_mouth, mouth).mean()
+                last_mouth, last_index = mouth, fi
+                rendered[fi] = True
+                synced_count += 1
+
+            for fr in frames.values():
+                sink.write(memoryview(fr))
+    decoder.close()
 
     vram_peak_mb = (
         round(torch.cuda.max_memory_allocated(device) / (1024 * 1024))
@@ -900,66 +1373,32 @@ def run_job(job_path: Path, result_path: Path) -> None:
         else 0
     )
     del unet, vae, pe, whisper_chunks
+    if gfpgan_desc is not None:
+        del gfpgan_desc
     if span_model is not None:
         del span_model
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    # 5. Stream composed BGR frames directly into FFmpeg H.264 MP4 (zero PNG temp disk I/O)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    ffmpeg_exe = _find_ffmpeg()
-    cmd = [
-        ffmpeg_exe,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-f",
-        "rawvideo",
-        "-vcodec",
-        "rawvideo",
-        "-pix_fmt",
-        "bgr24",
-        "-s",
-        f"{frame_w}x{frame_h}",
-        "-r",
-        f"{fps:.4f}",
-        "-i",
-        "-",
-        "-c:v",
-        "libx264",
-        "-crf",
-        "15",
-        "-preset",
-        "medium",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        str(output_path),
-    ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert proc.stdin is not None
-    try:
-        for fr in out_frames:
-            proc.stdin.write(fr.tobytes())
-        proc.stdin.close()
-    except BrokenPipeError:
-        pass
-    _, err_bytes = proc.communicate(timeout=120)
-    if proc.returncode != 0 or not output_path.exists() or output_path.stat().st_size < 1024:
-        err_msg = err_bytes.decode("utf-8", errors="ignore").strip()[-400:]
-        raise RuntimeError(f"FFmpeg encode failed (rc={proc.returncode}): {err_msg}")
-
+    checks = sync_report(speech_alpha[:num_frames], rendered, movement, fps, shot_cuts,
+                         active_intervals or [], speakers, openings, profile_cues)
     result_path.write_text(
         json.dumps(
             {
                 "ok": True,
-                "synced": True,
+                "synced": synced_count > 0,
+                "sync_checks": checks,
+                "profile_guided_frames": len(profile_cues),
+                "narrow_face_frames": len(narrow_faces),
                 "engine": "musetalk_v15",
+                "face_restorer": "gfpgan_v14" if gfpgan_used else None,
                 "output_path": str(output_path),
                 "frames_total": num_frames,
-                "frames_synced": len(active_indices),
+                "frames_synced": synced_count,
+                "batch_size": batch_size,
+                "local_span": use_local_span,
+                "speaker_tracks": len(tracker.templates) if tracker else 0,
+                "ambiguous_frames": ambiguous_frames,
                 "faces_detected": faces_detected,
                 "fps": round(fps, 3),
                 "vram_peak_mb": vram_peak_mb,

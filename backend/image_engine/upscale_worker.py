@@ -87,11 +87,13 @@ def run_job(job_path: Path, result_path: Path) -> None:
     model_path = Path(job["model_path"])
     max_long_edge = int(job.get("max_long_edge", 1920))
     preserve_audio = bool(job.get("preserve_audio", False))
+    rain_level = int(job.get("rain_level", 0))
+    rain_only = bool(job.get("rain_only") and rain_level)
     crf = max(14, min(23, int(job.get("crf", 15))))
 
     if not video_path.exists():
         raise FileNotFoundError(f"Video not found: {video_path}")
-    if not model_path.exists():
+    if not rain_only and not model_path.exists():
         raise FileNotFoundError(f"Upscale model not found: {model_path}")
 
     cap = cv2.VideoCapture(str(video_path))
@@ -104,19 +106,27 @@ def run_job(job_path: Path, result_path: Path) -> None:
         cap.release()
         raise RuntimeError(f"Invalid video dimensions: {src_w}x{src_h}")
 
-    device_str = "cuda:0" if torch.cuda.is_available() else "cpu"
+    rain = None
+    if rain_level:
+        if __package__:
+            from .rain import Rain
+        else:
+            from rain import Rain
+        rain = Rain(src_w, src_h, fps, rain_level, Path(job["face_model"]))
+    device_str = "cuda:0" if not rain_only and torch.cuda.is_available() else "cpu"
     device = torch.device(device_str)
     use_fp16 = device.type == "cuda"
 
-    desc = spandrel.ModelLoader(device="cpu").load_from_file(str(model_path))
-    scale = max(1, int(desc.scale))
-    model = desc.model.eval().to(device)
+    desc = None if rain_only else spandrel.ModelLoader(device="cpu").load_from_file(str(model_path))
+    scale = max(1, int(desc.scale)) if desc else 1
+    model = desc.model.eval().to(device) if desc else None
     if use_fp16:
         model = model.half()
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
-    out_w, out_h = _compute_target_size(src_w, src_h, scale, max_long_edge)
+    out_w, out_h = (src_w, src_h) if rain_only else _compute_target_size(src_w, src_h, scale, max_long_edge)
+    expected_frames = round(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     needs_resize = (out_w != src_w * scale) or (out_h != src_h * scale)
     use_tiling = max(src_w, src_h) > 1024
 
@@ -168,6 +178,12 @@ def run_job(job_path: Path, result_path: Path) -> None:
                 ok, frame_bgr = cap.read()
                 if not ok:
                     break
+                if rain:
+                    frame_bgr = rain.apply(frame_bgr, frames_processed)
+                if rain_only:
+                    proc.stdin.write(memoryview(frame_bgr))
+                    frames_processed += 1
+                    continue
                 rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
                 t_in = (
                     torch.from_numpy(rgb)
@@ -203,6 +219,7 @@ def run_job(job_path: Path, result_path: Path) -> None:
         cap.release()
         if not proc.stdin.closed:
             proc.stdin.close()
+        proc.stdin = None
 
     _, err_bytes = proc.communicate(timeout=180)
     vram_peak_mb = (
@@ -218,13 +235,16 @@ def run_job(job_path: Path, result_path: Path) -> None:
         err_msg = err_bytes.decode("utf-8", errors="ignore").strip()[-400:]
         raise RuntimeError(f"FFmpeg encode failed during upscale (rc={proc.returncode}): {err_msg}")
 
+    if rain and expected_frames > 0 and expected_frames != frames_processed:
+        raise RuntimeError("Incomplete video after rain pass")
     result_path.write_text(
         json.dumps(
             {
                 "ok": True,
-                "upscaled": True,
-                "model_name": model_path.name,
-                "architecture": str(desc.architecture.name),
+                "upscaled": not rain_only,
+                "rain_level": rain_level,
+                "model_name": model_path.name if desc else "",
+                "architecture": str(desc.architecture.name) if desc else "",
                 "scale": scale,
                 "source_width": src_w,
                 "source_height": src_h,

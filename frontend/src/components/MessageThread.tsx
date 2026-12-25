@@ -24,6 +24,7 @@ import type {
   PipelineProgressEvent,
 } from "../types";
 import { BeforeAfterCompare } from "./BeforeAfterCompare";
+import { ExportOptions } from "./ExportOptions";
 import { LiveProgressCard } from "./LiveProgressCard";
 
 const STAGE_LABELS: Record<string, string> = {
@@ -35,6 +36,7 @@ const STAGE_LABELS: Record<string, string> = {
   comfy_boot: "ComfyUI Boot",
   comfy_execute: "Render GPU",
   post_cleanup: "Limpieza GPU",
+  export: "Exportación local",
 };
 
 const QUICK_STARTERS: Array<{
@@ -286,6 +288,17 @@ function AssistantGenerationCard({
   const [showRecipe, setShowRecipe] = useState(true);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const gen: GenerationRecord | null = message.generation;
+  const syncChecks = Array.isArray(gen?.params.sync_checks) ? gen.params.sync_checks : [];
+  const voices = Array.isArray(gen?.params.voice_checks) ? gen.params.voice_checks : [];
+  const cast = gen?.params.cast_check as { usable?: number[]; expected?: number; retried?: boolean } | undefined;
+  if (gen?.params.export_only && gen.input_asset) {
+    return (
+      <div className="rounded-2xl border border-slate-800 bg-[#10141d] p-4 text-sm text-slate-200">
+        {message.content}
+        <ExportOptions asset={gen.input_asset} params={gen.params} />
+      </div>
+    );
+  }
 
   const copyText = (key: string, text: string) => {
     void navigator.clipboard?.writeText(text);
@@ -564,7 +577,7 @@ function AssistantGenerationCard({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-800/70 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:bg-slate-700"
               >
                 <Download className="h-3.5 w-3.5" />
-                {isVideo ? "MP4" : "PNG"}
+                Original {isVideo ? "MP4" : "PNG"}
               </a>
               <button
                 type="button"
@@ -583,6 +596,36 @@ function AssistantGenerationCard({
         </div>
       )}
 
+      {gen?.output_asset && <ExportOptions asset={gen.output_asset} params={gen.params} />}
+      {voices.length > 0 && (
+        <div className="mt-3 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-400">
+          {cast?.usable && (
+            <span className={cast.usable.length < (cast.expected ?? 1) ? "text-amber-300" : ""}>
+              Rostros aptos al inicio · {cast.usable.length} de {cast.expected} previstos
+              {cast.retried && " · segundo encuadre"}
+            </span>
+          )}
+          <span>Frases transcritas · {voices.filter((v) => v.transcribed).length} de {voices.length}</span>
+          <span>Frases recuperadas · {voices.filter((v) => v.retried).length}</span>
+        </div>
+      )}
+      {syncChecks.length > 0 && (
+        <details className="mt-3 rounded-xl border border-slate-800 bg-[#090b10] p-3 text-xs text-slate-300">
+          <summary className="cursor-pointer">
+            Movimiento labial por toma · {syncChecks.some((row) => row.issues.length) ? "Revisar" : "Medido"}
+          </summary>
+          <p className="my-2 text-slate-400">
+            Cobertura de fotogramas con voz. Esta medida no certifica la pronunciación de cada sílaba.
+          </p>
+          {syncChecks.map((row, i) => (
+            <div key={i} className={row.issues.length ? "py-1 text-amber-300" : "py-1"}>
+              Toma {row.shot} · {row.start_s.toFixed(2)}–{row.end_s.toFixed(2)} s · {row.speaker} ·{" "}
+              {Math.round(row.coverage * 100)}% · pausa máxima sin animación {row.max_gap_ms} ms
+              {row.issues.length > 0 && " · " + row.issues.join(", ")}
+            </div>
+          ))}
+        </details>
+      )}
       {/* Prompt, Parameters & Per-Stage Timing Diagnostic Panel (open by default) */}
       {gen && showRecipe && (
         <div className="mt-3.5 space-y-3 rounded-xl border border-slate-800 bg-[#090b10] p-3.5 text-xs">

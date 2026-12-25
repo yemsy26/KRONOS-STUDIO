@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import subprocess
 from pathlib import Path
@@ -13,6 +14,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from backend.api.deps import AppContainer
+from backend.audio_engine import SynthesizedLine
 from backend.config import Settings
 from backend.core.orchestrator import KronosOrchestrator
 from backend.core.profiles import get_video_recipe, list_video_presets
@@ -40,6 +42,7 @@ from backend.image_engine import (
     probe_video_metadata,
     stitch_video_clips,
 )
+from backend.image_engine.continuity import FaceCheck
 from backend.llm import (
     BaseLLMClient,
     ChatMessageInput,
@@ -630,6 +633,8 @@ async def test_auto_keyframe_t2v_cine14b_pipeline_and_vlm_grounding(tmp_path: Pa
                 '"negative_prompt": "blurry", "edit_instruction": "", '
                 '"assistant_reply": "Generando fotograma clave.", "reasoning": "Concepto Hulk."}'
             ),
+            '{"time":"day"}',
+            '{"time":"night"}',
             # 2b. Wan 2.2 Cine 14B I2V motion plan
             (
                 '{"scene_context": "Massive green Hulk standing in night rain on a city street.", '
@@ -694,12 +699,18 @@ async def test_auto_keyframe_t2v_cine14b_pipeline_and_vlm_grounding(tmp_path: Pa
         video_engine="wan22_a14b_cine",
         quality_preset="fast",
     )
-    assert len(engine.calls) == 4
+    assert len(engine.calls) == 5
     kf_plan2, _ = engine.calls[2]
-    vid_plan2, vid_in2 = engine.calls[3]
+    repaired, _ = engine.calls[3]
+    assert repaired.modality == "image" and "Black sky" in repaired.positive_prompt
+    assert repaired.params.seed != kf_plan2.params.seed
+    vid_plan2, vid_in2 = engine.calls[4]
     assert kf_plan2.image_engine == "flux_kontext"
     assert kf_plan2.params.use_fast_lora is True
     assert kf_plan2.params.steps == 8
+    assert kf_plan2.positive_prompt.startswith("Night,")
+    assert vid_plan2.positive_prompt.startswith("Night,")
+    assert res2.generation["params"]["scene_check"]["time"] == "match"
     assert vid_plan2.video_engine == "wan22_a14b_cine"
     assert vid_in2 is not None and vid_in2.exists()
     assert res2.generation["params"]["video_engine"] == "wan22_a14b_cine"
@@ -1701,11 +1712,15 @@ def _make_moving_mp4_fixture(dest: Path, *, duration_s: float = 0.9) -> None:
     assert proc.returncode == 0, proc.stderr
 
 
+@pytest.mark.parametrize(("with_voice", "drift", "preflight"), [
+    (False, False, ""), (True, False, ""), (True, True, ""),
+    (True, False, "faces"), (True, False, "voice"),
+])
 async def test_autonomous_long_video_director_end_to_end_with_angle_cut_and_stitch(
-    tmp_path: Path,
+    tmp_path: Path, with_voice: bool, drift: bool, preflight: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sample_moving_mp4 = tmp_path / "moving_shot.mp4"
-    _make_moving_mp4_fixture(sample_moving_mp4, duration_s=0.9)
+    _make_moving_mp4_fixture(sample_moving_mp4, duration_s=4.7)
 
     # Clean continuation frame (-2 tail) extracts a valid frame before EOF
     clean_frame = extract_clean_continuation_frame(sample_moving_mp4, trim_tail_frames=2, temp_dir=tmp_path)
@@ -1857,9 +1872,9 @@ async def test_autonomous_long_video_director_end_to_end_with_angle_cut_and_stit
                 sha256=hashlib.sha256(raw).hexdigest(),
                 prompt_id=f"vid-{generation_id}",
                 duration_ms=180,
-                duration_ms_media=900,
+                duration_ms_media=4700,
                 fps=32,
-                frame_count=29,
+                frame_count=150,
             )
 
     llm = DirectorSequenceVLM(
@@ -1893,6 +1908,9 @@ async def test_autonomous_long_video_director_end_to_end_with_angle_cut_and_stit
         ]
     )
     spy = DirectorSpyEngine()
+    if preflight == "faces":
+        monkeypatch.setattr("backend.core.orchestrator.check_opening",
+                            lambda *args: {"faces": 0, "usable": [], "lead": None})
     orch = KronosOrchestrator(
         settings=settings,
         repository=repo,
@@ -1902,15 +1920,56 @@ async def test_autonomous_long_video_director_end_to_end_with_angle_cut_and_stit
         image_engine=spy,
     )
 
+    voice_calls = []
+    if drift:
+        def inspect_identity(settings, reference, video, speech, sides=None, spacing=False, previous=None):
+            bad = video.stem.endswith("_s04")
+            return FaceCheck(checked=True, drift=bad, similarity=0.14 if bad else 0.78)
+
+        monkeypatch.setattr("backend.image_engine.continuity.check_identity", inspect_identity)
+    if with_voice:
+        llm._responses.append(
+            '{"dialogue_lines":[{"speaker_id":"samurai","text":"Ya estoy aquí.",'
+            '"start_s":1.5,"shot_index":1,"on_camera":true}]}'
+        )
+        async def synthesize(*, script, output_dir):
+            voice_calls.append(len(spy.exec_log))
+            if preflight == "voice":
+                return []
+            output_dir.mkdir(parents=True)
+            wav = output_dir / "samurai.wav"
+            await asyncio.to_thread(
+                subprocess.run, ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                                 "sine=frequency=440:duration=4.2", str(wav)], check=True,
+            )
+            return [SynthesizedLine(index=0, speaker_id="samurai", wav_path=wav,
+                                    sample_rate=44100, duration_s=1, start_s=1.5,
+                                    text=script.dialogue_lines[0].text, on_camera=True)]
+
+        monkeypatch.setattr(orch.tts_client, "detect_capabilities", lambda: {"available": True})
+        monkeypatch.setattr(orch.tts_client, "synthesize_script", synthesize)
+        monkeypatch.setattr(orch.lipsync_client, "detect_capabilities", lambda: {"available": False})
+
+    if preflight:
+        message = "rostros aptos" if preflight == "faces" else "Faltan pistas"
+        with pytest.raises(ValueError, match=message):
+            await orch.run_generation(
+                chat_id=chat["id"], auto_route=True, quality_preset="fast",
+                user_prompt='Video de 15 segundos de un samurái que dice "Ya estoy aquí."',
+            )
+        assert [entry[0] for entry in spy.exec_log] == (["image"] * (2 if preflight == "faces" else 1))
+        return
+
     res = await orch.run_generation(
         chat_id=chat["id"],
-        user_prompt="hazme un video de 15 segundos de un samurái caminando bajo la lluvia con cambios de ángulo",
+        user_prompt="hazme un video de 15 segundos de un samurái caminando bajo la lluvia con cambios de ángulo"
+                    + (' que dice "Ya estoy aquí."' if with_voice else ""),
         auto_route=True,
         quality_preset="fast",
     )
 
     # Executed: 1 Z-Image Master Keyframe + 4 Wan 2.2 shots + 1 FLUX Kontext angle_cut keyframe = 6 engine calls
-    assert len(spy.exec_log) == 6
+    assert len(spy.exec_log) == 6 + int(drift)
     assert spy.exec_log[0][0] == "image" and spy.exec_log[0][1] == "z_image_turbo"
     assert spy.exec_log[1][0] == "video" and spy.exec_log[1][1] == "wan22_a14b_cine"
     assert spy.exec_log[2][0] == "video"
@@ -1931,6 +1990,20 @@ async def test_autonomous_long_video_director_end_to_end_with_angle_cut_and_stit
     assert p["fps"] == 32
     assert p["rife_interpolated"] is True
     assert len(p["director"]["shots"]) == 4
+    assert orch._character_reference(chat["id"], res.output_asset)["id"] == p["keyframe_asset_id"]
+    assert orch._character_reference("other-chat", res.output_asset) is None
+    if drift:
+        last = p["director"]["shots"][-1]
+        assert last["repair_reasons"] == ["identidad"]
+        assert last["kept_retry"] and not last["remaining_issues"]
+        assert spy.exec_log[-1][2] == spy.exec_log[1][2]
+        assert not any(s["retried"] for s in p["director"]["shots"][:-1])
+    if with_voice:
+        assert voice_calls == [1]  # only the keyframe has rendered, no duplicate synthesis
+        assert p["audio_dialogue_lines"][0]["end_s"] < p["director"]["shots"][0]["end_s"]
+        assert p["director"]["shots"][0]["end_s"] > 4.2
+        assert p["lipsync_warning"]
+        assert not list(settings.temp_dir.glob("audio_*"))
     # Warm RAM cache kept between consecutive Wan shots (1->2 and 3->4), purged before angle_cut (2->3) and after final shot (4)
     assert p["director"]["shots"][0].get("warm_cache_kept") is True
     assert p["director"]["shots"][1].get("warm_cache_kept") is None
@@ -1943,7 +2016,7 @@ async def test_autonomous_long_video_director_end_to_end_with_angle_cut_and_stit
     assert final_file.exists()
     final_meta = probe_video_metadata(final_file)
     assert (final_meta["width"], final_meta["height"], final_meta["fps"]) == (320, 192, 32)
-    assert (final_meta["duration_ms"] or 0) >= 2800
+    assert final_meta["duration_ms"] == 15000
     assert list(settings.temp_dir.glob("director_*")) == []
 
 

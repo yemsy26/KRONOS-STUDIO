@@ -149,6 +149,7 @@ class PromptPlan(BaseModel):
     checkpoint_name: str = "flux1-kontext-dev-Q4_K_M.gguf"
     interpreted_spanish: str = ""
     scene_context: str = ""
+    location_hint: str = Field(default="", exclude=True)
     positive_prompt: str = Field(min_length=5)
     negative_prompt: str = ""
     edit_instruction: str = ""

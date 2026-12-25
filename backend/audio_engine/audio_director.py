@@ -8,7 +8,9 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from backend.llm.base import BaseLLMClient, ChatMessageInput, LLMError
-from backend.llm.prompt_translator import extract_json_object
+from backend.llm.prompt_translator import extract_json_object, visual_directions
+
+from .voice_check import words
 
 MUTE_AUDIO_CUES: tuple[str, ...] = (
     "sin audio",
@@ -58,6 +60,7 @@ DIALOGUE_INTENT_CUES: tuple[str, ...] = (
     "cuenta una historia",
     "contando",
     "explicando",
+    "explica ",
     "anuncio",
     "comercial",
     "spot ",
@@ -197,6 +200,8 @@ class DialogueLine(BaseModel):
     start_s: float = Field(default=0.2, ge=0.0)
     emotion: str = "natural"
     on_camera: bool = False
+    shot_index: int | None = Field(default=None, ge=1)
+    face_position: str = ""
 
 
 class AudioScript(BaseModel):
@@ -216,7 +221,11 @@ def detect_audio_intent(user_prompt: str) -> AudioIntent:
         return AudioIntent(enabled=True, wants_foley=True, wants_dialogue=False, reason="Foley ambiental")
     low = f" {raw.lower()} "
 
-    if any(cue in low for cue in MUTE_AUDIO_CUES):
+    directions = visual_directions(raw).lower()
+    # A silent closing reaction must not mute earlier turns or the score.
+    mute_scope = re.sub(r"\b(?:al terminar|al final(?:izar)?|[úu]ltima toma|cierre|finalmente)\b"
+                        r"[^.!?\n]{0,120}?\b(?:en silencio|silencios[ao])\b", "", directions)
+    if any(cue in mute_scope for cue in MUTE_AUDIO_CUES):
         return AudioIntent(
             enabled=False,
             wants_foley=False,
@@ -225,10 +234,18 @@ def detect_audio_intent(user_prompt: str) -> AudioIntent:
             reason="Silencio pedido explícitamente",
         )
 
-    wants_dialogue = any(cue in low for cue in DIALOGUE_INTENT_CUES) or bool(
+    conversation = bool(re.search(
+        r"\b(?:conversa(?:n|r|ndo)?|charla(?:n|r|ndo)?|dialoga(?:n|r|ndo)?|"
+        r"platican?|intercambian palabras|voces (?:naturales|realistas|en esp[aá]nol))\b", low
+    ))
+    wants_dialogue = conversation or any(cue in low for cue in DIALOGUE_INTENT_CUES) or bool(
         _QUOTED_SPEECH_RE.search(raw)
     )
-    wants_music = any(cue in low for cue in MUSIC_INTENT_CUES)
+    if re.search(r"\bsin (?:voces|di[aá]logos?|conversaci[oó]n|hablar)\b", low) and not _QUOTED_SPEECH_RE.search(raw):
+        wants_dialogue = False
+    wants_music = any(cue in low for cue in MUSIC_INTENT_CUES) and not re.search(
+        r"\b(?:sin (?:la )?m[uú]sica|sin banda sonora|no music|without music)\b", directions
+    )
     has_off_camera_cue = any(cue in low for cue in OFF_CAMERA_NARRATION_CUES)
     has_on_camera_cue = any(cue in low for cue in ON_CAMERA_SPEECH_CUES)
     # Trigger lip-sync when a visible character speaks on screen; keep OFF for pure off-screen narration/voiceover.
@@ -348,10 +365,11 @@ async def plan_audio_script(
     context_length: int | None = None,
 ) -> AudioScript:
     """Plan realistic Foley soundscape, dedicated instrumental music score, and timed Spanish dialogue."""
-    dur = max(2.0, round(float(duration_s), 1))
+    dur = max(0.5, round(float(duration_s), 3))
     # When dedicated MusicGen handles the soundtrack separately, keep MMAudio Foley 100% music-free!
     foley_allows_music = bool(wants_music and not dedicated_music_available)
-    default_neg = _default_foley_negative(wants_dialogue=wants_dialogue, wants_music=foley_allows_music)
+    protect_voice = wants_dialogue or detect_audio_intent(user_prompt).wants_dialogue
+    default_neg = _default_foley_negative(wants_dialogue=protect_voice, wants_music=foley_allows_music)
     default_on_camera = (
         bool(wants_lipsync)
         if wants_lipsync is not None
@@ -364,7 +382,7 @@ async def plan_audio_script(
     )
 
     # Fast deterministic path for short ambient-only clips without dialogue if LLM fails or as baseline
-    max_words_total = max(6, int(dur * 2.2))
+    max_words_total = max(1, int(dur * 2.2))
     shots_summary = (
         "\nSHOT TIMELINE:\n" + "\n".join(f"- Shot {i + 1}: {act}" for i, act in enumerate(shot_actions))
         if shot_actions
@@ -379,7 +397,16 @@ async def plan_audio_script(
         "  * Write natural, emotionally authentic `dialogue_lines` in Spanish (matching the user's language) with realistic `start_s` timestamps strictly inside `[0.1, duration - 0.8]`.\n"
         "  * For on-camera dialogue beginning in Shot 1, start the first line promptly at `start_s` between `0.3` and `0.65` seconds (NOT 1.5s-2.0s) so the character speaks right away without an awkward silent stare.\n"
         "  * For each line set `on_camera` to `true` ONLY when a visible character on screen physically speaks that line (enables automatic lip-sync), and `false` for off-screen narrators / voiceover.\n"
-        "  * Preserve any exact quoted lines the user wrote.\n"
+        "  * For a conversation without quoted lines, invent a coherent exchange IN SPANISH. Use distinct "
+        "speaker IDs, alternating short turns. Each reply answers the previous one and advances the same "
+        "topic. Match each turn to the visible actor and action in that shot, with shot_index, "
+        "on_camera=true and face_position. Never substitute a narrator for an on-screen conversation.\n"
+        "  * For two visible speakers use their opening screen sides as face_position (left or right) "
+        "consistently for every turn. Use the staging in the visual scene or shot descriptions. "
+        "When unspecified leave it empty. Keep the final on-camera line clear of any closing wide shot.\n"
+        "  * Preserve any exact quoted lines the user wrote. For a shot timeline, include shot_index "
+        "(1-based) for each line and fit it inside the indicated time window. Split longer speeches "
+        "at natural pauses into consecutive shots. Use absolute start_s in seconds.\n"
         if wants_dialogue
         else "- NO SPOKEN DIALOGUE requested: set `cast` to `[]` and `dialogue_lines` to `[]`.\n"
     )
@@ -400,6 +427,8 @@ async def plan_audio_script(
             "(wind, rain, footsteps, fabric rustle, fire crackle, wings flapping, metallic clinks).\n"
         )
 
+    example_id = "personaje" if default_on_camera else "narrador"
+    example_visible = "true" if default_on_camera else "false"
     sys_prompt = (
         "You are the Lead Cinema Sound Designer & Voice Casting Director inside KRONOS STUDIO.\n"
         f"Plan synchronized sound design for a {dur}s video clip.\n"
@@ -409,8 +438,11 @@ async def plan_audio_script(
         "- Return ONLY ONE strict JSON object with NO markdown fences:\n"
         '{"foley_prompt":"<concise English diegetic SFX & ambience>",'
         '"music_prompt":"<concise English instrumental soundtrack prompt or empty string>",'
-        '"cast":[{"speaker_id":"narrador","voice_description":"<rich English voice timbre/age/pacing description>","language":"Spanish"}],'
-        '"dialogue_lines":[{"speaker_id":"narrador","text":"<natural Spanish spoken line>","start_s":0.2,"emotion":"calm","on_camera":false}]}'
+        f'"cast":[{{"speaker_id":"{example_id}",'
+        '"voice_description":"<English voice timbre/age/pacing description>","language":"Spanish"}],'
+        f'"dialogue_lines":[{{"speaker_id":"{example_id}",'
+        '"text":"<natural Spanish spoken line>","start_s":0.4,"emotion":"calm","shot_index":1,'
+        f'"face_position":"","on_camera":{example_visible}}}]}}'
     )
     user_msg = (
         f"User request: {user_prompt}\n"
@@ -426,7 +458,7 @@ async def plan_audio_script(
                 ChatMessageInput(role="user", content=user_msg),
             ],
             temperature=0.3,
-            max_tokens=900,
+            max_tokens=min(2600, 900 + 70 * len(shot_actions or [])),
             context_length=context_length or 4096,
             json_mode=(client.provider == "ollama"),
         )
@@ -436,7 +468,7 @@ async def plan_audio_script(
 
     foley_prompt = sanitize_foley_prompt(
         str(raw.get("foley_prompt") or ""),
-        wants_dialogue=wants_dialogue,
+        wants_dialogue=protect_voice,
     )
     music_prompt = (
         sanitize_music_prompt(
@@ -457,6 +489,8 @@ async def plan_audio_script(
             sid = re.sub(r"[^a-zA-Z0-9_-]", "_", str(item.get("speaker_id") or "").strip().lower())[:36]
             vdesc = str(item.get("voice_description") or "").strip()
             lang = str(item.get("language") or "Spanish").strip() or "Spanish"
+            if re.search(r"\b(?:espa[ñn]ol|castellano)\b", user_prompt, re.IGNORECASE):
+                lang = "Spanish"
             if sid and len(vdesc) >= 10 and sid not in cast_ids:
                 cast_ids.add(sid)
                 cast.append(VoiceCharacter(speaker_id=sid, voice_description=vdesc[:320], language=lang))
@@ -495,8 +529,11 @@ async def plan_audio_script(
                 on_camera = raw_on_cam
             else:
                 on_camera = default_on_camera
+            shot = str(item.get("shot_index", ""))
             dialogue_lines.append(
                 DialogueLine(
+                    shot_index=int(shot) if shot.isdecimal() and 1 <= int(shot) <= len(shot_actions or []) else None,
+                    face_position=str(item.get("face_position") or "").lower()[:8],
                     speaker_id=sid,
                     text=txt[:400],
                     start_s=round(start_s, 2),
@@ -505,6 +542,34 @@ async def plan_audio_script(
                 )
             )
         dialogue_lines.sort(key=lambda ln: ln.start_s)
+        # Keep verbatim lines when explicit speaker labels match the planned cast in order.
+        # Unlabelled visual quotes and lines split across shots remain under director control.
+        labels = list(re.finditer(
+            r'\b([\w-]+)\s*:\s*["«“]([^"»”]{2,420})["»”]', user_prompt,
+        ))
+        named = [match.groups() for match in labels]
+        # Protect a scripted ending only when all named turns are already present.
+        # A split speech or an invitation to continue needs the remaining slots.
+        ending = user_prompt[labels[-1].end():] if labels else ""
+        closed = re.match(r'[\s.,;:!]*(?:al terminar|al final(?:izar)?|fin del di[áa]logo|sin m[áa]s di[áa]logo)\b',
+                          ending, re.IGNORECASE)
+        if (len(dialogue_lines) > len(named) >= 2 and closed
+                and all(name.casefold() == line.speaker_id and words(phrase) == words(line.text)
+                        for (name, phrase), line in zip(named, dialogue_lines, strict=False))):
+            del dialogue_lines[len(named):]
+        if named and [name.casefold() for name, _ in named] == [ln.speaker_id for ln in dialogue_lines]:
+            for line, (_, phrase) in zip(dialogue_lines, named, strict=True):
+                if len(phrase.strip()) >= 2:
+                    line.text = phrase.strip()
+            # A silent closing beat must not shift the entire conversation by one shot.
+            if (closed and len(shot_actions or []) == len(named) + 1
+                    and len({ln.speaker_id for ln in dialogue_lines}) == 2
+                    and all(ln.on_camera for ln in dialogue_lines)
+                    and not re.search(r"\b(?:toma|plano|escena|minuto|segundo)\s+\d|\d+:\d+|"
+                                      r"\b(?:a los|desde los|tras)\s+\d+", user_prompt, re.IGNORECASE)):
+                for i, line in enumerate(dialogue_lines):
+                    line.shot_index = i + 1
+                    line.start_s = round(i * dur / len(shot_actions) + (.4 if not i else .08), 3)
 
     return AudioScript(
         foley_prompt=foley_prompt,

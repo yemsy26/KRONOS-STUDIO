@@ -5,6 +5,7 @@ import type {
   ChatSummary,
   ChatThread,
   DetailerCapabilities,
+  ExportRecord,
   GenerationParamsOverride,
   GenerationProfile,
   ImageEngineId,
@@ -38,6 +39,11 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  prepareExport: (asset: AssetRecord, profile: string) =>
+    requestJson<ExportRecord>(
+      `/api/chats/${asset.chat_id}/assets/${asset.id}/exports/${profile}`,
+      { method: "POST" },
+    ),
   getSystemStatus: () => requestJson<SystemStatus>("/api/system/status"),
   getTelemetry: () => requestJson<TelemetryPayload>("/api/system/telemetry"),
   getModels: () => requestJson<ModelsResponse>("/api/system/models"),

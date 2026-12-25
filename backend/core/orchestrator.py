@@ -7,8 +7,12 @@ import contextlib
 import hashlib
 import inspect
 import io
+import logging
+import re
 import secrets
 import shutil
+import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -31,6 +35,18 @@ from backend.audio_engine import (
     mix_music_under_existing_audio,
     plan_audio_script,
 )
+from backend.audio_engine.staging import (
+    SPACING,
+    dialogue_blocking,
+    dialogue_motion,
+    expects_pair,
+    face_anchors,
+    guard_distance,
+    quiet_reaction,
+    spaced_motion,
+    stage_cast,
+)
+from backend.audio_engine.timeline import DialogueTooLong, PreparedAudio, fit_dialogue, wan_frames
 from backend.config import Settings, get_settings
 from backend.core.profiles import (
     VIDEO_I2V_CFG,
@@ -42,6 +58,7 @@ from backend.core.profiles import (
 )
 from backend.core.vram_manager import InsufficientMemoryError, VRAMManager
 from backend.db.repository import KronosRepository
+from backend.image_engine import publishing
 from backend.image_engine.base import (
     BaseMediaEngine,
     MediaGenerationCancelledError,
@@ -49,6 +66,20 @@ from backend.image_engine.base import (
     ProgressCallback,
 )
 from backend.image_engine.comfyui_client import ComfyUIClient
+from backend.image_engine.continuity import (
+    FaceCheck,
+    assess_shot,
+    better_opening,
+    better_retry,
+    check_identity,
+    check_opening,
+    dialogue_crop,
+    issues,
+    protect_turn,
+    repair_prompt,
+    retry_strategy,
+    reuse_character,
+)
 from backend.image_engine.mask_utils import temporary_auto_mask
 from backend.image_engine.upscale_client import (
     LocalVideoUpscalerClient,
@@ -61,6 +92,7 @@ from backend.image_engine.video_post_edit import (
     build_subtitles_from_texts,
     burn_subtitles_into_video,
     detect_video_post_edit_intent,
+    extract_quoted_texts,
     strip_audio_from_video,
     transcribe_video_subtitles_offline,
 )
@@ -72,12 +104,14 @@ from backend.image_engine.video_qc import (
 )
 from backend.image_engine.video_utils import (
     apply_cinematic_video_finish,
+    conform_shot,
     extract_clean_continuation_frame,
     extract_last_frame,
     match_image_color_to_reference,
     probe_video_metadata,
     stitch_video_clips,
 )
+from backend.kaggle import save_final
 from backend.llm.agent_guard import (
     AUTO_PROFILE_ID,
     UNDRESS_OR_NUDE_CUES,
@@ -104,9 +138,32 @@ from backend.llm.prompt_translator import (
     PromptTranslator,
     detect_framing_intent,
     detect_video_aspect,
+    detect_video_framing_guards,
     detect_video_slow_motion,
+    rain_contact_prompt,
 )
-from backend.llm.video_director import detect_long_video_request, plan_video_storyboard
+from backend.llm.scene import (
+    anchor,
+    direct_hotel_turn,
+    guide_plan,
+    hotel_exit_turn,
+    improves_scene,
+    loses_scene,
+    night_candidate,
+    night_exterior,
+    rain_intensity,
+    scene_issues,
+    scene_request,
+    scene_retry,
+    setting_warning,
+    unconfirmed_scene,
+)
+from backend.llm.video_director import (
+    detect_long_video_request,
+    inspect_opening,
+    inspect_setting_strip,
+    plan_video_storyboard,
+)
 
 FOLLOWUP_PREFIXES = (
     "ahora",
@@ -223,6 +280,7 @@ class KronosOrchestrator:
 
         self._active_generation_id: str | None = None
         self._cancel_requested_for: set[str] = set()
+        self._export_task: asyncio.Task | None = None
 
     @property
     def active_generation_id(self) -> str | None:
@@ -287,13 +345,32 @@ class KronosOrchestrator:
             return False
         self._cancel_requested_for.add(target)
         if self._active_generation_id == target:
-            await self.image_engine.interrupt()
+            if self._export_task is not None:
+                self._export_task.cancel()
+            else:
+                await self.image_engine.interrupt()
             return True
         return False
 
     def _check_cancelled(self, generation_id: str) -> None:
         if generation_id in self._cancel_requested_for:
             raise MediaGenerationCancelledError(f"Generation {generation_id} cancelled by user.")
+
+    def _character_reference(self, chat_id: str, asset: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Follow only the selected video's ancestors within this chat, including post-edits."""
+        seen = set()
+        while asset and asset["chat_id"] == chat_id and asset["id"] not in seen:
+            seen.add(asset["id"])
+            if asset["asset_type"] == "image":
+                return asset if self.resolve_asset_path(asset).is_file() else None
+            origin = self.repo.get_asset_origin_generation(asset["id"])
+            if not origin:
+                break
+            params = origin.get("params") or {}
+            parent = (params.get("identity_reference_id") or params.get("keyframe_asset_id")
+                      or origin.get("input_asset_id"))
+            asset = self.repo.get_asset(parent) if parent else None
+        return None
 
     def _will_auto_upscale(self, user_prompt: str, *, width: int | None, height: int | None) -> bool:
         """Return True when 2x SPAN HD/1080p upscaling is enabled, applicable, and ready on disk."""
@@ -317,12 +394,14 @@ class KronosOrchestrator:
         height: int | None,
         preserve_audio: bool = False,
         bypass_policy: bool = False,
+        rain_level: int = 0,
         begin_stage: Any,
         end_stage: Any,
     ) -> dict[str, Any]:
         """Autonomously upscale video 2x (up to 1080p) via isolated GPU SPAN fp16 subprocess."""
         if not video_path.exists() or video_path.stat().st_size < 2048:
             return {"upscaled": False, "reason": "mock_or_missing_video"}
+        rain_only = False
         if bypass_policy:
             if max(int(width or 0), int(height or 0)) >= 1440:
                 return {"upscaled": False, "reason": "already_hd"}
@@ -332,15 +411,21 @@ class KronosOrchestrator:
             height=height,
             enabled_by_config=self.settings.video_auto_upscale,
         ):
-            return {"upscaled": False, "reason": "skipped_by_policy"}
+            if not rain_level:
+                return {"upscaled": False, "reason": "skipped_by_policy"}
+            rain_only = True
         caps = self.upscaler_client.detect_capabilities()
         if not caps.get("available"):
-            return {"upscaled": False, "reason": "upscaler_unavailable"}
+            if not rain_level:
+                return {"upscaled": False, "reason": "upscaler_unavailable"}
+            rain_only = True
 
         self._check_cancelled(gen_id)
-        await self.vram.release_comfyui(free_memory=True)
+        if not rain_only:
+            await self.vram.release_comfyui(free_memory=True)
         st_up = await begin_stage(
             "video_upscale",
+            "Manteniendo lluvia visible a resolución original…" if rain_only else
             "Reescalando video a calidad HD/1080p (SPAN 2× fp16)...",
         )
         up_tmp = self.settings.temp_dir / f"upscale_{gen_id[:10]}"
@@ -352,13 +437,17 @@ class KronosOrchestrator:
                 output_path=upscaled_mp4,
                 max_long_edge=1920,
                 preserve_audio=preserve_audio,
+                **({"rain_level": rain_level, "rain_only": rain_only} if rain_level else {}),
             )
             if (
-                res.get("upscaled")
+                (res.get("upscaled") or res.get("rain_level"))
                 and upscaled_mp4.exists()
                 and upscaled_mp4.stat().st_size > 1024
             ):
                 upscaled_mp4.replace(video_path)
+                if rain_only:
+                    await end_stage(st_up, "video_upscale", "Lluvia continua aplicada a resolución original.")
+                    return res
                 out_w = int(res.get("width") or width or 0)
                 out_h = int(res.get("height") or height or 0)
                 await end_stage(
@@ -399,6 +488,168 @@ class KronosOrchestrator:
         finally:
             shutil.rmtree(up_tmp, ignore_errors=True)
 
+    @staticmethod
+    def _audio_warning(prompt: str, info: dict[str, Any]) -> str:
+        intent = detect_audio_intent(prompt)
+        warning = KronosOrchestrator._voice_warning(intent, info)
+        if intent.enabled and intent.wants_music and not info.get("has_music"):
+            warning += " No se pudo incorporar la música solicitada."
+        return warning
+
+    @staticmethod
+    def _voice_warning(intent: AudioIntent, info: dict[str, Any]) -> str:
+        if intent.enabled and intent.wants_dialogue and not info.get("has_dialogue"):
+            return " El video se guardó sin la voz solicitada."
+        if any("articulación débil" in row.get("issues", []) for row in info.get("sync_checks") or []):
+            return " Se detectó poca apertura de la boca durante el diálogo. Revisa los tiempos señalados."
+        if info.get("lipsync_warning") == "partial_sync":
+            return " Hay tramos de voz sin movimiento labial suficiente. Revisa los tiempos señalados."
+        if info.get("lipsync_warning") == "ambiguous_speaker":
+            return " Revisa los labios. En parte del diálogo no se pudo distinguir quién hablaba."
+        if info.get("lipsync_warning"):
+            return " No se pudo sincronizar la boca."
+        return ""
+
+    async def _prepare_audio(
+        self, *, gen_id: str, user_prompt: str, scene_context: str, duration_s: float,
+        llm_client: BaseLLMClient, model_id: str, audio_intent: AudioIntent, can_tts: bool,
+        can_music: bool, shot_actions: list[str] | None, chat_id: str | None,
+        allow_voice_clone: bool, begin_stage: Any, end_stage: Any,
+    ) -> PreparedAudio:
+        audio_tmp = self.settings.temp_dir / f"audio_{gen_id[:10]}"
+        audio_tmp.mkdir(parents=True, exist_ok=True)
+        st_ap = await begin_stage(
+            "audio_plan",
+            f"Diseñando audio autónomo ({audio_intent.reason})...",
+        )
+        effective_scene_context = scene_context
+        if chat_id and allow_voice_clone and can_tts:
+            cast_hint = self.voice_bank.format_cast_prompt_hint(chat_id)
+            if cast_hint:
+                effective_scene_context = f"{cast_hint}\n{scene_context}".strip()
+        try:
+            script = await plan_audio_script(
+                client=llm_client,
+                model_id=model_id,
+                user_prompt=user_prompt,
+                scene_context=effective_scene_context,
+                duration_s=duration_s,
+                wants_dialogue=can_tts,
+                wants_lipsync=audio_intent.wants_lipsync,
+                wants_music=audio_intent.wants_music,
+                dedicated_music_available=can_music,
+                shot_actions=shot_actions,
+                context_length=self.settings.lmstudio_context_length,
+            )
+        finally:
+            await llm_client.unload_all()
+        await end_stage(
+            st_ap,
+            "audio_plan",
+            (
+                f"Guión de audio listo ({len(script.cast)} voces, {len(script.dialogue_lines)} líneas"
+                f"{' + música dedicada' if script.music_prompt else ''} + Foley)."
+                if script.dialogue_lines
+                else (
+                    "Diseño de banda sonora dedicada y Foley listo."
+                    if script.music_prompt
+                    else "Diseño de sonido ambiente y Foley listo."
+                )
+            ),
+            details={
+                "foley_prompt": script.foley_prompt,
+                "music_prompt": script.music_prompt,
+                "cast_count": len(script.cast),
+                "dialogue_count": len(script.dialogue_lines),
+            },
+        )
+
+        # 2. Multi-voice realistic Spanish TTS in isolated GPU subprocess (0 VRAM leak on exit)
+        # Reuses persisted chat voice references via F5-TTS Spanish zero-shot cloning across scenes.
+        synth_lines: list[SynthesizedLine] = []
+        cloned_speakers: list[str] = []
+        if can_tts and script.dialogue_lines:
+            self._check_cancelled(gen_id)
+            voice_refs: dict[str, dict[str, str]] = (
+                self.voice_bank.resolve_references_for_script(
+                    chat_id=chat_id,
+                    script=script,
+                    allow_single_fallback=True,
+                )
+                if (chat_id and allow_voice_clone)
+                else {}
+            )
+            tts_engine_label = (
+                "F5-TTS Spanish (clonación consistente) + Qwen3-TTS"
+                if voice_refs
+                else "Qwen3-TTS"
+            )
+            st_tts = await begin_stage(
+                "audio_tts",
+                f"Sintetizando {len(script.dialogue_lines)} líneas con {len(script.cast)} voces realistas ({tts_engine_label})...",
+            )
+            try:
+                tts_kwargs: dict[str, Any] = {
+                    "script": script,
+                    "output_dir": audio_tmp / "voices",
+                }
+                if "voice_references" in inspect.signature(self.tts_client.synthesize_script).parameters:
+                    tts_kwargs["voice_references"] = voice_refs
+                synth_lines = await self.tts_client.synthesize_script(**tts_kwargs)
+                if {line.index for line in synth_lines} != set(range(len(script.dialogue_lines))):
+                    raise ValueError("Faltan pistas del diálogo.")
+                cloned_speakers = sorted(
+                    {
+                        ln.speaker_id
+                        for ln in synth_lines
+                        if ln.engine == "f5_tts_spanish_clone"
+                    }
+                )
+                if chat_id and synth_lines:
+                    cast_desc_map = {c.speaker_id: c.voice_description for c in script.cast}
+                    registered_now: set[str] = set()
+                    for ln in synth_lines:
+                        if ln.speaker_id in registered_now:
+                            continue
+                        if ln.engine == "qwen3_tts_voicedesign" or not allow_voice_clone:
+                            prof = self.voice_bank.register_voice(
+                                chat_id=chat_id,
+                                speaker_id=ln.speaker_id,
+                                source_wav=ln.wav_path,
+                                ref_text=ln.text,
+                                voice_description=cast_desc_map.get(ln.speaker_id, ""),
+                                duration_s=ln.duration_s,
+                                sample_rate=ln.sample_rate,
+                                overwrite=(not allow_voice_clone),
+                            )
+                            if prof is not None:
+                                registered_now.add(ln.speaker_id)
+                await end_stage(
+                    st_tts,
+                    "audio_tts",
+                    (
+                        f"Voces sintetizadas ({len(synth_lines)} pistas · consistencia F5-TTS en {', '.join(cloned_speakers)})."
+                        if cloned_speakers
+                        else f"Voces sintetizadas ({len(synth_lines)} pistas realistas)."
+                    ),
+                    details={
+                        "dialogue_count": len(synth_lines),
+                        "voice_checks": [line.voice_check for line in synth_lines],
+                        "speakers": [c.speaker_id for c in script.cast],
+                        "voice_cloned_speakers": cloned_speakers,
+                    },
+                )
+            except Exception as exc:
+                await end_stage(
+                    st_tts,
+                    "audio_tts",
+                    f"No se pudo validar el diálogo: {exc}",
+                    status="failed",
+                )
+                raise ValueError(f"No se pudo validar el diálogo antes de mezclarlo. {exc}") from exc
+
+        return PreparedAudio(script, synth_lines, cloned_speakers)
+
     async def _apply_autonomous_video_audio(
         self,
         *,
@@ -414,9 +665,15 @@ class KronosOrchestrator:
         width: int | None = None,
         height: int | None = None,
         allow_upscale: bool = True,
+        rain_level: int = 0,
         audio_intent_override: AudioIntent | None = None,
         chat_id: str | None = None,
         allow_voice_clone: bool = True,
+        prepared: PreparedAudio | None = None,
+        shot_starts: list[float] | None = None,
+        opening: Path | None = None,
+        anchors: dict[str, int] | None = None,
+        previous_ambience: str = "",
         begin_stage: Any,
         end_stage: Any,
     ) -> dict[str, Any]:
@@ -441,7 +698,7 @@ class KronosOrchestrator:
         foley_gen_fn = getattr(self.image_engine, "generate_video_foley", None)
         foley_caps_fn = getattr(self.image_engine, "get_audio_capabilities", None)
         if audio_intent.wants_foley and callable(foley_gen_fn):
-            if callable(foley_caps_fn):
+            if callable(foley_caps_fn) and not self.settings.kronos_kaggle:
                 caps = await foley_caps_fn()
                 can_foley = bool(caps.get("available"))
             else:
@@ -453,135 +710,24 @@ class KronosOrchestrator:
         audio_tmp = self.settings.temp_dir / f"audio_{gen_id[:10]}"
         audio_tmp.mkdir(parents=True, exist_ok=True)
         try:
-            # 1. Free ComfyUI before planning audio script with LLM
             await self.vram.release_comfyui(free_memory=True)
-            await self.vram.prepare_for_llm(provider)
-            st_ap = await begin_stage(
-                "audio_plan",
-                f"Diseñando audio autónomo ({audio_intent.reason})...",
-            )
-            effective_scene_context = scene_context
-            if chat_id and allow_voice_clone and can_tts:
-                cast_hint = self.voice_bank.format_cast_prompt_hint(chat_id)
-                if cast_hint:
-                    effective_scene_context = f"{cast_hint}\n{scene_context}".strip()
-            try:
-                script = await plan_audio_script(
-                    client=llm_client,
-                    model_id=model_id,
-                    user_prompt=user_prompt,
-                    scene_context=effective_scene_context,
-                    duration_s=duration_s,
-                    wants_dialogue=can_tts,
-                    wants_lipsync=audio_intent.wants_lipsync,
-                    wants_music=audio_intent.wants_music,
-                    dedicated_music_available=can_music,
-                    shot_actions=shot_actions,
-                    context_length=self.settings.lmstudio_context_length,
+            if prepared is None:
+                await self.vram.prepare_for_llm(provider)
+                prepared = await self._prepare_audio(
+                    gen_id=gen_id, user_prompt=user_prompt, scene_context=scene_context,
+                    duration_s=duration_s, llm_client=llm_client, model_id=model_id,
+                    audio_intent=audio_intent, can_tts=can_tts, can_music=can_music,
+                    shot_actions=shot_actions, chat_id=chat_id, allow_voice_clone=allow_voice_clone,
+                    begin_stage=begin_stage, end_stage=end_stage,
                 )
-            finally:
-                await llm_client.unload_all()
-            await end_stage(
-                st_ap,
-                "audio_plan",
-                (
-                    f"Guión de audio listo ({len(script.cast)} voces, {len(script.dialogue_lines)} líneas"
-                    f"{' + música dedicada' if script.music_prompt else ''} + Foley)."
-                    if script.dialogue_lines
-                    else (
-                        "Diseño de banda sonora dedicada y Foley listo."
-                        if script.music_prompt
-                        else "Diseño de sonido ambiente y Foley listo."
-                    )
-                ),
-                details={
-                    "foley_prompt": script.foley_prompt,
-                    "music_prompt": script.music_prompt,
-                    "cast_count": len(script.cast),
-                    "dialogue_count": len(script.dialogue_lines),
-                },
-            )
-
-            # 2. Multi-voice realistic Spanish TTS in isolated GPU subprocess (0 VRAM leak on exit)
-            # Reuses persisted chat voice references via F5-TTS Spanish zero-shot cloning across scenes.
-            synth_lines: list[SynthesizedLine] = []
-            cloned_speakers: list[str] = []
-            if can_tts and script.dialogue_lines:
-                self._check_cancelled(gen_id)
-                voice_refs: dict[str, dict[str, str]] = (
-                    self.voice_bank.resolve_references_for_script(
-                        chat_id=chat_id,
-                        script=script,
-                        allow_single_fallback=True,
-                    )
-                    if (chat_id and allow_voice_clone)
-                    else {}
-                )
-                tts_engine_label = (
-                    "F5-TTS Spanish (clonación consistente) + Qwen3-TTS"
-                    if voice_refs
-                    else "Qwen3-TTS"
-                )
-                st_tts = await begin_stage(
-                    "audio_tts",
-                    f"Sintetizando {len(script.dialogue_lines)} líneas con {len(script.cast)} voces realistas ({tts_engine_label})...",
-                )
-                try:
-                    tts_kwargs: dict[str, Any] = {
-                        "script": script,
-                        "output_dir": audio_tmp / "voices",
-                    }
-                    if "voice_references" in inspect.signature(self.tts_client.synthesize_script).parameters:
-                        tts_kwargs["voice_references"] = voice_refs
-                    synth_lines = await self.tts_client.synthesize_script(**tts_kwargs)
-                    cloned_speakers = sorted(
-                        {
-                            ln.speaker_id
-                            for ln in synth_lines
-                            if ln.engine == "f5_tts_spanish_clone"
-                        }
-                    )
-                    if chat_id and synth_lines:
-                        cast_desc_map = {c.speaker_id: c.voice_description for c in script.cast}
-                        registered_now: set[str] = set()
-                        for ln in synth_lines:
-                            if ln.speaker_id in registered_now:
-                                continue
-                            if ln.engine == "qwen3_tts_voicedesign" or not allow_voice_clone:
-                                prof = self.voice_bank.register_voice(
-                                    chat_id=chat_id,
-                                    speaker_id=ln.speaker_id,
-                                    source_wav=ln.wav_path,
-                                    ref_text=ln.text,
-                                    voice_description=cast_desc_map.get(ln.speaker_id, ""),
-                                    duration_s=ln.duration_s,
-                                    sample_rate=ln.sample_rate,
-                                    overwrite=(not allow_voice_clone),
-                                )
-                                if prof is not None:
-                                    registered_now.add(ln.speaker_id)
-                    await end_stage(
-                        st_tts,
-                        "audio_tts",
-                        (
-                            f"Voces sintetizadas ({len(synth_lines)} pistas · consistencia F5-TTS en {', '.join(cloned_speakers)})."
-                            if cloned_speakers
-                            else f"Voces sintetizadas ({len(synth_lines)} pistas realistas)."
-                        ),
-                        details={
-                            "dialogue_count": len(synth_lines),
-                            "speakers": [c.speaker_id for c in script.cast],
-                            "voice_cloned_speakers": cloned_speakers,
-                        },
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    await end_stage(
-                        st_tts,
-                        "audio_tts",
-                        f"TTS omitido de forma segura: {exc}",
-                        status="skipped",
-                    )
-                    synth_lines = []
+            script = prepared.script
+            if previous_ambience and not any(cue in user_prompt.lower() for cue in (
+                "cambia", "nuevo ambiente", "otra escena", "otro lugar", "sin lluvia",
+                "deja de", "ahora", "entra", "sale de",
+            )):
+                script.foley_prompt = previous_ambience
+            synth_lines = prepared.lines
+            cloned_speakers = prepared.cloned
 
             # 3. Synchronized / Ambient Foley via ComfyUI-MMAudio
             # Run BEFORE Lip-Sync and disable visual clip sync whenever dialogue exists so MMAudio
@@ -610,6 +756,10 @@ class KronosOrchestrator:
                     }
                     if "disable_visual_sync" in inspect.signature(foley_gen_fn).parameters:
                         foley_kwargs["disable_visual_sync"] = speech_safe_foley
+                    if speech_safe_foley and "speech_intervals" in inspect.signature(foley_gen_fn).parameters:
+                        foley_kwargs["speech_intervals"] = [
+                            (line.start_s, line.start_s + line.duration_s) for line in synth_lines
+                        ]
                     foley_path = await foley_gen_fn(**foley_kwargs)
                     await self.vram.release_comfyui(free_memory=True)
                     await end_stage(
@@ -641,12 +791,12 @@ class KronosOrchestrator:
                 )
                 try:
                     cand_music = audio_tmp / "music.wav"
-                    mus_res = await self.music_client.generate_soundtrack(
+                    mus_res = await (prepared.music_task or self.music_client.generate_soundtrack(
                         prompt=script.music_prompt,
                         duration_s=duration_s,
                         output_path=cand_music,
                         seed=secrets.randbelow(2_147_483_000) + 1,
-                    )
+                    ))
                     if mus_res.get("generated") and cand_music.exists() and cand_music.stat().st_size > 44:
                         music_path = cand_music
                         await end_stage(
@@ -656,6 +806,8 @@ class KronosOrchestrator:
                             details={
                                 "engine": "musicgen_stereo_medium",
                                 "music_prompt": script.music_prompt,
+                                "short_cue": bool(mus_res.get("short_cue")),
+                                "gpu": mus_res.get("gpu", "local"),
                                 "vram_peak_mb": int(mus_res.get("vram_peak_mb") or 0),
                             },
                         )
@@ -678,12 +830,12 @@ class KronosOrchestrator:
             if not synth_lines and foley_path is None and music_path is None:
                 return {"mixed": False}
 
-            # 3b. Autonomous Lip-Sync (MuseTalk 1.5 fp16) BEFORE unified 2x SPAN 1080p upscale so
-            # MuseTalk runs at native 544p (face < 256px -> zero upscale softness, 2x faster) and
-            # SPAN 2x then upscales eyes, skin, hair, and synced lips TOGETHER in one unified pass.
+            # 3b. Composite the lips on the native image before the full-frame SPAN pass.
             lipsync_applied = False
             lipsync_frames = 0
-            lipsync_reason = ""
+            ambiguous_frames = 0
+            checks = []
+            lipsync_reason = "sin rostro o motor disponible"
             on_camera_lines = [ln for ln in synth_lines if ln.on_camera]
             if on_camera_lines and self.lipsync_client.detect_capabilities().get("available"):
                 self._check_cancelled(gen_id)
@@ -701,7 +853,22 @@ class KronosOrchestrator:
                     )
                     if track_info.get("created"):
                         lipsynced_mp4 = audio_tmp / "lipsynced.mp4"
+                        sync_options: dict[str, Any] = {}
+                        if "full_frame_upscale" in inspect.signature(self.lipsync_client.sync_video).parameters:
+                            sync_options["full_frame_upscale"] = allow_upscale and self._will_auto_upscale(
+                                user_prompt, width=width, height=height
+                            )
+                            sync_options["shot_starts"] = shot_starts
+                        if "speakers" in inspect.signature(self.lipsync_client.sync_video).parameters:
+                            sync_options["speakers"] = [
+                                (line.speaker_id, script.dialogue_lines[line.index].face_position)
+                                for line in sorted(on_camera_lines, key=lambda line: (line.start_s, line.index))
+                                if line.wav_path.is_file() and line.start_s < duration_s
+                            ]
+                        if anchors and "anchors" in inspect.signature(self.lipsync_client.sync_video).parameters:
+                            sync_options.update(opening=opening, anchors=anchors)
                         sync_res = await self.lipsync_client.sync_video(
+                            **sync_options,
                             video_path=video_path,
                             speech_wav_path=Path(track_info["output_path"]),
                             output_path=lipsynced_mp4,
@@ -715,14 +882,21 @@ class KronosOrchestrator:
                             lipsynced_mp4.replace(video_path)
                             lipsync_applied = True
                             lipsync_frames = int(sync_res.get("frames_synced") or 0)
+                            ambiguous_frames = int(sync_res.get("ambiguous_frames") or 0)
+                            checks = sync_res.get("sync_checks") or []
                             await end_stage(
                                 st_ls,
                                 "audio_lipsync",
-                                f"Lip-Sync aplicado ({lipsync_frames} cuadros sincronizados sin costuras).",
+                                f"Lip-Sync aplicado en {lipsync_frames} cuadros.",
                                 details={
                                     "engine": "musetalk_v15",
                                     "frames_synced": lipsync_frames,
+                                    "ambiguous_frames": ambiguous_frames,
+                                    "sync_checks": checks,
+                                    "speaker_tracks": sync_res.get("speaker_tracks", 0),
                                     "faces_detected": int(sync_res.get("faces_detected") or 0),
+                                    "local_span": sync_res.get("local_span"),
+                                    "batch_size": sync_res.get("batch_size"),
                                     "vram_peak_mb": int(sync_res.get("vram_peak_mb") or 0),
                                 },
                             )
@@ -756,6 +930,7 @@ class KronosOrchestrator:
             upscale_info: dict[str, Any] = {}
             if allow_upscale:
                 upscale_info = await self._apply_autonomous_video_upscale(
+                    rain_level=rain_level,
                     gen_id=gen_id,
                     video_path=video_path,
                     user_prompt=user_prompt,
@@ -786,6 +961,13 @@ class KronosOrchestrator:
                 mix_info["voice_cloned_speakers"] = cloned_speakers
             mix_info["lipsync_applied"] = lipsync_applied
             mix_info["lipsync_frames"] = lipsync_frames
+            mix_info["sync_checks"] = checks
+            if on_camera_lines and not lipsync_applied:
+                mix_info["lipsync_warning"] = lipsync_reason
+            elif any(row["issues"] for row in checks):
+                mix_info["lipsync_warning"] = "partial_sync"
+            elif ambiguous_frames >= 4:
+                mix_info["lipsync_warning"] = "ambiguous_speaker"
             if lipsync_applied:
                 mix_info["lipsync_engine"] = "musetalk_v15"
             if upscale_info:
@@ -839,6 +1021,8 @@ class KronosOrchestrator:
             brain_provider or chat.get("brain_provider") or self.settings.default_brain_provider
         )
         model_id = (brain_model or chat.get("brain_model") or "").strip()
+        if self.settings.kronos_kaggle:
+            provider, model_id = "ollama", self.settings.ollama_default_model
         if not model_id:
             model_id = (
                 self.settings.lmstudio_default_model
@@ -1334,6 +1518,9 @@ class KronosOrchestrator:
                     "modality": "video",
                     "video_mode": "post_edit",
                     "post_edit": True,
+                    "rain_continuity": bool(origin_params.get("rain_continuity")),
+                    "rain_level": origin_params.get("rain_level", 0),
+                    "scene_request": origin_params.get("scene_request", {}),
                     "post_edit_ops": applied_ops,
                     "source_video_asset_id": target_asset["id"],
                     "video_engine": origin_params.get("video_engine") or "wan22_a14b_cine",
@@ -1357,6 +1544,10 @@ class KronosOrchestrator:
                     post_params["scene_context"] = source_scene_prompt[:320]
                 if active_dialogue_timeline:
                     post_params["audio_dialogue_lines"] = active_dialogue_timeline
+                    if redub_info.get("sync_checks"):
+                        post_params["sync_checks"] = redub_info["sync_checks"]
+                    elif not redub_info.get("dialogue_timeline") and origin_params.get("sync_checks"):
+                        post_params["sync_checks"] = origin_params["sync_checks"]
                 if redub_info.get("mixed"):
                     post_params["audio_mixed"] = True
                     post_params["audio_has_dialogue"] = bool(redub_info.get("has_dialogue"))
@@ -1375,6 +1566,8 @@ class KronosOrchestrator:
                             redub_info.get("lipsync_frames") or 0
                         )
 
+                await self._publish(gen_id, user_prompt, output_asset, post_params, progress_callback)
+                total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
                 self.repo.update_generation(
                     gen_id,
                     status="completed",
@@ -1520,6 +1713,104 @@ class KronosOrchestrator:
             kf_profile,
         )
 
+    async def _save_kaggle_video(self, gen_id, video, params, callback):
+        try:
+            params["kaggle_video"] = await save_final(video, gen_id)
+        except (OSError, ValueError) as exc:
+            params["kaggle_copy_error"] = str(exc) or "timeout"
+            await _emit(callback, PipelineProgressEvent(
+                generation_id=gen_id, stage="export", status="skipped",
+                message="La copia en Kaggle falló. El MP4 final se guardó en el PC.",
+            ))
+
+    async def _publish(self, gen_id: str, prompt: str, asset: dict, params: dict,
+                       callback: ProgressCallback | None) -> None:
+        video = asset["asset_type"] == "video"
+        profiles = publishing.targets(prompt, video=video, size=(asset.get("width") or 0, asset.get("height") or 0))
+        if not profiles:
+            return
+        started = time.perf_counter()
+        stage = self.repo.start_stage(generation_id=gen_id, stage_name="export")
+        copies, errors = [], []
+        for profile in profiles:
+            label = publishing.PROFILES[profile][0]
+            await _emit(callback, PipelineProgressEvent(
+                generation_id=gen_id, stage="export", status="running", message=f"Exportando para {label}…"
+            ))
+            if gen_id in self._cancel_requested_for:
+                break
+            try:
+                work = publishing.prepare_export(self.settings.data_path, asset, profile)
+                if video:
+                    self._export_task = asyncio.create_task(work)
+                    copies.append(await self._export_task)
+                else:
+                    copies.append(await work)
+            except asyncio.CancelledError:
+                if gen_id not in self._cancel_requested_for:
+                    raise
+                break
+            except Exception:
+                logging.getLogger(__name__).exception("Error exportando %s para %s", asset["id"], profile)
+                errors.append(profile)
+            finally:
+                self._export_task = None
+
+        params["exports"] = copies
+        if errors:
+            params["export_errors"] = errors
+        cancelled = gen_id in self._cancel_requested_for
+        if cancelled:
+            params["export_cancelled"] = True
+        status = "cancelled" if cancelled else "failed" if errors else "completed"
+        duration = int((time.perf_counter() - started) * 1000)
+        self.repo.finish_stage(stage["id"], status=status, duration_ms=duration)
+        await _emit(callback, PipelineProgressEvent(
+            generation_id=gen_id, stage="export", status=status, stage_elapsed_ms=duration,
+            message=f"Copias listas para descargar · {len(copies)} de {len(profiles)}"
+        ))
+
+    async def _export_existing(self, chat: dict, prompt: str, asset: dict | None,
+                               callback: ProgressCallback | None) -> OrchestrationResult:
+        chat_id = chat["id"]
+        asset = asset or self.repo.get_latest_chat_output_asset(chat_id, publishing.requested_media(prompt))
+        if not asset or asset["role"] == "mask":
+            raise ValueError("Primero genera o selecciona el archivo que quieres exportar en este chat.")
+        async with self.vram.gpu_lock:
+            started = time.perf_counter()
+            user = self.repo.add_message(chat_id=chat_id, role="user", content=prompt, input_asset_id=asset["id"])
+            video = asset["asset_type"] == "video"
+            params = {"export_only": True}
+            gen_id = self.repo.create_generation(
+                chat_id=chat_id, user_message_id=user["id"], input_asset_id=asset["id"],
+                modality=asset["asset_type"], mode="video" if video else "t2i", engine_name="local_export",
+                checkpoint_name="ffmpeg" if video else "pillow", brain_provider=chat["brain_provider"],
+                brain_model=chat["brain_model"] or "", profile_id=chat["profile_id"], params=params,
+            )["id"]
+            self._active_generation_id = gen_id
+            try:
+                await self._publish(gen_id, prompt, asset, params, callback)
+                self._check_cancelled(gen_id)
+                count = len(params.get("exports", []))
+                if not count:
+                    raise ValueError("No se pudo preparar la copia. Comprueba el original y el espacio en disco.")
+                assistant = self.repo.add_message(
+                    chat_id=chat_id, role="assistant", content=f"Exportación local · {count} copias disponibles."
+                )
+                total_ms = int((time.perf_counter() - started) * 1000)
+                # No output_asset_id: continuations must keep the real parent and its render settings.
+                self.repo.update_generation(gen_id, status="completed", assistant_message_id=assistant["id"],
+                                            params=params, total_duration_ms=total_ms, completed=True)
+                return OrchestrationResult(generation=self.repo.get_generation(gen_id), user_message=user,
+                                           assistant_message=assistant, input_asset=asset, total_duration_ms=total_ms)
+            except Exception as exc:
+                status = "cancelled" if isinstance(exc, MediaGenerationCancelledError) else "failed"
+                self.repo.update_generation(gen_id, status=status, params=params, error_message=str(exc), completed=True)
+                raise
+            finally:
+                self._active_generation_id = None
+                self._cancel_requested_for.discard(gen_id)
+
     async def run_generation(
         self,
         *,
@@ -1616,6 +1907,9 @@ class KronosOrchestrator:
                     progress_callback=progress_callback,
                 )
 
+        if not mask_asset_id and publishing.export_only(user_prompt):
+            return await self._export_existing(chat, user_prompt, input_asset, progress_callback)
+
         effective_overrides: dict[str, Any] = dict(param_overrides or {})
         auto_route_reason = ""
         fallback_brain_model: str | None = None
@@ -1674,6 +1968,10 @@ class KronosOrchestrator:
             model_id = (brain_model or chat["brain_model"] or "").strip()
             requested_profile = profile_id or chat["profile_id"] or self.settings.default_profile_id
 
+        if self.settings.kronos_kaggle:
+            provider, model_id = "ollama", self.settings.ollama_default_model
+            fallback_brain_model = None
+            auto_route_reason = "Kaggle T4 · Ollama CPU"
         if not model_id:
             if provider == "lmstudio":
                 model_id = self.settings.lmstudio_default_model
@@ -1689,6 +1987,18 @@ class KronosOrchestrator:
             is_continuation = True
 
         is_video = modality == "video"
+        if input_asset is None and not mask_asset_id:
+            destinations = publishing.targets(user_prompt, video=is_video)
+            if destinations and destinations[0] != "web":
+                aspect = {"vertical": "portrait", "feed": "portrait"}.get(destinations[0], destinations[0])
+                effective_overrides.setdefault("aspect_ratio", aspect)
+        identity_asset = None
+        if is_video:
+            source = input_asset
+            if source is None and reuse_character(user_prompt):
+                source = self.repo.get_latest_chat_video_asset(chat_id)
+            identity_asset = self._character_reference(chat_id, source)
+        identity_path = self.resolve_asset_path(identity_asset) if identity_asset else None
         effective_video_engine: VideoEngineId = video_engine
         auto_keyframe_t2v = False
         if is_video:
@@ -1719,6 +2029,9 @@ class KronosOrchestrator:
                     auto_keyframe_t2v = True
 
         effective_image_engine: ImageEngineId = image_engine
+        if self.settings.kronos_kaggle and is_video:
+            effective_video_engine = "wan22_a14b_cine"
+            auto_keyframe_t2v = input_image_path is None
         if not is_video and image_engine == "z_image_turbo" and input_image_path is not None:
             # Z-Image-Turbo is T2I-only; seamlessly delegate photo editing / masked inpainting
             if mask_asset_id is not None and self.settings.list_local_sdxl_checkpoints():
@@ -1970,6 +2283,138 @@ class KronosOrchestrator:
             keyframe_plan: PromptPlan | None = None
             keyframe_engine_used: ImageEngineId | None = None
             comfy_booted = False
+            prepared_audio: PreparedAudio | None = None
+            cast_check: dict[str, Any] = {}
+            scene_check: dict[str, str] = {}
+            sides: dict[str, str] = {}
+            separate = (is_video and expects_pair(user_prompt) and guard_distance(user_prompt)
+                        and detect_audio_intent(user_prompt).wants_lipsync)
+            anchors: dict[str, int] = {}
+            check_color = not any(cue in user_prompt.lower() for cue in (
+                "atardecer", "amanecer", "anochece", "relámpago", "destello", "flash",
+                "cambio de luz", "cambia de color", "timelapse", "fundido",
+            ))
+            audio_dir = self.settings.temp_dir / f"audio_{gen_id[:10]}"
+
+            async def validate_cast(image: Path | None, size: tuple[int, int]) -> dict:
+                if not image or not detect_audio_intent(user_prompt).wants_lipsync:
+                    return {}
+                result = await asyncio.to_thread(check_opening, self.settings, image, identity_path, size)
+                if result:
+                    result["expected"] = 2 if expects_pair(user_prompt) else 1
+                    gap = result.get("nose_gap")
+                    result["too_close"] = separate and gap is not None and gap < 0.45
+                return result
+
+            async def review_opening(media, size: tuple[int, int]) -> tuple[dict, dict]:
+                image = media.output_path
+                cast = await validate_cast(image, size)
+                if (cast.get("expected") == cast.get("faces") == 2 and len(cast["usable"]) < 2
+                        and not any(detect_video_framing_guards(user_prompt)[:2])
+                        and not cast.get("too_close") and media.width and media.height):
+                    rect = dialogue_crop((media.width, media.height), size, cast.get("boxes", []))
+                    if rect:
+                        with tempfile.TemporaryDirectory(dir=image.parent) as trial:
+                            framed = Path(trial) / image.name
+                            with Image.open(image) as original:
+                                original.crop(rect).resize(original.size, Image.Resampling.LANCZOS).save(framed)
+                            check = await validate_cast(framed, size)
+                            if len(check.get("usable", [])) == 2 and better_opening(cast, check):
+                                with framed.open("rb") as handle:
+                                    media.sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
+                                media.size_bytes = framed.stat().st_size
+                                framed.replace(image)
+                                cast = {**check, "framing_crop": rect}
+                wetness = (rain and cast.get("boxes") and cast["faces"] == cast["expected"]
+                           and len(cast["usable"]) == cast["expected"])
+                observed = {}
+                if scene or wetness:
+                    try:
+                        models = await llm_client.list_models()
+                        if any(m.id == model_id and m.supports_vision for m in models):
+                            self._check_cancelled(gen_id)
+                            await self.vram.prepare_for_llm(provider)
+                            observed, rain_check = await inspect_opening(
+                                llm_client, model_id, image, scene, cast["boxes"] if wetness else [],
+                            )
+                            if wetness:
+                                cast["rain"] = rain_check
+                    except (OSError, LLMError, ValueError, TimeoutError):
+                        pass
+                for key in ("time", "place"):
+                    if key in scene:
+                        observed.setdefault(key, "unavailable")
+                return cast, observed
+
+            async def verify_setting(video: Path) -> dict:
+                if not scene.get("place") or scene_check.get("place") == "unavailable":
+                    return {}
+                self._check_cancelled(gen_id)
+                try:
+                    if not scene_check:
+                        models = await llm_client.list_models()
+                        if not any(m.id == model_id and m.supports_vision for m in models):
+                            return {"place": "unavailable"}
+                    await self.vram.prepare_for_llm(provider)
+                    return await inspect_setting_strip(llm_client, model_id, video, scene, self.settings.temp_dir)
+                except (OSError, LLMError, ValueError, TimeoutError, subprocess.SubprocessError):
+                    return {"place": "unavailable"}
+
+            def bind_cast(sides: dict[str, str]) -> dict[str, int]:
+                if not cast_check:
+                    return {}
+                known = face_anchors(cast_check, sides, user_prompt)
+                if prepared_audio:
+                    names = {line.speaker_id for line in prepared_audio.lines if line.on_camera}
+                    if len(names) == 1 and cast_check["faces"] == 1 and cast_check["usable"]:
+                        known = {next(iter(names)): 0}
+                    cast_check["unconfirmed"] = sorted(names - known.keys())
+                return known
+
+            async def prepare_dialogue(
+                context: str, duration: float, fps: int, actions: list[str],
+                max_frames: int = 121,
+            ) -> list[float]:
+                nonlocal prepared_audio
+                count = len(actions)
+                ends = [round(i * duration * fps / count) / fps for i in range(count)] + [duration]
+                intent = detect_audio_intent(user_prompt)
+                if not (intent.enabled and intent.wants_dialogue):
+                    return ends
+                if not self.tts_client.detect_capabilities().get("available"):
+                    raise ValueError("No hay un motor de voz disponible. Se evitó generar el video sin diálogo.")
+                timed_actions = [
+                    f"[{ends[i]:.3f}–{ends[i+1]:.3f}s] {action}"
+                    for i, action in enumerate(actions)
+                ]
+                request = user_prompt
+                for attempt in range(2):
+                    self._check_cancelled(gen_id)
+                    prepared_audio = await self._prepare_audio(
+                        gen_id=gen_id, user_prompt=request, scene_context=context,
+                        duration_s=duration, llm_client=llm_client, model_id=model_id,
+                        audio_intent=intent, can_tts=True,
+                        can_music=bool(intent.wants_music and self.music_client.detect_capabilities().get("available")),
+                        shot_actions=timed_actions, chat_id=chat_id, allow_voice_clone=True,
+                        begin_stage=begin_stage, end_stage=end_stage,
+                    )
+                    if not prepared_audio.lines:
+                        if not attempt and not prepared_audio.script.dialogue_lines:
+                            request += "\nDevuelve también dialogue_lines con la voz solicitada y tiempos absolutos."
+                            await self.vram.prepare_for_llm(provider)
+                            continue
+                        raise ValueError("El guion no contiene las voces solicitadas. Se evitó renderizar sin diálogo.")
+                    try:
+                        return await asyncio.to_thread(
+                            fit_dialogue, prepared_audio, duration, count, fps, audio_dir, max_frames,
+                        )
+                    except DialogueTooLong:
+                        if attempt or extract_quoted_texts(user_prompt):
+                            raise
+                        words = sum(len(line.text.split()) for line in prepared_audio.lines)
+                        request += f"\nResume el diálogo en un máximo de {max(1, int(words * 0.7))} palabras."
+                        await self.vram.prepare_for_llm(provider)
+                return ends
 
             async def forward_comfy_progress(ev: PipelineProgressEvent) -> None:
                 ev.elapsed_ms = int((time.perf_counter() - pipeline_t0) * 1000)
@@ -2026,6 +2471,25 @@ class KronosOrchestrator:
                 )
 
                 # ── Optional Stage 2a–5a: Auto Keyframe T2V -> Cine 14B I2V ─
+                video_recipe_base = get_video_recipe(
+                    str(quality_preset) if quality_preset else "fast",
+                    video_engine=effective_video_engine,
+                )
+                rain = rain_contact_prompt(
+                    user_prompt, inherited=bool(is_continuation and origin_params.get("rain_continuity")),
+                    pair=expects_pair(user_prompt),
+                ) if is_video else ""
+                reuse_path = identity_path if not input_asset else None
+                rain_level = rain_intensity(user_prompt, rain, origin_params.get("rain_level", 0) if is_continuation else 0)
+                scene = scene_request(
+                    user_prompt, origin_params.get("scene_request") if is_continuation else None,
+                ) if is_video else {}
+                if reuse_path and (self.settings.kronos_kaggle or not (
+                    auto_keyframe_t2v and
+                    (self.settings.comfyui_models_root / "unet" / self.settings.flux_kontext_unet).exists()
+                )):
+                    effective_input_image_path = reuse_path
+                    auto_keyframe_t2v = False
                 if auto_keyframe_t2v:
                     self._check_cancelled(gen_id)
                     kf_engine, kf_ckpt, kf_fast_lora, kf_profile = self._select_keyframe_engine(
@@ -2035,6 +2499,10 @@ class KronosOrchestrator:
                         preferred_checkpoint=checkpoint_name,
                     )
                     keyframe_engine_used = kf_engine
+                    if reuse_path:
+                        kf_engine = keyframe_engine_used = "flux_kontext"
+                        kf_ckpt = self.settings.flux_kontext_unet
+                        kf_fast_lora = bool(self.settings.detect_local_fast_loras().get("flux_turbo_available"))
                     kf_aspect_kind = detect_video_aspect(
                         user_prompt,
                         override_aspect=str(effective_overrides.get("aspect_ratio") or "") or None,
@@ -2070,6 +2538,7 @@ class KronosOrchestrator:
                         kf_overrides["seed"] = effective_overrides["seed"]
                     keyframe_plan = await translate_with_fallback(
                         user_prompt=user_prompt,
+                        input_image_path=reuse_path,
                         profile_id=kf_profile,
                         modality="image",
                         image_engine=kf_engine,
@@ -2078,6 +2547,28 @@ class KronosOrchestrator:
                         param_overrides=kf_overrides,
                         context_length=self.settings.lmstudio_context_length,
                     )
+                    if rain:
+                        keyframe_plan.positive_prompt = rain + keyframe_plan.positive_prompt
+                        if reuse_path:
+                            keyframe_plan.edit_instruction = rain + keyframe_plan.edit_instruction
+                    if kf_has_talking and expects_pair(user_prompt):
+                        staging = (
+                            "Two distinct people together, medium two-shot. Lead on left, partner on right. "
+                            "Both faces nearly frontal, eyes angled toward each other, both lip corners visible. "
+                        )
+                        if separate:
+                            staging += SPACING
+                        keyframe_plan.positive_prompt = staging + keyframe_plan.positive_prompt
+                        if reuse_path:
+                            keyframe_plan.edit_instruction = staging + keyframe_plan.edit_instruction
+                    if keyframe_plan.location_hint:
+                        scene = scene_request(user_prompt, scene, keyframe_plan.location_hint)
+                    guide_plan(keyframe_plan, scene)
+                    if hotel_exit_turn(user_prompt, scene):
+                        keyframe_plan.positive_prompt = (
+                            "Street view. Open sightline between the two actors to the illuminated glass "
+                            "hotel entrance directly behind them. " + keyframe_plan.positive_prompt
+                        )
                     await end_stage(
                         st_kfp,
                         "keyframe_plan",
@@ -2126,10 +2617,100 @@ class KronosOrchestrator:
                     self.settings.ensure_data_dirs()
                     kf_exec = await self.image_engine.execute(
                         plan=keyframe_plan,
+                        input_image_path=reuse_path,
                         generation_id=f"{gen_id}_kf",
                         output_dir=self.settings.outputs_dir,
                         progress_callback=forward_comfy_progress,
                     )
+                    base_size = video_recipe_base.resolutions[kf_aspect_kind]
+                    size = (int(effective_overrides.get("width") or base_size[0]),
+                            int(effective_overrides.get("height") or base_size[1]))
+                    cast_check, scene_check = await review_opening(kf_exec, size)
+                    dry = [side for side, state in cast_check.get("rain", {}).items() if state == "dry"]
+                    profile = cast_check.get("profiles") and "perfil" not in user_prompt.lower()
+                    location_fix = scene_retry(scene, scene_check)
+                    if location_fix or (cast_check and (
+                            len(cast_check["usable"]) < cast_check["expected"]
+                            or profile or dry or cast_check.get("too_close"))):
+                        self._check_cancelled(gen_id)
+                        await forward_comfy_progress(PipelineProgressEvent(
+                            generation_id=gen_id, stage="keyframe_execute", status="running",
+                            message="Corrigiendo el encuadre, el escenario o la iluminación antes de animar…",
+                        ))
+                        retry = keyframe_plan.model_copy(deep=True)
+                        retry.params.seed = secrets.randbelow(9_007_199_254_740_990) + 1
+                        correction = (
+                            "Reframe as a balanced chest-up two-shot. Add the missing conversation partner "
+                            "beside the lead. Both full faces toward camera, neither in profile. "
+                            if cast_check.get("expected") == 2 else
+                            "Reframe closer. Center the speaker with the full face and mouth clearly visible. "
+                        )
+                        if not cast_check:
+                            correction = ""
+                        elif len(cast_check["usable"]) >= cast_check["expected"]:
+                            correction = "Keep the same cast. Both eyes and lip corners visible on each face. "
+                        if cast_check.get("too_close"):
+                            correction += "Place one person on each outer third, an arm's length apart. "
+                        if dry:
+                            correction += ("Soak the " + " and ".join(dry)
+                                           + " actor's hair and clothes. Water runs off shoulders and cuffs. ")
+                        if location_fix:
+                            correction += location_fix + " "
+                        if scene or rain:
+                            await release_llm_with_recycle()
+                            await self.image_engine.ensure_running()
+                        retry.positive_prompt = correction + keyframe_plan.positive_prompt
+                        if reuse_path:
+                            retry.edit_instruction = correction + keyframe_plan.edit_instruction
+                        guide_plan(retry, scene)
+                        self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
+                        with tempfile.TemporaryDirectory(dir=self.settings.temp_dir) as trial:
+                            candidate = await self.image_engine.execute(
+                                plan=retry, input_image_path=reuse_path, generation_id=f"{gen_id}_cast",
+                                output_dir=Path(trial), progress_callback=forward_comfy_progress,
+                            )
+                            check, observed = await review_opening(candidate, size)
+                            improved = improves_scene(scene_check, observed)
+                            better = better_opening(cast_check, check, scene_improved=improved) if cast_check else improved
+                            if better and not loses_scene(scene_check, observed):
+                                candidate.output_path.replace(kf_exec.output_path)
+                                kf_exec = candidate.model_copy(update={
+                                    "output_path": kf_exec.output_path, "relative_path": kf_exec.relative_path,
+                                })
+                                keyframe_plan, cast_check = retry, check
+                                scene_check = observed
+                        if cast_check:
+                            cast_check["retried"] = True
+                        if cast_check and not cast_check["usable"]:
+                            raise ValueError("No hay rostros aptos para sincronizar tras corregir el encuadre. "
+                                             "Se detuvo antes de generar el video.")
+                    # Correct only generated exterior keyframes, before Wan and lip sync.
+                    # No new diffusion pass. Validate the actual graded pixels with the same checks.
+                    if (not reuse_path and night_exterior(scene)
+                            and scene_check.get("time") in ("match", "mismatch", "unknown")):
+                        with tempfile.TemporaryDirectory(dir=kf_exec.output_path.parent) as td:
+                            graded = Path(td) / kf_exec.output_path.name
+                            try:
+                                ready = await asyncio.to_thread(
+                                    night_candidate, kf_exec.output_path, graded, cast_check.get("boxes", []),
+                                    confirmed=scene_check["time"] == "match",
+                                )
+                                if ready:
+                                    trial = kf_exec.model_copy(update={"output_path": graded})
+                                    check, observed = await review_opening(trial, size)
+                                    safe = not cast_check or (check.get("faces") == cast_check["faces"]
+                                            and check.get("usable") == cast_check["usable"]
+                                            and better_opening(cast_check, check, scene_improved=True))
+                                    if safe and observed.get("time") == "match" and not loses_scene(scene_check, observed):
+                                        with graded.open("rb") as handle:
+                                            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                                        length = graded.stat().st_size
+                                        graded.replace(kf_exec.output_path)
+                                        kf_exec.size_bytes, kf_exec.sha256 = length, digest
+                                        cast_check = {**cast_check, **check}
+                                        scene_check = {**observed, "night_grade": "applied"}
+                            except OSError:
+                                scene_check["night_grade"] = "unavailable"
                     keyframe_asset = self.repo.create_asset(
                         chat_id=chat_id,
                         role="reference",
@@ -2143,6 +2724,8 @@ class KronosOrchestrator:
                         sha256=kf_exec.sha256,
                     )
                     effective_input_image_path = kf_exec.output_path
+                    if identity_asset is None:
+                        identity_asset, identity_path = keyframe_asset, kf_exec.output_path
                     source_scene_prompt = keyframe_plan.positive_prompt
                     # Purge SDXL/FLUX completely from VRAM+RAM before VLM inspection + Wan 14B
                     await self.vram.release_comfyui(free_memory=True)
@@ -2153,6 +2736,9 @@ class KronosOrchestrator:
                         details={
                             "keyframe_asset_id": keyframe_asset["id"],
                             "keyframe_engine": kf_engine,
+                            "scene_request": scene,
+                            "scene_check": scene_check,
+                            "cast_check": cast_check,
                             "width": kf_exec.width,
                             "height": kf_exec.height,
                         },
@@ -2163,14 +2749,16 @@ class KronosOrchestrator:
                     await self.vram.prepare_for_llm(provider)
 
                 # ── Autonomous Long-Form Multi-Shot Director (10s / 15s / 30s / 60s+) ──
-                video_recipe_base = get_video_recipe(
-                    str(quality_preset) if quality_preset else "fast",
-                    video_engine=effective_video_engine,
-                )
+                base_fps = max(8, min(60, int(effective_overrides.get("fps") or video_recipe_base.fps)))
+                frame_budget = snap_video_frames(int(effective_overrides.get("frames") or 121))
+                if effective_video_engine == "wan22_a14b_cine":
+                    frame_budget = min(frame_budget, 81)
                 long_video_intent = (
                     detect_long_video_request(
                         user_prompt,
                         base_clip_duration_s=video_recipe_base.duration_s,
+                        fps=base_fps,
+                        frame_budget=frame_budget,
                         has_input_image=(input_image_path is not None),
                     )
                     if (is_video and not is_continuation)
@@ -2178,18 +2766,8 @@ class KronosOrchestrator:
                 )
                 if long_video_intent is not None and long_video_intent.is_multi_shot:
                     self._check_cancelled(gen_id)
-                    shot_frames = snap_video_frames(
-                        int(
-                            effective_overrides.get("frames")
-                            or long_video_intent.recommended_frames_per_shot
-                            or video_recipe_base.frames
-                        )
-                    )
-                    base_fps = max(
-                        8,
-                        min(60, int(effective_overrides.get("fps") or video_recipe_base.fps)),
-                    )
-                    est_shot_s = round(shot_frames / float(base_fps), 2)
+                    target_s = long_video_intent.target_duration_s
+                    est_shot_s = target_s / long_video_intent.shot_count
                     master_keyframe_path: Path | None = effective_input_image_path
 
                     models_list = await llm_client.list_models()
@@ -2206,6 +2784,7 @@ class KronosOrchestrator:
                     ).exists()
                     allow_angle_cuts = bool(
                         long_video_intent.allow_angle_cuts
+                        and not self.settings.kronos_kaggle
                         and flux_ready_for_cuts
                         and (not is_nude_scene)
                         and master_keyframe_path is not None
@@ -2227,6 +2806,7 @@ class KronosOrchestrator:
                         source_scene_prompt=source_scene_prompt,
                         context_length=self.settings.lmstudio_context_length,
                     )
+                    storyboard.scene_bible = anchor(storyboard.scene_bible, scene)
                     await end_stage(
                         st_dir,
                         "director_plan",
@@ -2235,9 +2815,33 @@ class KronosOrchestrator:
                             "shot_count": len(storyboard.shots),
                             "target_duration_s": long_video_intent.target_duration_s,
                             "scene_bible": storyboard.scene_bible,
+                            "recovered_shots": storyboard.recovered_shots,
                         },
                     )
 
+                    self._check_cancelled(gen_id)
+                    boundaries = await prepare_dialogue(
+                        storyboard.scene_bible, target_s, base_fps,
+                        [s.action_es for s in storyboard.shots], frame_budget,
+                    )
+                    if self.settings.kronos_kaggle and prepared_audio and prepared_audio.script.music_prompt:
+                        prepared_audio.music_task = asyncio.create_task(self.music_client.generate_soundtrack(
+                            prompt=prepared_audio.script.music_prompt, duration_s=target_s,
+                            output_path=audio_dir / "music.wav", seed=secrets.randbelow(2_147_483_000) + 1,
+                        ))
+                    sides = stage_cast(
+                        prepared_audio, user_prompt, directed=auto_keyframe_t2v
+                    ) if prepared_audio else {}
+                    automatic_exchange = not re.search(
+                        r"\b(?:(?:toma|plano|escena)\s+\d+|contraplano|de perfil|a c[aá]mara|"
+                        r"(?:mira|mirando) a la c[aá]mara|camina|corre|sale|se aleja|gira)\b",
+                        user_prompt, re.IGNORECASE,
+                    )
+                    failed_strategies: set[str] = set()
+                    has_exchange = bool(prepared_audio and len({
+                        line.speaker_id for line in prepared_audio.lines if line.on_camera
+                    }) > 1)
+                    separate = separate or (len(sides) == 2 and has_exchange and guard_distance(user_prompt))
                     self._check_cancelled(gen_id)
                     st_drel = await begin_stage(
                         "vram_release_llm",
@@ -2267,6 +2871,9 @@ class KronosOrchestrator:
                     def_w, def_h = video_recipe_base.resolutions[aspect_kind]
                     target_w = snap_video_dimension(int(effective_overrides.get("width") or def_w))
                     target_h = snap_video_dimension(int(effective_overrides.get("height") or def_h))
+                    if not cast_check:
+                        cast_check = await validate_cast(master_keyframe_path, (target_w, target_h))
+                    anchors = bind_cast(sides)
                     wants_slowmo = detect_video_slow_motion(user_prompt)
                     fast_loras_dir = self.settings.detect_local_fast_loras()
 
@@ -2279,6 +2886,31 @@ class KronosOrchestrator:
                     try:
                         for shot_idx, shot in enumerate(storyboard.shots):
                             self._check_cancelled(gen_id)
+                            start_s, end_s = boundaries[shot_idx:shot_idx+2]
+                            shot_frames = wan_frames(end_s - start_s, base_fps)
+                            speaking = [
+                                line for line in (prepared_audio.lines if prepared_audio else [])
+                                if line.on_camera and line.start_s < end_s
+                                and line.start_s + line.duration_s > start_s
+                            ]
+                            if any(line.start_s < start_s for line in speaking):
+                                shot.continuity = "continue"
+                            motion = dialogue_motion(
+                                speaking, sides, start_s, end_s, shot.motion_prompt, automatic=automatic_exchange
+                            )
+                            quiet = has_exchange and not speaking and len(sides) == 2 and quiet_reaction(user_prompt)
+                            closing = (shot_idx >= len(storyboard.shots)-2
+                                       and hotel_exit_turn(user_prompt, scene))
+                            hotel_turn = closing and shot_idx == len(storyboard.shots)-1 and not speaking and shot_idx > 0
+                            rear = hotel_turn and bool(shot_reports[-1]["face"].get("turned_away"))
+                            if hotel_turn:
+                                shot.continuity = "continue"
+                                quiet = True
+                            if quiet:
+                                motion = ("Silent reaction. Both actors keep lips gently together, breathe through "
+                                          "the nose, blink and shift their gaze naturally. " + motion)
+                            if separate:
+                                motion = spaced_motion(motion)
                             st_shot = await begin_stage(
                                 f"director_shot_{shot.index}",
                                 f"Toma {shot.index}/{len(storyboard.shots)}: {shot.action_es}",
@@ -2301,7 +2933,8 @@ class KronosOrchestrator:
                                     image_engine="flux_kontext",
                                     checkpoint_name=self.settings.flux_kontext_unet,
                                     scene_context=storyboard.scene_bible[:300],
-                                    positive_prompt=shot.angle_keyframe_prompt,
+                                    positive_prompt=spaced_motion(shot.angle_keyframe_prompt)
+                                    if separate else shot.angle_keyframe_prompt,
                                     negative_prompt="",
                                     edit_instruction=shot.angle_keyframe_prompt[:220],
                                     assistant_reply="",
@@ -2321,11 +2954,28 @@ class KronosOrchestrator:
                                     brain_provider=provider,
                                     brain_model=model_id,
                                 )
+                                angle_source = master_keyframe_path
+                                if has_exchange or speaking:
+                                    angle_source = await asyncio.to_thread(
+                                        extract_clean_continuation_frame, shot_paths[-1],
+                                        trim_tail_frames=0, temp_dir=director_tmp,
+                                    )
+                                    angle_plan.positive_prompt = (
+                                        "Change camera angle only, keep poses, gaze and screen sides. "
+                                        + rain + angle_plan.positive_prompt
+                                    )
+                                    if speaking:
+                                        angle_plan.positive_prompt = (
+                                            "Slight camera shift, both faces visible chest-up. "
+                                            + angle_plan.positive_prompt
+                                        )
+                                    angle_plan.edit_instruction = angle_plan.positive_prompt[:220]
+                                guide_plan(angle_plan, scene)
                                 angle_exec = await self.image_engine.execute(
                                     plan=angle_plan,
                                     generation_id=f"{gen_id}_a{shot.index:02d}",
                                     output_dir=director_tmp,
-                                    input_image_path=master_keyframe_path,
+                                    input_image_path=angle_source,
                                     progress_callback=forward_comfy_progress,
                                 )
                                 shot_input_image = await asyncio.to_thread(
@@ -2341,7 +2991,7 @@ class KronosOrchestrator:
                                 anchor_path = await asyncio.to_thread(
                                     extract_clean_continuation_frame,
                                     shot_paths[-1],
-                                    trim_tail_frames=2,
+                                    trim_tail_frames=0,
                                     temp_dir=director_tmp,
                                 )
                                 if master_keyframe_path is not None:
@@ -2361,14 +3011,32 @@ class KronosOrchestrator:
                                 neg_tokens.extend(VIDEO_I2V_NEGATIVE_GUARDS)
                             if not wants_slowmo:
                                 neg_tokens.extend(("slow motion", "sluggish movement"))
+                            if rain:
+                                neg_tokens.extend(("dry clothing", "dry hair", "stationary water beads"))
+                            if speaking and automatic_exchange:
+                                neg_tokens.extend(("side profile", "mouth occlusion", "head turning away"))
+                            if quiet:
+                                neg_tokens.extend(("talking", "mouthing words", "gaping mouth"))
+                            if separate:
+                                neg_tokens.extend(("faces touching", "leaning together", "kissing"))
                             shot_neg = ", ".join(neg_tokens)
                             grade_suffix = (
                                 f", {storyboard.style_grade}" if storyboard.style_grade else ""
                             )
                             shot_pos = (
-                                f"{shot.motion_prompt.rstrip('.')}. Consistent scene bible: "
+                                f"{rain}{motion.rstrip('.')}. Consistent scene bible: "
                                 f"{storyboard.scene_bible[:240]}{grade_suffix}"
                             )
+                            blocking = dialogue_blocking(speaking, sides, start_s, end_s)
+                            if blocking:
+                                shot_pos = f"{motion.rstrip('.')}. {rain}{storyboard.scene_bible[:240]}{grade_suffix}"
+                            elif speaking:
+                                shot_pos = (
+                                    "Stable chest-up framing, keep existing faces sharp, unobstructed and "
+                                    "on their original sides. Maintain eyelines, subtle breathing and blinks. "
+                                    + ("Only the listener keeps lips at rest during speech. "
+                                       if has_exchange else "") + shot_pos
+                                )
                             if effective_video_engine == "wan22_a14b_cine":
                                 s_steps = int(effective_overrides.get("steps") or video_recipe_base.steps)
                                 s_cfg = float(effective_overrides.get("guidance") or video_recipe_base.cfg)
@@ -2402,7 +3070,7 @@ class KronosOrchestrator:
                                 scene_context=storyboard.scene_bible[:320],
                                 positive_prompt=shot_pos,
                                 negative_prompt=shot_neg,
-                                edit_instruction=shot.motion_prompt[:220] if shot_v_mode == "i2v" else "",
+                                edit_instruction=motion[:220] if shot_v_mode == "i2v" else "",
                                 assistant_reply=storyboard.assistant_reply,
                                 reasoning=storyboard.reasoning,
                                 params=GenerationParams(
@@ -2429,6 +3097,13 @@ class KronosOrchestrator:
                                 brain_model=model_id,
                             )
 
+                            turning = bool(shot_input_image and (has_exchange or speaking or identity_path or cast_check)
+                                           and protect_turn(shot_plan, shot.action_es + " " + motion,
+                                                            speaking=bool(speaking)))
+                            guide_plan(shot_plan, scene)
+                            if hotel_turn:
+                                direct_hotel_turn(shot_plan, scene, rain, rear=rear)
+                                turning = True
                             shot_exec = await self.image_engine.execute(
                                 plan=shot_plan,
                                 generation_id=f"{gen_id}_s{shot.index:02d}",
@@ -2436,39 +3111,95 @@ class KronosOrchestrator:
                                 input_image_path=shot_input_image,
                                 progress_callback=forward_comfy_progress,
                             )
-                            shot_qc = await asyncio.to_thread(
-                                analyze_video_quality,
-                                shot_exec.output_path,
-                                temp_dir=director_tmp,
+                            speech_windows = [
+                                (max(0, (line.start_s - start_s) / (end_s - start_s)),
+                                 min(1, (line.start_s + line.duration_s - start_s) / (end_s - start_s)))
+                                for line in speaking
+                            ]
+                            # The prior film may have contained only the lead. Assess the current cast.
+                            pair = len(sides) == 2 and set(sides.values()) == {"left", "right"}
+                            reference = master_keyframe_path if (pair or separate) and master_keyframe_path else identity_path or master_keyframe_path
+                            speaker_sides = [sides.get(line.speaker_id, "") for line in speaking] if pair else []
+                            prior = shot_reports[-1]["face"] if shot_reports else {}
+                            previous = (shot_paths[-1] if prior.get("checked") and not used_angle_cut
+                                        and not (prior["drift"] or prior["missing"] or prior["soft"])
+                                        and (pair or separate or identity_path) else None)
+                            qc_args = (start_s, end_s, speech_windows, check_color, speaker_sides, separate or closing,
+                                       previous, quiet, hotel_turn, rear)
+                            shot_qc, face, flags = await asyncio.to_thread(
+                                assess_shot, self.settings, reference, shot_exec.output_path, *qc_args,
                             )
-                            shot_retried = False
-                            if shot_qc.analyzed and shot_qc.is_frozen:
-                                shot_retried = True
-                                retry_shot_plan = shot_plan.model_copy(deep=True)
-                                retry_shot_plan.params.seed = secrets.randbelow(9_007_199_254_740_990) + 1
-                                retry_shot_plan.positive_prompt = (
-                                    "Vivid energetic continuous natural motion at real-time speed, "
-                                    f"{retry_shot_plan.positive_prompt}"
-                                )
-                                retry_exec = await self.image_engine.execute(
-                                    plan=retry_shot_plan,
-                                    generation_id=f"{gen_id}_s{shot.index:02d}_r1",
-                                    output_dir=director_tmp,
-                                    input_image_path=shot_input_image,
-                                    progress_callback=forward_comfy_progress,
-                                )
-                                retry_qc = await asyncio.to_thread(
-                                    analyze_video_quality,
-                                    retry_exec.output_path,
-                                    temp_dir=director_tmp,
-                                )
-                                if retry_qc.motion_score > shot_qc.motion_score and not retry_qc.is_chaotic:
-                                    shot_exec.output_path.unlink(missing_ok=True)
-                                    shot_exec = retry_exec
-                                    shot_qc = retry_qc
-                                else:
-                                    retry_exec.output_path.unlink(missing_ok=True)
-
+                            original_flags = flags
+                            repaired = False
+                            repair_error = None
+                            strategy = retry_strategy(
+                                flags, failed_strategies, dialogue=bool(speaking), cut=used_angle_cut
+                            )
+                            if strategy:
+                                self._check_cancelled(gen_id)
+                                await forward_comfy_progress(PipelineProgressEvent(
+                                    generation_id=gen_id, stage=f"director_shot_{shot.index}",
+                                    status="running",
+                                    message=f"Revisando toma {shot.index} por {', '.join(flags)}. Un reintento.",
+                                ))
+                                retry_plan = shot_plan.model_copy(deep=True)
+                                retry_plan.params.seed = secrets.randbelow(9_007_199_254_740_990) + 1
+                                retry_plan.positive_prompt = repair_prompt(flags, bool(speaking)) + shot_pos
+                                retry_input = shot_input_image
+                                if turning and face.drift and not face.too_close:
+                                    if used_angle_cut:
+                                        retry_input = angle_source
+                                    retry_plan.positive_prompt = shot_pos
+                                    retry_plan.edit_instruction = motion[:220]
+                                    protect_turn(retry_plan, shot.action_es + " " + motion,
+                                                 repair=True, speaking=bool(speaking))
+                                elif strategy in ("sin corte", "plano estable", "oyente silencioso"):
+                                    if used_angle_cut:
+                                        retry_input = angle_source
+                                    retry_plan.positive_prompt = (
+                                        blocking + "Fixed camera. Preserve the current pose and wardrobe. "
+                                        "Keep all faces nearly frontal, both lip corners visible, eyes just off lens. "
+                                        + (SPACING if separate else "") + rain + storyboard.scene_bible[:240]
+                                    )
+                                    retry_plan.edit_instruction = retry_plan.positive_prompt[:220]
+                                elif strategy == "separación":
+                                    retry_plan.positive_prompt = (
+                                        blocking + repair_prompt(flags, bool(speaking)) + SPACING
+                                        + "Fixed camera. Keep torsos upright and nearly frontal. "
+                                        + rain + storyboard.scene_bible[:240]
+                                    )
+                                    retry_plan.edit_instruction = retry_plan.positive_prompt[:220]
+                                elif ((face.drift or face.missing) and reference and shot_input_image
+                                      and (not has_exchange or not shot_paths)):
+                                    retry_input = reference
+                                guide_plan(retry_plan, scene)
+                                if hotel_turn:
+                                    direct_hotel_turn(retry_plan, scene, rain, repair=True, rear=rear)
+                                try:
+                                    candidate = await self.image_engine.execute(
+                                        plan=retry_plan, generation_id=f"{gen_id}_s{shot.index:02d}_r1",
+                                        output_dir=director_tmp, input_image_path=retry_input,
+                                        progress_callback=forward_comfy_progress,
+                                    )
+                                    qc2, face2, flags2 = await asyncio.to_thread(
+                                        assess_shot, self.settings, reference, candidate.output_path, *qc_args,
+                                    )
+                                    if (better_retry(flags, flags2, face, face2, qc2, rear=rear)
+                                            or ("toma incompleta" in flags and "toma incompleta" not in flags2)):
+                                        shot_exec, shot_qc, face, flags = candidate, qc2, face2, flags2
+                                        repaired = True
+                                        if used_angle_cut and retry_input == angle_source:
+                                            used_angle_cut = False
+                                            angle_cuts_used -= 1
+                                except MediaGenerationCancelledError:
+                                    raise
+                                except (RuntimeError, OSError, ValueError) as exc:
+                                    repair_error = str(exc)[:200]
+                                if not repaired and (has_exchange or speaking):
+                                    failed_strategies.add(strategy)
+                                self._check_cancelled(gen_id)
+                            if "toma incompleta" in flags:
+                                raise ValueError(f"La toma {shot.index} sigue incompleta después del reintento.")
                             shot_paths.append(shot_exec.output_path)
                             if shot_exec.fps:
                                 last_shot_fps = shot_exec.fps
@@ -2483,11 +3214,26 @@ class KronosOrchestrator:
                             shot_reports.append(
                                 {
                                     "index": shot.index,
+                                    "turn_guard": turning,
+                                    "hotel_turn": hotel_turn,
+                                    "hold_rear_view": rear,
                                     "continuity": "angle_cut" if used_angle_cut else "continue",
                                     "action_es": shot.action_es,
+                                    "start_s": start_s,
+                                    "end_s": end_s,
+                                    "frames": shot_frames,
+                                    "on_camera_speech": bool(speaking),
                                     "motion_score": shot_qc.motion_score,
                                     "color_drift": shot_qc.color_drift,
-                                    "retried": shot_retried,
+                                    "speakers": [line.speaker_id for line in speaking],
+                                    "retried": bool(strategy),
+                                    "retry_strategy": strategy,
+                                    "retry_skipped": bool(original_flags and not strategy),
+                                    "repair_reasons": original_flags,
+                                    "kept_retry": repaired,
+                                    "remaining_issues": flags,
+                                    "face": face.report(),
+                                    **({"repair_error": repair_error} if repair_error else {}),
                                 }
                             )
 
@@ -2534,7 +3280,7 @@ class KronosOrchestrator:
                             shot_paths,
                             final_mp4,
                             temp_dir=director_tmp,
-                            trim_tail_frames=2,
+                            trim_tail_frames=0,
                         )
                         out_w = int(stitch_info.get("width") or target_w)
                         out_h = int(stitch_info.get("height") or target_h)
@@ -2549,6 +3295,8 @@ class KronosOrchestrator:
                             stitch_info.get("duration_ms")
                             or round(len(shot_paths) * est_shot_s * 1000)
                         )
+                        if abs(out_dur_ms / 1000 - target_s) > 1 / out_fps:
+                            raise ValueError("La duración ensamblada difiere del plan en más de un cuadro.")
                         await end_stage(
                             st_stitch,
                             "director_stitch",
@@ -2567,6 +3315,7 @@ class KronosOrchestrator:
 
                     native_out_w, native_out_h = out_w, out_h
                     audio_mix_info = await self._apply_autonomous_video_audio(
+                        rain_level=rain_level,
                         gen_id=gen_id,
                         video_path=final_mp4,
                         duration_s=out_dur_ms / 1000.0,
@@ -2576,6 +3325,10 @@ class KronosOrchestrator:
                         provider=provider,
                         model_id=model_id,
                         shot_actions=[s.action_es for s in storyboard.shots],
+                        prepared=prepared_audio,
+                        shot_starts=boundaries[1:-1],
+                        opening=master_keyframe_path,
+                        anchors=anchors,
                         width=out_w,
                         height=out_h,
                         chat_id=chat_id,
@@ -2583,8 +3336,9 @@ class KronosOrchestrator:
                         end_stage=end_stage,
                     )
                     director_upscale_info: dict[str, Any] = audio_mix_info.get("upscale") or {}
-                    if not director_upscale_info.get("upscaled"):
+                    if not (director_upscale_info.get("upscaled") or director_upscale_info.get("rain_level")):
                         director_upscale_info = await self._apply_autonomous_video_upscale(
+                            rain_level=rain_level,
                             gen_id=gen_id,
                             video_path=final_mp4,
                             user_prompt=user_prompt,
@@ -2597,8 +3351,17 @@ class KronosOrchestrator:
                     if director_upscale_info.get("upscaled"):
                         out_w = int(director_upscale_info.get("width") or out_w)
                         out_h = int(director_upscale_info.get("height") or out_h)
-                    final_bytes = final_mp4.read_bytes()
-                    final_sha = hashlib.sha256(final_bytes).hexdigest()
+                    final_meta = await asyncio.to_thread(probe_video_metadata, final_mp4)
+                    out_dur_ms = int(final_meta.get("duration_ms") or out_dur_ms)
+                    if abs(out_dur_ms / 1000 - target_s) > 1 / out_fps:
+                        raise ValueError("El video final no conserva la duración solicitada.")
+                    if shot_reports[-1]["hotel_turn"]:
+                        scene = {**scene, "hotel_turn": True}
+                    final_setting = await verify_setting(final_mp4)
+                    if scene.get("hotel_turn") and final_setting.get("turn") != "both":
+                        shot_reports[-1]["remaining_issues"].append("giro de ambos sin confirmar")
+                    with final_mp4.open("rb") as stream:
+                        final_sha = hashlib.file_digest(stream, "sha256").hexdigest()
 
                     total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
                     output_asset = self.repo.create_asset(
@@ -2611,18 +3374,54 @@ class KronosOrchestrator:
                         width=out_w,
                         height=out_h,
                         duration_ms=out_dur_ms,
-                        size_bytes=len(final_bytes),
+                        size_bytes=final_mp4.stat().st_size,
                         sha256=final_sha,
                     )
+                    audio_warning = self._audio_warning(user_prompt, audio_mix_info)
+                    if warning := setting_warning(final_setting):
+                        audio_warning += f" Revisa el resultado por {warning}."
+                    if rain_level and not director_upscale_info.get("rain_level"):
+                        audio_warning += " No se pudo reforzar la lluvia visible."
+                    if scene_issues(scene_check):
+                        audio_warning += " Revisa el encuadre inicial por diferencias de " + " y ".join(scene_issues(scene_check)) + "."
+                    if unconfirmed_scene(scene_check):
+                        audio_warning += " No se pudo confirmar el encuadre inicial (" + ", ".join(unconfirmed_scene(scene_check)) + ")."
+                    if "dry" in cast_check.get("rain", {}).values():
+                        audio_warning += " Revisa la lluvia. Se detectó ropa seca en el fotograma inicial."
+                    if cast_check and len(cast_check["usable"]) < cast_check["expected"]:
+                        audio_warning += " El encuadre inicial no mostró a todo el reparto. Revisa las voces fuera de campo."
+                    for report in shot_reports:
+                        if report["on_camera_speech"]:
+                            checks = [row for row in audio_mix_info.get("sync_checks", [])
+                                      if row["shot"] == report["index"]]
+                            problems = sorted({flag for row in checks for flag in row["issues"]})
+                            if not checks:
+                                problems.append("sin verificación labial")
+                            report["remaining_issues"].extend(problems)
+                        report["review_required"] = bool(report["remaining_issues"])
+                    unresolved = [str(s["index"]) for s in shot_reports if s["remaining_issues"]]
+                    if unresolved:
+                        audio_warning += f" Revisa las tomas {', '.join(unresolved)} por posibles defectos."
                     assistant_msg = self.repo.add_message(
                         chat_id=chat_id,
                         role="assistant",
                         content=(
                             f"{storyboard.assistant_reply} "
                             f"({len(shot_paths)} tomas · {out_dur_ms / 1000.0:.1f}s @ {out_fps} fps)."
+                            + audio_warning
                         ),
                     )
                     director_params: dict[str, Any] = {
+                        "scene_request": scene, "scene_check": scene_check,
+                        "final_scene_check": final_setting,
+                        "cast_check": cast_check,
+                        "voice_checks": [ln.voice_check for ln in prepared_audio.lines] if prepared_audio else [],
+                        "review_required": bool(unresolved or audio_warning),
+                        "rain_continuity": bool(rain),
+                        "rain_level": director_upscale_info.get("rain_level", 0),
+                        "speaker_positions": sides,
+                        "sync_checks": audio_mix_info.get("sync_checks", []),
+                        "identity_reference_id": identity_asset["id"] if identity_asset else None,
                         "modality": "video",
                         "video_engine": effective_video_engine,
                         "video_mode": "director_multi_shot",
@@ -2636,7 +3435,7 @@ class KronosOrchestrator:
                         "native_height": native_out_h,
                         "actual_width": out_w,
                         "actual_height": out_h,
-                        "frames": shot_frames * len(shot_paths),
+                        "frames": sum(s["frames"] for s in shot_reports),
                         "base_fps": base_fps,
                         "fps": out_fps,
                         "rife_interpolated": out_fps > base_fps,
@@ -2646,6 +3445,7 @@ class KronosOrchestrator:
                         "scene_context": storyboard.scene_bible[:320],
                         "director": {
                             "scene_bible": storyboard.scene_bible,
+                            "recovered_shots": storyboard.recovered_shots,
                             "style_grade": storyboard.style_grade,
                             "shots": shot_reports,
                         },
@@ -2656,10 +3456,13 @@ class KronosOrchestrator:
                         director_params["upscale_model"] = str(
                             director_upscale_info.get("model_name") or self.settings.video_upscale_model
                         )
+                    if audio_mix_info.get("lipsync_warning"):
+                        director_params["lipsync_warning"] = audio_mix_info["lipsync_warning"]
                     if audio_mix_info.get("mixed"):
                         director_params["audio_mixed"] = True
                         director_params["audio_has_dialogue"] = bool(audio_mix_info.get("has_dialogue"))
                         director_params["audio_has_foley"] = bool(audio_mix_info.get("has_foley"))
+                        director_params["audio_foley_prompt"] = audio_mix_info.get("foley_prompt", "")
                         director_params["audio_has_music"] = bool(audio_mix_info.get("has_music"))
                         if audio_mix_info.get("music_prompt"):
                             director_params["audio_music_prompt"] = audio_mix_info["music_prompt"]
@@ -2689,6 +3492,10 @@ class KronosOrchestrator:
                                 f"{auto_route_reason} · Director {len(shot_paths)} tomas"
                             )
 
+                    if self.settings.kronos_kaggle:
+                        await self._save_kaggle_video(gen_id, final_mp4, director_params, progress_callback)
+                    await self._publish(gen_id, user_prompt, output_asset, director_params, progress_callback)
+                    total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
                     self.repo.update_generation(
                         gen_id,
                         status="completed",
@@ -2743,6 +3550,9 @@ class KronosOrchestrator:
                         effective_overrides.setdefault("width", ext_w)
                         effective_overrides.setdefault("height", ext_h)
 
+                single_target = long_video_intent.target_duration_s if long_video_intent else 0
+                if single_target:
+                    effective_overrides["frames"] = wan_frames(single_target, base_fps)
                 plan = await translate_with_fallback(
                     user_prompt=user_prompt,
                     profile_id=requested_profile,
@@ -2759,6 +3569,10 @@ class KronosOrchestrator:
                     quality_preset=quality_preset,
                     context_length=self.settings.lmstudio_context_length,
                 )
+                if rain:
+                    plan.positive_prompt = rain + plan.positive_prompt
+                    plan.negative_prompt += ", dry clothing, dry hair, stationary water beads"
+                guide_plan(plan, scene)
                 # Upgrade unmasked localized edits cleanly to surgical SDXL Masked Inpainting
                 # whenever the VLM returned verified bounding boxes and an SDXL checkpoint is installed.
                 used_auto_mask = False
@@ -2882,6 +3696,32 @@ class KronosOrchestrator:
                     },
                 )
 
+                if is_video:
+                    await prepare_dialogue(
+                        plan.scene_context or plan.positive_prompt,
+                        single_target or (plan.params.frames or 49) / base_fps,
+                        base_fps, [plan.positive_prompt[:300]],
+                    )
+                    if prepared_audio:
+                        sides = stage_cast(prepared_audio, user_prompt, directed=auto_keyframe_t2v)
+                        if not cast_check:
+                            cast_check = await validate_cast(
+                                effective_input_image_path, (plan.params.width, plan.params.height)
+                            )
+                        anchors = bind_cast(sides)
+                        if len(sides) == 2:
+                            separate = guard_distance(user_prompt)
+                            plan.positive_prompt = dialogue_motion(
+                                [line for line in prepared_audio.lines if line.on_camera],
+                                sides, 0, single_target or (plan.params.frames or 49) / base_fps,
+                                plan.positive_prompt, automatic=False,
+                            )
+                    if separate:
+                        plan.positive_prompt = spaced_motion(plan.positive_prompt)
+                        plan.negative_prompt += ", faces touching, leaning together, kissing"
+                    if effective_input_image_path and (identity_path or cast_check or sides):
+                        protect_turn(plan, user_prompt)
+                    guide_plan(plan, scene)
                 # ── Stage 3: Strict VRAM/RAM Release Barrier ──────────────
                 self._check_cancelled(gen_id)
                 st3 = await begin_stage(
@@ -2973,6 +3813,8 @@ class KronosOrchestrator:
 
                 # ── Stage 5b: Video Realism QC Gate + Self-Correction Retry + Cinematic Finish ─
                 qc_metrics = VideoQCMetrics()
+                face = FaceCheck()
+                flags = []
                 vlm_audit = VideoVLMAudit()
                 qc_retried = False
                 cinematic_finish_applied = False
@@ -2985,17 +3827,24 @@ class KronosOrchestrator:
                         temp_dir=self.settings.temp_dir,
                     )
                     if qc_metrics.analyzed:
-                        need_retry = not qc_metrics.passed_numeric
-                        retry_reason = (
-                            "clip casi congelado"
-                            if qc_metrics.is_frozen
-                            else ("caos temporal detectado" if qc_metrics.is_chaotic else "")
+                        length = (exec_result.duration_ms_media or 3000) / 1000
+                        speech_windows = [
+                            (line.start_s / length, min(1, (line.start_s + line.duration_s) / length))
+                            for line in (prepared_audio.lines if prepared_audio else [])
+                            if line.on_camera and line.start_s < length
+                        ]
+                        positions = [sides.get(line.speaker_id, "")
+                                     for line in (prepared_audio.lines if prepared_audio else [])
+                                     if line.on_camera and line.start_s < length] if len(sides) == 2 else []
+                        reference = effective_input_image_path if positions or separate else identity_path
+                        face = await asyncio.to_thread(
+                            check_identity, self.settings, reference,
+                            exec_result.output_path, speech_windows, positions, separate,
                         )
-                        retry_adjustment = (
-                            "vivid energetic continuous natural motion at real-time speed"
-                            if qc_metrics.is_frozen
-                            else "stable anatomically coherent motion with smooth controlled pacing"
-                        )
+                        flags = issues(qc_metrics, face, speaking=bool(speech_windows), color=check_color)
+                        need_retry = bool(flags)
+                        retry_reason = ", ".join(flags)
+                        retry_adjustment = repair_prompt(flags, bool(speech_windows)) if flags else ""
 
                         # When numeric motion looks alive and a vision brain is active, inspect a
                         # 3-frame [START|MID|END] filmstrip to catch ignored actions or severe melts.
@@ -3021,6 +3870,7 @@ class KronosOrchestrator:
                                 await llm_client.unload_all()
                             if vlm_audit.audited and not vlm_audit.passed:
                                 need_retry = True
+                                flags = ["acción o anatomía incorrecta"]
                                 retry_reason = vlm_audit.issue or "acción no ejecutada o deformación severa"
                                 if vlm_audit.prompt_adjustment:
                                     retry_adjustment = vlm_audit.prompt_adjustment
@@ -3051,29 +3901,60 @@ class KronosOrchestrator:
                             retry_plan.params.seed = secrets.randbelow(9_007_199_254_740_990) + 1
                             if retry_adjustment and retry_adjustment.lower() not in retry_plan.positive_prompt.lower():
                                 retry_plan.positive_prompt = (
-                                    f"{retry_adjustment.rstrip('.')}, {retry_plan.positive_prompt}"
+                                    f"{retry_adjustment.rstrip('. ')}, {retry_plan.positive_prompt}"
                                 )
-                            await self.vram.prepare_for_comfyui(enforce_thresholds=True)
-                            comfy_already_released = False
-                            retry_exec = await self.image_engine.execute(
-                                plan=retry_plan,
-                                generation_id=f"{gen_id}_r1",
-                                output_dir=self.settings.outputs_dir,
-                                input_image_path=effective_input_image_path,
-                                mask_image_path=None,
-                                progress_callback=forward_comfy_progress,
-                            )
-                            retry_qc = await asyncio.to_thread(
-                                analyze_video_quality,
-                                retry_exec.output_path,
-                                temp_dir=self.settings.temp_dir,
-                            )
-                            keep_retry = (
-                                (vlm_audit.audited and not vlm_audit.passed and retry_qc.passed_numeric)
-                                or (retry_qc.passed_numeric and not qc_metrics.passed_numeric)
-                                or (retry_qc.motion_score > qc_metrics.motion_score and not retry_qc.is_chaotic)
-                            )
-                            if keep_retry:
+                            guide_plan(retry_plan, scene)
+                            retry_exec = None
+                            retry_error = None
+                            keep_retry = False
+                            try:
+                                await self.vram.prepare_for_comfyui(enforce_thresholds=True)
+                                comfy_already_released = False
+                                retry_exec = await self.image_engine.execute(
+                                    plan=retry_plan,
+                                    generation_id=f"{gen_id}_r1",
+                                    output_dir=self.settings.outputs_dir,
+                                    input_image_path=reference if face.drift else effective_input_image_path,
+                                    mask_image_path=None,
+                                    progress_callback=forward_comfy_progress,
+                                )
+                                retry_qc = await asyncio.to_thread(
+                                    analyze_video_quality,
+                                    retry_exec.output_path,
+                                    temp_dir=self.settings.temp_dir,
+                                )
+                                face2 = await asyncio.to_thread(
+                                    check_identity, self.settings, reference,
+                                    retry_exec.output_path, speech_windows, positions, separate,
+                                )
+                                flags2 = issues(retry_qc, face2, speaking=bool(speech_windows), color=check_color)
+                                keep_retry = better_retry(flags or ["VLM"], flags2, face, face2, retry_qc)
+                                if keep_retry and vlm_audit.audited and not vlm_audit.passed:
+                                    await self.vram.release_comfyui(free_memory=True)
+                                    comfy_already_released = True
+                                    await self.vram.prepare_for_llm(provider)
+                                    try:
+                                        audit2 = await audit_video_filmstrip_with_vlm(
+                                            client=llm_client, model_id=model_id,
+                                            video_path=retry_exec.output_path,
+                                            user_prompt=plan.interpreted_spanish or user_prompt,
+                                            positive_prompt=retry_plan.positive_prompt,
+                                            temp_dir=self.settings.temp_dir,
+                                            context_length=self.settings.lmstudio_context_length,
+                                        )
+                                    finally:
+                                        await llm_client.unload_all()
+                                    keep_retry = audit2.audited and audit2.passed
+                                    if keep_retry:
+                                        vlm_audit = audit2
+                            except MediaGenerationCancelledError:
+                                raise
+                            except (RuntimeError, OSError, ValueError) as exc:
+                                retry_error = str(exc)[:200]
+                                keep_retry = False
+                            self._check_cancelled(gen_id)
+                            if keep_retry and retry_exec is not None:
+                                face, flags = face2, flags2
                                 old_path = exec_result.output_path
                                 retry_exec.output_path.replace(old_path)
                                 retry_exec.output_path = old_path
@@ -3085,7 +3966,7 @@ class KronosOrchestrator:
                                     gen_id,
                                     positive_prompt=plan.positive_prompt,
                                 )
-                            else:
+                            elif retry_exec and retry_exec.output_path != exec_result.output_path:
                                 retry_exec.output_path.unlink(missing_ok=True)
                             await end_stage(
                                 st_retry,
@@ -3093,6 +3974,7 @@ class KronosOrchestrator:
                                 f"Reintento QC completado ({qc_metrics.summary}).",
                                 details={
                                     "kept_retry": keep_retry,
+                                    "repair_error": retry_error,
                                     "motion_score": qc_metrics.motion_score,
                                     "color_drift": qc_metrics.color_drift,
                                 },
@@ -3121,7 +4003,19 @@ class KronosOrchestrator:
                 single_audio_info: dict[str, Any] = {}
                 single_upscale_info: dict[str, Any] = {}
                 if is_video and exec_result.output_path.exists():
+                    if single_target and exec_result.output_path.stat().st_size >= 2048:
+                        exec_result.duration_ms_media = await asyncio.to_thread(
+                            conform_shot, exec_result.output_path, 0, single_target,
+                        )
+                        exec_result.frame_count = round(single_target * (exec_result.fps or base_fps))
                     single_audio_info = await self._apply_autonomous_video_audio(
+                        rain_level=rain_level,
+                        prepared=prepared_audio,
+                        opening=effective_input_image_path,
+                        anchors=anchors,
+                        previous_ambience=(
+                            str(origin_params.get("audio_foley_prompt") or "") if is_continuation else ""
+                        ),
                         gen_id=gen_id,
                         video_path=exec_result.output_path,
                         duration_s=(exec_result.duration_ms_media or 3000) / 1000.0,
@@ -3137,8 +4031,9 @@ class KronosOrchestrator:
                         end_stage=end_stage,
                     )
                     single_upscale_info = single_audio_info.get("upscale") or {}
-                    if not single_upscale_info.get("upscaled"):
+                    if not (single_upscale_info.get("upscaled") or single_upscale_info.get("rain_level")):
                         single_upscale_info = await self._apply_autonomous_video_upscale(
+                            rain_level=rain_level,
                             gen_id=gen_id,
                             video_path=exec_result.output_path,
                             user_prompt=user_prompt,
@@ -3152,11 +4047,18 @@ class KronosOrchestrator:
                         comfy_already_released = True
                         exec_result.width = int(single_upscale_info.get("width") or exec_result.width)
                         exec_result.height = int(single_upscale_info.get("height") or exec_result.height)
+                    if single_target and exec_result.output_path.stat().st_size >= 2048:
+                        final_meta = await asyncio.to_thread(probe_video_metadata, exec_result.output_path)
+                        final_ms = final_meta.get("duration_ms")
+                        if not final_ms or abs(final_ms / 1000 - single_target) > 1 / (exec_result.fps or base_fps):
+                            raise ValueError("El video final no conserva la duración solicitada.")
+                        exec_result.duration_ms_media = final_ms
                     if single_audio_info.get("mixed") or single_upscale_info.get("upscaled"):
                         comfy_already_released = True
-                        muxed_bytes = exec_result.output_path.read_bytes()
-                        exec_result.size_bytes = len(muxed_bytes)
-                        exec_result.sha256 = hashlib.sha256(muxed_bytes).hexdigest()
+                    if single_target or single_audio_info.get("mixed") or single_upscale_info.get("upscaled"):
+                        exec_result.size_bytes = exec_result.output_path.stat().st_size
+                        with exec_result.output_path.open("rb") as stream:
+                            exec_result.sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
 
                 output_asset = self.repo.create_asset(
                     chat_id=chat_id,
@@ -3190,6 +4092,10 @@ class KronosOrchestrator:
                         "frame_count": exec_result.frame_count,
                     },
                 )
+
+                final_setting = await verify_setting(exec_result.output_path) if is_video else {}
+                if warning := setting_warning(final_setting):
+                    flags.append(warning)
 
                 # ── Stage 6: Post-generation Smart VRAM/RAM Cleanup ───────
                 st6 = await begin_stage(
@@ -3239,13 +4145,39 @@ class KronosOrchestrator:
                         status="skipped",
                     )
 
+                if "dry" in cast_check.get("rain", {}).values():
+                    flags.append("ropa seca bajo la lluvia en el encuadre inicial")
+                if scene_issues(scene_check):
+                    flags.append("diferencia de " + " y ".join(scene_issues(scene_check)) + " en el encuadre inicial")
+                if unconfirmed_scene(scene_check):
+                    flags.append("falta de confirmación de " + " y ".join(unconfirmed_scene(scene_check)) + " en el encuadre inicial")
+                if rain_level and not single_upscale_info.get("rain_level"):
+                    flags.append("lluvia sin refuerzo visual")
                 total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
                 assistant_msg = self.repo.add_message(
                     chat_id=chat_id,
                     role="assistant",
-                    content=plan.assistant_reply,
+                    content=plan.assistant_reply + (
+                        self._audio_warning(user_prompt, single_audio_info) if is_video else ""
+                    ) + (f" Revisa el video por posible {', '.join(flags)}." if flags else ""),
                 )
                 final_params = plan.params.model_dump()
+                if identity_asset:
+                    final_params["identity_reference_id"] = identity_asset["id"]
+                if is_video:
+                    final_params["face"] = face.report()
+                    final_params["cast_check"] = cast_check
+                    final_params["voice_checks"] = [ln.voice_check for ln in prepared_audio.lines] if prepared_audio else []
+                    final_params["remaining_issues"] = flags
+                    final_params["rain_continuity"] = bool(rain)
+                    final_params["rain_level"] = single_upscale_info.get("rain_level", 0)
+                    final_params["scene_request"] = scene
+                    final_params["scene_check"] = scene_check
+                    final_params["final_scene_check"] = final_setting
+                    final_params["sync_checks"] = single_audio_info.get("sync_checks", [])
+                    final_params["review_required"] = bool(flags or self._audio_warning(user_prompt, single_audio_info))
+                if single_audio_info.get("lipsync_warning"):
+                    final_params["lipsync_warning"] = single_audio_info["lipsync_warning"]
                 final_params["modality"] = modality
                 final_params["actual_width"] = exec_result.width
                 final_params["actual_height"] = exec_result.height
@@ -3289,6 +4221,7 @@ class KronosOrchestrator:
                         final_params["audio_mixed"] = True
                         final_params["audio_has_dialogue"] = bool(single_audio_info.get("has_dialogue"))
                         final_params["audio_has_foley"] = bool(single_audio_info.get("has_foley"))
+                        final_params["audio_foley_prompt"] = single_audio_info.get("foley_prompt", "")
                         final_params["audio_has_music"] = bool(single_audio_info.get("has_music"))
                         if single_audio_info.get("music_prompt"):
                             final_params["audio_music_prompt"] = single_audio_info["music_prompt"]
@@ -3350,6 +4283,10 @@ class KronosOrchestrator:
                     if auto_route_reason:
                         final_params["auto_route_reason"] = auto_route_reason
                 final_params["comfy_prompt_id"] = exec_result.prompt_id
+                if self.settings.kronos_kaggle and is_video:
+                    await self._save_kaggle_video(gen_id, exec_result.output_path, final_params, progress_callback)
+                await self._publish(gen_id, user_prompt, output_asset, final_params, progress_callback)
+                total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
 
                 self.repo.update_generation(
                     gen_id,
@@ -3423,8 +4360,12 @@ class KronosOrchestrator:
                 raise
 
             finally:
+                if prepared_audio and prepared_audio.music_task:
+                    prepared_audio.music_task.cancel()
+                    await asyncio.gather(prepared_audio.music_task, return_exceptions=True)
                 if temp_last_frame_path is not None:
                     temp_last_frame_path.unlink(missing_ok=True)
+                shutil.rmtree(audio_dir, ignore_errors=True)
                 self._cancel_requested_for.discard(gen_id)
                 self._active_generation_id = None
                 self.vram.set_owner("idle")

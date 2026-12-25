@@ -139,6 +139,37 @@ def has_explicit_visible_text_request(user_prompt: str) -> bool:
     return bool(_EXPLICIT_VISIBLE_TEXT_RE.search(cleaned))
 
 
+def visual_directions(user_prompt: str) -> str:
+    """Exclude quoted speech even when the remaining prompt is very short."""
+    text = _QUOTED_DIALOGUE_RE.sub(" ", user_prompt or "")
+    return _NARRATOR_CLAUSE_RE.sub("", text).strip()
+
+
+def rain_contact_prompt(user_prompt: str, *, inherited: bool = False, pair: bool = False) -> str:
+    visual = visual_directions(user_prompt)
+    visual = re.sub(r"\b(?:sonido|ruido|audio|efecto de sonido) de (?:la )?lluvia\b|"
+                    r"\brain sounds?\b", "", visual, flags=re.IGNORECASE)
+    if re.search(r"\b(?:sin lluvia|no rain|no llueve|deja de llover|bajo techo|desde el interior|"
+                 r"ya no llueve|par[aó] de llover|escampa|after the rain|despu[eé]s de la lluvia|"
+                 r"rain stops|indoors?|inside|under (?:an? |the )?umbrella|"
+                 r"por la ventana|detr[aá]s del cristal|dentro del?|interior del|entran? al|"
+                 r"lluvia de (?:estrellas|meteoritos|confeti|p[eé]talos|ideas|fuego)|"
+                 r"a cubierto|bajo (?:un |el )?paraguas|tras (?:la |el )?(?:ventana|cristal)|"
+                 r"ropa seca|se seca|entra en|entran en|interior de|otra escena|d[ií]a soleado)\b",
+                 visual, re.IGNORECASE):
+        return ""
+    if inherited or re.search(r"\b(?:lluvia|lluvios[oa]|llueve|lloviendo|aguacero|llovizna|rain|rainy|raining|drizzle)\b", visual, re.IGNORECASE):
+        strength = "Fine drizzle" if re.search(r"llovizna|lluvia (?:ligera|suave)|drizzle", visual, re.IGNORECASE) else "Falling rain"
+        contact = (
+            "Left actor: soaked shoulders, wet hair strands against temples. "
+            "Right actor: saturated collar and sleeves, wet hair, runoff along the jaw. "
+            if pair else "Each exposed subject has damp clumped hair and rain-slick skin. "
+        )
+        return (f"{strength} in moving backlit streaks throughout every shot. Drops splash off shoulders. " + contact
+                + "Dark wet fabric gleams as moving rivulets trace the folds. Maintain saturation. ")
+    return ""
+
+
 def strip_spoken_dialogue_for_visuals(user_prompt: str) -> str:
     """Remove spoken dialogue quotes and narrator cues before visual keyframe/video generation.
 
@@ -180,7 +211,7 @@ def sanitize_visual_video_prompt(
     if not out:
         return out
     if not allow_text:
-        out = _ENGLISH_SPOKEN_QUOTE_RE.sub("looking naturally toward the camera", out)
+        out = _ENGLISH_SPOKEN_QUOTE_RE.sub("maintaining the existing gaze", out)
         out = _QUOTED_DIALOGUE_RE.sub("", out)
         # Also remove single-quoted speech clauses like `: 'Ya estoy aquí...'`
         out = re.sub(r":\s*'[^'\n]{3,}'", "", out)
@@ -189,7 +220,7 @@ def sanitize_visual_video_prompt(
             out = _NEGATED_VISIBLE_TEXT_RE.sub("", out)
     if suppress_lip_flapping:
         out = _WAN_LIP_FLAPPING_RE.sub(
-            "looking steadily toward the camera with a calm composed expression and relaxed closed mouth",
+            "maintaining the existing gaze with a calm composed expression and relaxed closed mouth",
             out,
         )
     out = _FROZEN_DROPLETS_RE.sub(
@@ -199,7 +230,7 @@ def sanitize_visual_video_prompt(
     out = re.sub(r"\s*,\s*,+", ", ", out)
     out = re.sub(r"\s{2,}", " ", out).strip(" ,")
     if suppress_lip_flapping and "closed mouth" not in out.lower() and "lips closed" not in out.lower():
-        out = f"{out.rstrip('.')}, calm relaxed closed mouth, natural breathing and subtle eye blinks."
+        out = f"{out.rstrip('.')}. Calm relaxed closed mouth, natural breathing and subtle eye blinks."
     if (
         not allow_text
         and include_no_text_clause
@@ -1821,11 +1852,24 @@ class PromptTranslator:
         if is_video_keyframe:
             user_instruction += (
                 "\n[System note: this is a clean opening keyframe for video animation. "
+                "Respect the specified location and time of day. For a single explicitly requested "
+                "setting include two extra JSON strings: location_source (exact place phrase copied "
+                "from the request) and location_en (English translation, at most 10 words). "
+                "Leave empty for multiple locations, transitions or unspecified settings. "
                 "NEVER draw subtitles, captions, or on-screen text. If it is raining, show falling rain "
-                "streaks in the air and wet glossy streets/puddles — NEVER paint static water beads or "
+                "streaks, damp clumped hair, wet darkened clothing with reflective folds and wet streets "
+                "— NEVER paint static water beads or "
                 "droplets clinging all over skin, face, or clothes, because they look frozen in video.]"
             )
             if overrides.get("for_talking_character") and not is_full_body:
+                if re.search(r"\b(?:conversa(?:ndo)? con|dialoga con|charla con|ambos conversan)\b", clean_spanish, re.IGNORECASE) and not re.search(
+                    r"\b(?:tel[eé]fono|llamada|radio|fuera de (?:campo|c[aá]mara)|en off)\b", clean_spanish, re.IGNORECASE
+                ):
+                    user_instruction += (
+                        "\n[Establish both conversation partners together. Keep the reference character "
+                        "on the left and the other person on the right, faces distinct in three-quarter "
+                        "view, eyes turned toward each other, both mouths clearly visible.]"
+                    )
                 user_instruction += (
                     "\n[CRITICAL FRAMING FOR ON-CAMERA DIALOGUE: frame the subject in a "
                     "cinematic MEDIUM CLOSE-UP from the chest/shoulders up (35mm-50mm cinema lens, "
@@ -2760,7 +2804,15 @@ class PromptTranslator:
             else (anatomy_plan.reason if is_auto_detailer else "")
         )
 
+        location = ""
+        if is_video_keyframe:
+            source = str(raw_obj.get("location_source") or "").strip()
+            hint = str(raw_obj.get("location_en") or "").strip()
+            if (3 <= len(source) <= 100 and source.casefold() in visual_directions(user_prompt).casefold()
+                    and 1 <= len(hint.split()) <= 10 and re.fullmatch(r"[\w' -]{3,90}", hint)):
+                location = hint
         return PromptPlan(
+            location_hint=location,
             mode=mode,
             profile_id=profile.id,
             image_engine=image_engine,

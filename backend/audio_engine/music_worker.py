@@ -97,6 +97,8 @@ def run_job(job_path: Path, result_path: Path) -> None:
     if wav.ndim == 2 and wav.shape[0] <= 2:
         wav = wav.T
     wav = _apply_fade_and_normalize(wav, sr)
+    if wav.ndim != 2 or wav.shape[1] != 2 or len(wav) < sr or np.max(np.abs(wav)) < 1e-4:
+        raise ValueError("MusicGen devolvió audio vacío, silencioso o sin estéreo")
 
     output_wav.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(output_wav), wav, sr, subtype="PCM_16")

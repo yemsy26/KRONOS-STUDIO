@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -300,6 +301,36 @@ def match_image_color_to_reference(
     return dest
 
 
+def conform_shot(path: Path, start_s: float, end_s: float) -> int:
+    """Cut to cumulative frame boundaries before using the last frame as the next anchor."""
+    meta = probe_video_metadata(path)
+    fps = meta.get("fps")
+    duration = meta.get("duration_ms")
+    if not fps or not duration:
+        raise MediaEngineError("No se pudo verificar la duración de la toma.")
+    wanted = round(end_s * fps) - round(start_s * fps)
+    actual = round(duration * fps / 1000)
+    if wanted < 1 or actual < wanted - 1:
+        raise MediaEngineError(f"Toma incompleta. Se recibieron {actual} de {wanted} cuadros.")
+    if actual == wanted:
+        return duration
+    dest = path.with_name(f"{path.stem}_timed.mp4")
+    try:
+        # One boundary frame may be missing after interpolation. Never freeze a long tail.
+        cmd = [find_ffmpeg_executable(), "-v", "error", "-y", "-i", str(path),
+               "-an", "-vf", "tpad=stop_mode=clone:stop=1", "-frames:v", str(wanted),
+               "-c:v", "libx264", "-preset", "fast", "-crf", "14", "-pix_fmt",
+               "yuv420p", "-movflags", "+faststart", str(dest)]
+        subprocess.run(cmd, check=True, timeout=120, capture_output=True)
+        result = probe_video_metadata(dest).get("duration_ms")
+        if not result or round(result * fps / 1000) != wanted:
+            raise MediaEngineError("Duración de toma incorrecta después del recorte.")
+        dest.replace(path)
+        return result
+    finally:
+        dest.unlink(missing_ok=True)
+
+
 def stitch_video_clips(
     clip_paths: list[Path],
     output_path: Path,
@@ -503,4 +534,51 @@ def apply_cinematic_video_finish(
     except (OSError, subprocess.TimeoutExpired):
         tmp_out.unlink(missing_ok=True)
         return False
+
+
+_STALE_TEMP_PREFIXES: tuple[str, ...] = (
+    "audio_",
+    "director_",
+    "upscale_",
+    "postedit_",
+    "comfy_",
+    "tmp",
+)
+
+
+def cleanup_stale_temp_entries(
+    temp_dir: Path,
+    *,
+    max_age_hours: float = 2.0,
+) -> int:
+    """Safely prune orphaned KRONOS temp directories/files older than `max_age_hours`.
+
+    Skips entries currently locked by running processes without raising.
+    """
+    root = Path(temp_dir)
+    if not root.exists() or not root.is_dir():
+        return 0
+    cutoff = time.time() - max(0.0, float(max_age_hours)) * 3600.0
+    removed = 0
+    for entry in root.iterdir():
+        name = entry.name
+        is_managed = (
+            name.startswith(_STALE_TEMP_PREFIXES)
+            or name.endswith("_voices")
+            or "_cine_" in name
+            or "_mux_" in name
+        )
+        if not is_managed:
+            continue
+        try:
+            if entry.stat().st_mtime > cutoff:
+                continue
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=False)
+            else:
+                entry.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
 

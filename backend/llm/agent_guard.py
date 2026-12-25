@@ -1794,7 +1794,14 @@ def resolve_autonomous_route(
     video_ready = wan14b_available or wan5b_available
     wants_video_by_text = (
         video_ready
-        and any(cue in low for cue in VIDEO_INTENT_CUES)
+        and (
+            any(cue in low for cue in VIDEO_INTENT_CUES)
+            or re.search(r"\b\d+(?:[.,]\d+)?\s*(?:minutos?|mins?|segundos?|segs?|s)\b", low)
+            or (
+                re.search(r"\b(?:reels?|tik\s*tok|youtube shorts?|(?:un|para) shorts?)\b", low)
+                and not re.search(r"\b(?:imagen|foto|miniatura|logo|portada|poster|póster)\b", low)
+            )
+        )
         and not any(cue in low for cue in STATIC_IMAGE_INTENT_CUES)
     )
     if input_is_video:

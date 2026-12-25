@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from backend.config import Settings, get_settings
+from backend.image_engine.video_utils import probe_video_metadata
+from backend.kaggle import run_worker
 
 UPSCALE_WORKER_PATH = Path(__file__).resolve().parent / "upscale_worker.py"
 
@@ -82,15 +84,20 @@ class LocalVideoUpscalerClient:
         max_long_edge: int = 1920,
         preserve_audio: bool = False,
         crf: int = 15,
-        timeout_sec: float = 300.0,
+        rain_level: int = 0,
+        rain_only: bool = False,
+        timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         """Upscale `video_path` 2x (capped at `max_long_edge`) in an isolated GPU subprocess."""
         caps = self.detect_capabilities()
-        if not caps["available"]:
+        if not caps["available"] and not (rain_level and rain_only):
             return {"upscaled": False, "reason": "upscale_model_unavailable"}
         if not video_path.exists() or video_path.stat().st_size < 1024:
             return {"upscaled": False, "reason": "missing_or_empty_video"}
 
+        if timeout_sec is None:
+            meta = await asyncio.to_thread(probe_video_metadata, video_path)
+            timeout_sec = max(300, 90 + (meta.get("duration_ms") or 0) / 1000 * (meta.get("fps") or 32) / 4)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=str(output_path.parent)) as td:
             td_path = Path(td)
@@ -104,7 +111,14 @@ class LocalVideoUpscalerClient:
                 "max_long_edge": int(max_long_edge),
                 "preserve_audio": bool(preserve_audio),
                 "crf": int(crf),
+                "rain_level": rain_level,
+                "rain_only": rain_only,
+                "face_model": str(self.settings.data_path / "identity" / "face_detection_yunet_2023mar.onnx"),
             }
+            if self.settings.kronos_kaggle and not rain_only:
+                for key in ("video_path", "output_path", "model_path", "face_model"):
+                    del payload[key]
+                return await run_worker("upscale", payload, output_path, timeout_sec, video_path)
             job_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
             proc = await asyncio.create_subprocess_exec(

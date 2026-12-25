@@ -58,6 +58,7 @@ class VRAMManager:
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
+        self.comfy_url = lambda: self.settings.comfyui_base_url.rstrip("/")
         self._gpu_lock = asyncio.Lock()
         self._owner: Literal["idle", "llm", "comfyui"] = "idle"
 
@@ -78,6 +79,18 @@ class VRAMManager:
 
     async def get_gpu_telemetry(self) -> GpuTelemetry:
         """Read live NVIDIA GPU VRAM and utilization via nvidia-smi."""
+        if self.settings.kronos_kaggle:
+            try:
+                async with httpx.AsyncClient(timeout=3.0) as client:
+                    response = await client.get(f"{self.comfy_url()}/system_stats")
+                    response.raise_for_status()
+                device = response.json()["devices"][0]
+                total = int(device["vram_total"]) // 2**20
+                free = int(device["vram_free"]) // 2**20
+                return GpuTelemetry(available=True, name=device["name"], vram_total_mb=total,
+                                    vram_used_mb=total-free, vram_free_mb=free)
+            except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
+                return GpuTelemetry(available=False, name="Kaggle sin conexión")
         nvidia_smi = shutil.which("nvidia-smi")
         if not nvidia_smi:
             return GpuTelemetry(available=False)
@@ -161,6 +174,10 @@ class VRAMManager:
 
     async def release_lmstudio(self) -> MemoryReleaseResult:
         """Unload all loaded models in LM Studio via `lms unload --all` and verify cleanup."""
+        if self.settings.kronos_kaggle:
+            snap = await self.get_snapshot()
+            return MemoryReleaseResult(target="lmstudio", released=False, skipped=True,
+                                       duration_ms=0, before=snap, after=snap)
         t0 = time.perf_counter()
         before = await self.get_snapshot()
         warnings: list[str] = []
@@ -300,7 +317,7 @@ class VRAMManager:
         t0 = time.perf_counter()
         before = await self.get_snapshot()
         warnings: list[str] = []
-        url = f"{self.settings.comfyui_base_url.rstrip('/')}/free"
+        url = f"{self.comfy_url()}/free"
 
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
