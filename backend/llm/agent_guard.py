@@ -2080,6 +2080,7 @@ def resolve_autonomous_route(
     quality_preset: str = "fast",
     default_provider: Literal["lmstudio", "ollama"] = "ollama",
     source_scene_prompt: str | None = None,
+    known_entity_names: tuple[str, ...] = (),
 ) -> AutonomousRouteDecision:
     """Autonomously pick modality, LLM/VLM brain, and render engine with zero conflicts."""
     normalized, _ = normalize_user_prompt(user_prompt)
@@ -2095,10 +2096,15 @@ def resolve_autonomous_route(
     series_ready = z_image_available or flux_available or sdxl_available
     wants_hybrid_series = (
         series_ready
-        and not has_input_image
         and not input_is_video
         and not has_mask
-        and detect_series_or_educational_request(normalized).enabled
+        and detect_series_or_educational_request(
+            normalized,
+            has_input_media=has_input_image,
+            input_is_video=input_is_video,
+            has_mask=has_mask,
+            known_entity_names=known_entity_names,
+        ).enabled
     )
     video_ready = wan14b_available or wan5b_available
     wants_video_by_text = (

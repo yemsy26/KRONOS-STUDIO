@@ -82,6 +82,13 @@ export function LiveProgressCard({
         ? KEYFRAME_STAGE_ORDER
         : BASE_STAGE_ORDER),
   ];
+  if (hasSeriesStage && stageState.has("audio_lipsync")) {
+    const visIdx = stageOrder.findIndex((s) => s.id === "series_visuals");
+    stageOrder.splice(visIdx >= 0 ? visIdx + 1 : 3, 0, {
+      id: "audio_lipsync",
+      label: "Presentador Lip-Sync",
+    });
+  }
   if (stageState.has("export")) {
     if (stageState.size === 1) stageOrder.length = 0;
     stageOrder.push({ id: "export", label: "Exportar copias" });

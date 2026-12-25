@@ -1,12 +1,13 @@
 """Audio-First hybrid episode pipeline for social series, educational videos, and tutorials.
 
 Execution order (strictly mutually exclusive VRAM ownership, 5x-10x faster than full Wan 2.2):
-  1. `series_plan`      (LLM/VLM -> unload)        : Multi-topic beat script + visual prompts
-  2. `audio_tts`        (F5-TTS -> exit subprocess): Synthesize Spanish narration first -> exact timings
-  3. `series_visuals`   (Z-Image batch -> free)    : Render all illustrated scenes in 1 warm ComfyUI load
-  4. `series_compose`   (CPU FFmpeg/Pillow, 0 VRAM): Sub-pixel Ken Burns + 0-VRAM graphic cards + xfade
-  5. `audio_music/mix`  (MusicGen opt + FFmpeg)    : Sync narration at exact beat starts + -14 LUFS bed
-  6. `series_subtitles` (CPU faster-whisper + ASS) : Word-by-word dynamic Reels/YouTube karaoke captions
+  1. `series_plan`      (LLM/VLM -> unload)         : Multi-topic beat script + Series Bible lookup
+  2. `audio_tts`        (F5-TTS -> exit subprocess) : Spanish narration first -> exact beat timings
+  3. `series_visuals`   (Z-Image batch -> free)     : All B-roll scenes + presenter portrait (if new)
+  3.5 `audio_lipsync`   (1-pass MuseTalk+GFPGAN)    : Optional talking presenter over cached 4s loop
+  4. `series_compose`   (CPU FFmpeg/Pillow, 0 VRAM) : Full-screen presenter + PiP + Ken Burns + cards + xfade
+  5. `audio_music/mix`  (MusicGen opt + FFmpeg)     : Sync narration at exact beat starts + -14 LUFS bed
+  6. `series_subtitles` (CPU faster-whisper + ASS)  : Word-by-word dynamic Reels/YouTube karaoke captions
 """
 
 from __future__ import annotations
@@ -20,8 +21,15 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from backend.audio_engine import AudioScript, DialogueLine, VoiceCharacter, mix_audio_into_video
+from backend.audio_engine import (
+    AudioScript,
+    DialogueLine,
+    VoiceCharacter,
+    build_speech_track_wav,
+    mix_audio_into_video,
+)
 from backend.audio_engine.tts_client import SynthesizedLine
+from backend.db.series_bible import SeriesEntity, slugify_entity_name
 from backend.image_engine import (
     MediaGenerationCancelledError,
     PipelineProgressEvent,
@@ -36,6 +44,13 @@ from backend.image_engine.motion_engine import (
 from backend.image_engine.motion_graphics import (
     render_graphic_card_clip,
     render_lower_third_png,
+)
+from backend.image_engine.presenter_engine import (
+    PipCorner,
+    compose_pip_overlay,
+    create_presenter_studio_loop,
+    loop_video_to_duration,
+    slice_video_segment,
 )
 from backend.image_engine.video_post_edit import (
     build_word_cues_from_segments,
@@ -72,6 +87,8 @@ async def run_hybrid_series_pipeline(
     preferred_image_engine: ImageEngineId,
     video_engine: VideoEngineId,
     quality_preset: str,
+    input_asset_id: str | None = None,
+    input_image_path: Path | None = None,
     progress_callback: ProgressCallback | None = None,
 ) -> OrchestrationResult:
     """Execute the fast Audio-First hybrid series/tutorial production pipeline end-to-end."""
@@ -84,6 +101,7 @@ async def run_hybrid_series_pipeline(
         chat_id=chat_id,
         role="user",
         content=user_prompt.strip(),
+        input_asset_id=input_asset_id,
     )
     generation = orch.repo.create_generation(
         chat_id=chat_id,
@@ -95,10 +113,12 @@ async def run_hybrid_series_pipeline(
         profile_id="video_wan22",
         engine_name="kronos_hybrid_series",
         checkpoint_name=orch.settings.z_image_turbo_unet,
+        input_asset_id=input_asset_id,
         params={
             "hybrid_series": True,
             "format_kind": series_intent.format_kind,
             "aspect_ratio": series_intent.aspect_ratio,
+            "wants_presenter": series_intent.wants_presenter,
             "auto_route_reason": series_intent.reason,
         },
     )
@@ -181,6 +201,13 @@ async def run_hybrid_series_pipeline(
         comfy_used = False
 
         try:
+            # ── Lookup persistent Series Bible entities before planning ──
+            saved_char, saved_set = orch.series_bible.find_matching_entities(
+                user_prompt,
+                presenter_name_hint=series_intent.presenter_name,
+                set_name_hint=series_intent.set_name,
+            )
+
             # ── Stage 1: Plan multi-topic episode script & visual scenes (LLM -> unload) ──
             orch._check_cancelled(gen_id)
             st_plan = await begin_stage(
@@ -213,6 +240,8 @@ async def run_hybrid_series_pipeline(
                         intent=series_intent,
                         context_length=orch.settings.lmstudio_context_length,
                         translation_bridge=orch.translator.translation_bridge,
+                        saved_character=saved_char,
+                        saved_set=saved_set,
                     )
                     break
                 except LLMError as exc:
@@ -232,40 +261,64 @@ async def run_hybrid_series_pipeline(
                     "series_title": plan.series_title_es,
                     "beats": [b.model_dump() for b in plan.beats],
                     "aspect_ratio": plan.aspect_ratio,
+                    "wants_presenter": plan.wants_presenter,
+                    "presenter_name": plan.presenter_name,
+                    "saved_character_matched": saved_char.slug if saved_char is not None else None,
+                    "saved_set_matched": saved_set.slug if saved_set is not None else None,
                 },
             )
 
-            # ── Stage 2: Audio-First Spanish Narration (F5-TTS -> exact beat durations) ──
+            # ── Stage 2: Audio-First Spanish Narration (cross-chat persistent voice when presenter active) ──
             orch._check_cancelled(gen_id)
+            presenter_slug = (
+                saved_char.slug
+                if saved_char is not None
+                else (slugify_entity_name(plan.presenter_name) if plan.wants_presenter else "")
+            )
+            voice_scope_id = (
+                f"series_{presenter_slug}"
+                if (plan.wants_presenter and presenter_slug)
+                else chat_id
+            )
+            speaker_id = (
+                saved_char.voice_speaker_id
+                if (saved_char is not None and saved_char.voice_speaker_id)
+                else (f"presenter_{presenter_slug}" if (plan.wants_presenter and presenter_slug) else "narrador")
+            )
+
             st_tts = await begin_stage(
                 "audio_tts",
                 f"Grabando narración Audio-First ({len(plan.beats)} bloques con F5-TTS)...",
             )
             voice_desc = (
-                "Warm clear articulate young adult female documentary narrator in neutral Latin American "
-                "Spanish, steady engaging studio pacing, crisp studio microphone clarity."
-                if plan.narrator_gender == "female"
+                saved_char.voice_description
+                if (saved_char is not None and saved_char.voice_description)
                 else (
-                    "Warm resonant articulate adult male documentary narrator in neutral Latin American "
-                    "Spanish, calm authoritative studio pacing, crisp broadcast microphone clarity."
-                    if plan.narrator_gender == "male"
-                    else "Clear engaging modern Spanish educational narrator, warm studio vocal tone, "
-                    "natural articulate pacing, crisp broadcast microphone clarity."
+                    "Warm clear articulate young adult female documentary narrator in neutral Latin American "
+                    "Spanish, steady engaging studio pacing, crisp studio microphone clarity."
+                    if plan.narrator_gender == "female"
+                    else (
+                        "Warm resonant articulate adult male documentary narrator in neutral Latin American "
+                        "Spanish, calm authoritative studio pacing, crisp broadcast microphone clarity."
+                        if plan.narrator_gender == "male"
+                        else "Clear engaging modern Spanish educational narrator, warm studio vocal tone, "
+                        "natural articulate pacing, crisp broadcast microphone clarity."
+                    )
                 )
             )
             narrator_cast = [
                 VoiceCharacter(
-                    speaker_id="narrador",
+                    speaker_id=speaker_id,
                     voice_description=voice_desc,
                     language="Spanish",
                 )
             ]
             tts_lines_spec = [
                 DialogueLine(
-                    speaker_id="narrador",
+                    speaker_id=speaker_id,
                     text=beat.narration_es,
                     start_s=float(idx_b * 5.0),
-                    on_camera=False,
+                    on_camera=bool(plan.wants_presenter),
                 )
                 for idx_b, beat in enumerate(plan.beats)
             ]
@@ -276,7 +329,7 @@ async def run_hybrid_series_pipeline(
                 music_prompt=plan.music_prompt_en,
             )
             voice_refs = orch.voice_bank.resolve_references_for_script(
-                chat_id=chat_id,
+                chat_id=voice_scope_id,
                 script=audio_script,
                 allow_single_fallback=True,
             )
@@ -291,13 +344,11 @@ async def run_hybrid_series_pipeline(
                         voice_references=voice_refs,
                     )
                 except RuntimeError:
-                    # Resilient per-beat synthesis fallback: if one line fails strict ASR self-check,
-                    # synthesize beat-by-beat with simplified phrasing so the episode never aborts.
+                    # Resilient per-beat synthesis fallback: never abort episode if one line hits ASR retry
                     synthesized = []
                     for idx_b, line_spec in enumerate(tts_lines_spec):
                         single_dir = tts_dir / f"beat_{idx_b:02d}"
                         single_dir.mkdir(parents=True, exist_ok=True)
-                        # Simplify punctuation/length slightly on fallback retry
                         retry_text = line_spec.text.replace(",", ".")
                         single_script = AudioScript(
                             foley_prompt=audio_script.foley_prompt,
@@ -306,7 +357,7 @@ async def run_hybrid_series_pipeline(
                                     speaker_id=line_spec.speaker_id,
                                     text=retry_text,
                                     start_s=line_spec.start_s,
-                                    on_camera=False,
+                                    on_camera=bool(plan.wants_presenter),
                                 )
                             ],
                             cast=narrator_cast,
@@ -322,7 +373,7 @@ async def run_hybrid_series_pipeline(
                                 synthesized.append(one[0].model_copy(update={"index": idx_b}))
                                 if not voice_refs and one[0].engine == "qwen3_tts_voicedesign":
                                     prof = orch.voice_bank.register_voice(
-                                        chat_id=chat_id,
+                                        chat_id=voice_scope_id,
                                         speaker_id=one[0].speaker_id,
                                         source_wav=one[0].wav_path,
                                         ref_text=one[0].text,
@@ -333,7 +384,7 @@ async def run_hybrid_series_pipeline(
                                     )
                                     if prof is not None:
                                         voice_refs = orch.voice_bank.resolve_references_for_script(
-                                            chat_id=chat_id,
+                                            chat_id=voice_scope_id,
                                             script=audio_script,
                                             allow_single_fallback=True,
                                         )
@@ -346,7 +397,7 @@ async def run_hybrid_series_pipeline(
                     )
                     if first_qwen is not None:
                         orch.voice_bank.register_voice(
-                            chat_id=chat_id,
+                            chat_id=voice_scope_id,
                             speaker_id=first_qwen.speaker_id,
                             source_wav=first_qwen.wav_path,
                             ref_text=first_qwen.text,
@@ -369,19 +420,40 @@ async def run_hybrid_series_pipeline(
                 pad_s = 0.55 if idx_b == 0 else 0.65
                 beat_durations.append(round(max(2.6, voice_dur + pad_s), 3))
 
+            # Precompute exact xfade windows matching stitch_clips_with_transitions so 1-pass lip-sync
+            # slices align frame-for-frame with the final mixed speech track!
+            planned_xf = min(xfade_s, min(beat_durations) * 0.30) if len(beat_durations) > 1 else 0.0
+            planned_windows: list[tuple[float, float]] = []
+            cur_end = 0.0
+            for idx_b, dur_b in enumerate(beat_durations):
+                if idx_b == 0:
+                    w_start, w_end = 0.0, round(dur_b, 3)
+                else:
+                    w_start = round(max(0.05, cur_end - planned_xf), 3)
+                    w_end = round(w_start + dur_b, 3)
+                planned_windows.append((w_start, w_end))
+                cur_end = w_end
+            planned_total_s = planned_windows[-1][1] if planned_windows else sum(beat_durations)
+
             await end_stage(
                 st_tts,
                 "audio_tts",
-                f"Locución lista ({len(synthesized)}/{len(plan.beats)} bloques · ~{sum(beat_durations):.1f}s totales).",
+                f"Locución lista ({len(synthesized)}/{len(plan.beats)} bloques · ~{planned_total_s:.1f}s totales).",
                 status="completed" if synthesized else "skipped",
-                details={"synthesized_lines": len(synthesized), "beat_durations_s": beat_durations},
+                details={
+                    "synthesized_lines": len(synthesized),
+                    "beat_durations_s": beat_durations,
+                    "voice_scope_id": voice_scope_id,
+                    "voice_reused": bool(voice_refs),
+                },
             )
 
-            # ── Stage 3: Render visual scenes in ONE warm Z-Image-Turbo batch (0 VRAM for cards) ──
+            # ── Stage 3: Render visual scenes + new presenter portrait in ONE warm ComfyUI batch ──
             orch._check_cancelled(gen_id)
             is_portrait = plan.aspect_ratio == "9:16"
             target_w, target_h = (1080, 1920) if is_portrait else (1920, 1080)
             img_w, img_h = (768, 1344) if is_portrait else (1280, 720)
+            pres_w, pres_h = (720, 1280) if is_portrait else (1280, 720)
             fps = 30
 
             # Pick fastest installed T2I engine for scenes (prefer Z-Image-Turbo 6B -> FLUX -> SDXL)
@@ -409,20 +481,83 @@ async def run_hybrid_series_pipeline(
                 scene_cfg = 5.5
                 scene_sampler, scene_sched, scene_shift = "dpmpp_2m_sde", "karras", None
 
+            # Check if presenter portrait already exists (attached photo OR Series Bible character)
+            presenter_portrait_path: Path | None = None
+            presenter_reused = False
+            if plan.wants_presenter:
+                if input_image_path is not None and input_image_path.exists():
+                    presenter_portrait_path = input_image_path
+                elif saved_char is not None:
+                    resolved_ref = orch.series_bible.resolve_path(saved_char.reference_image_path)
+                    if resolved_ref is not None and resolved_ref.exists():
+                        presenter_portrait_path = resolved_ref
+                        presenter_reused = True
+
+            needs_new_presenter_portrait = bool(plan.wants_presenter and presenter_portrait_path is None)
             needs_comfy_beats = [b for b in plan.beats if b.kind in ("illustrated_motion", "hero_video")]
             scene_images: dict[int, Path] = {}
             hero_videos: dict[int, Path] = {}
+            vis_dir = series_tmp / "visuals"
+            vis_dir.mkdir(parents=True, exist_ok=True)
 
+            total_comfy_imgs = len(needs_comfy_beats) + (1 if needs_new_presenter_portrait else 0)
             st_vis = await begin_stage(
                 "series_visuals",
-                f"Generando {len(needs_comfy_beats)} escenarios visuales en lote ({scene_engine})...",
+                (
+                    f"Generando {total_comfy_imgs} visuales en lote ({scene_engine}"
+                    f"{' · incluye retrato de presentador' if needs_new_presenter_portrait else ''})..."
+                    if total_comfy_imgs > 0
+                    else "Reutilizando presentador guardado en Biblia de Serie (0 renders extra)..."
+                ),
             )
-            if needs_comfy_beats:
+            if total_comfy_imgs > 0:
                 await orch.vram.prepare_for_comfyui(enforce_thresholds=True)
                 await orch.image_engine.ensure_running()
                 comfy_used = True
-                vis_dir = series_tmp / "visuals"
-                vis_dir.mkdir(parents=True, exist_ok=True)
+
+                # 3a. Generate master presenter portrait ONCE if not already saved/attached
+                if needs_new_presenter_portrait:
+                    orch._check_cancelled(gen_id)
+                    pres_plan = PromptPlan(
+                        modality="image",
+                        mode="t2i",
+                        profile_id="realism",
+                        image_engine=scene_engine,
+                        checkpoint_name=scene_ckpt,
+                        scene_context=plan.presenter_prompt_en[:240],
+                        positive_prompt=plan.presenter_prompt_en,
+                        negative_prompt=(
+                            "open mouth, speaking, wide open lips, side profile, turned away, "
+                            "microphone covering mouth, hands covering face, sunglasses, text, watermark, "
+                            "blurry, distorted face, extra fingers"
+                        ),
+                        edit_instruction="",
+                        assistant_reply="",
+                        reasoning=f"Retrato maestro presentador: {plan.presenter_name}",
+                        params=GenerationParams(
+                            width=img_w,
+                            height=img_h,
+                            steps=scene_steps,
+                            guidance=scene_cfg,
+                            seed=secrets.randbelow(9_007_199_254_740_990) + 1,
+                            sampler_name=scene_sampler,
+                            scheduler=scene_sched,
+                            denoise=1.0,
+                            use_fast_lora=(scene_engine == "flux_kontext" and scene_steps <= 8),
+                            detailer_mode="off",
+                            shift=scene_shift,
+                        ),
+                        brain_provider=provider,
+                        brain_model=model_id,
+                    )
+                    res_pres = await orch.image_engine.execute(
+                        plan=pres_plan,
+                        generation_id=f"{gen_id[:8]}_presenter",
+                        output_dir=vis_dir,
+                    )
+                    presenter_portrait_path = res_pres.output_path
+
+                # 3b. Generate B-roll scenes in the exact same warm ComfyUI session
                 for beat in needs_comfy_beats:
                     orch._check_cancelled(gen_id)
                     img_plan = PromptPlan(
@@ -434,7 +569,8 @@ async def run_hybrid_series_pipeline(
                         scene_context=beat.visual_prompt_en[:240],
                         positive_prompt=beat.visual_prompt_en,
                         negative_prompt=(
-                            "text, watermark, subtitles, captions, logo, blurry, low quality, "
+                            "text, watermark, subtitles, captions, logo, picture-in-picture, inset box, "
+                            "webcam overlay, split screen, corner portrait, cartoon icon, blurry, low quality, "
                             "deformed hands, extra fingers, distorted face"
                         ),
                         edit_instruction="",
@@ -463,7 +599,7 @@ async def run_hybrid_series_pipeline(
                     )
                     scene_images[beat.index] = res_img.output_path
 
-                    # Optional animated opening hook via Wan 2.2 ONLY when explicitly triggered
+                    # Optional animated opening hook via Wan 2.2 ONLY when explicitly requested
                     if beat.kind == "hero_video" and beat.index == 1:
                         v_assets = orch.settings.detect_local_video_assets()
                         use_14b = bool(v_assets.get("a14b_i2v_available"))
@@ -517,74 +653,277 @@ async def run_hybrid_series_pipeline(
             await end_stage(
                 st_vis,
                 "series_visuals",
-                f"{len(scene_images)} escenarios HD + {len(hero_videos)} gancho animado listos.",
+                (
+                    f"{len(scene_images)} escenarios HD"
+                    f"{' + retrato presentador nuevo' if needs_new_presenter_portrait else (' + presentador reutilizado' if presenter_reused else '')}"
+                    f" listos."
+                ),
                 details={
                     "scene_engine": scene_engine,
-                    "images_rendered": len(scene_images),
+                    "images_rendered": len(scene_images) + (1 if needs_new_presenter_portrait else 0),
+                    "presenter_portrait_generated": needs_new_presenter_portrait,
+                    "presenter_reused": presenter_reused,
                     "hero_hooks": len(hero_videos),
                     "graphic_cards": sum(1 for b in plan.beats if b.kind == "graphic_card"),
                 },
             )
 
-            # ── Stage 4: Compose 1080p Ken Burns + 0-VRAM Graphic Cards + xfade Stitch (CPU) ──
+            # ── Stage 3.5: Persistent Presenter Cached Loop + Single-Pass MuseTalk 1.5 + GFPGAN v1.4 ──
+            presenter_master_mp4: Path | None = None
+            presenter_loop_reused = False
+            presenter_lipsynced = False
+            saved_char_entity: SeriesEntity | None = saved_char
+            saved_set_entity: SeriesEntity | None = saved_set
+
+            if plan.wants_presenter and presenter_portrait_path is not None and presenter_portrait_path.exists():
+                orch._check_cancelled(gen_id)
+                base_loop_path: Path | None = None
+                persist_new_loop: Path | None = None
+
+                # Reuse cached 4s loop directly if orientation matches (0 recomputation!)
+                if saved_char is not None and input_image_path is None:
+                    cached_loop = orch.series_bible.resolve_path(saved_char.presenter_loop_path)
+                    if cached_loop is not None and cached_loop.exists():
+                        loop_meta = await asyncio.to_thread(probe_video_metadata, cached_loop)
+                        lw = int(loop_meta.get("width") or 0)
+                        lh = int(loop_meta.get("height") or 0)
+                        if lw > 0 and lh > 0 and (lh > lw) == is_portrait:
+                            base_loop_path = cached_loop
+                            presenter_loop_reused = True
+
+                if base_loop_path is None:
+                    new_loop = series_tmp / "presenter_base_loop.mp4"
+                    await asyncio.to_thread(
+                        create_presenter_studio_loop,
+                        portrait_path=presenter_portrait_path,
+                        output_path=new_loop,
+                        width=pres_w,
+                        height=pres_h,
+                        duration_s=4.0,
+                        fps=fps,
+                    )
+                    base_loop_path = new_loop
+                    if saved_char is None or not saved_char.presenter_loop_path or input_image_path is not None:
+                        persist_new_loop = new_loop
+
+                # Persist presenter in Series Bible so Episode 2+ reuses portrait + loop + voice automatically!
+                saved_char_entity = orch.series_bible.upsert_entity(
+                    name=plan.presenter_name or "Presentador",
+                    kind="character",
+                    visual_prompt_en=plan.presenter_prompt_en,
+                    source_image_path=(
+                        presenter_portrait_path
+                        if (saved_char is None or not saved_char.reference_image_path or input_image_path is not None)
+                        else None
+                    ),
+                    source_loop_path=persist_new_loop,
+                    voice_speaker_id=speaker_id,
+                    voice_description=voice_desc,
+                    gender=plan.narrator_gender,
+                    chat_id=chat_id,
+                )
+
+                # Extend cached 4s loop to exact full episode duration
+                presenter_silent_master = series_tmp / "presenter_master_silent.mp4"
+                await asyncio.to_thread(
+                    loop_video_to_duration,
+                    loop_video=base_loop_path,
+                    output_path=presenter_silent_master,
+                    duration_s=planned_total_s,
+                    width=pres_w,
+                    height=pres_h,
+                    fps=fps,
+                )
+                presenter_master_mp4 = presenter_silent_master
+
+                # Build ONE speech track aligned to planned_windows and run 1 single MuseTalk+GFPGAN pass!
+                pre_aligned_lines: list[SynthesizedLine] = []
+                for idx_b in range(len(plan.beats)):
+                    ln = synth_by_idx.get(idx_b)
+                    if ln is not None:
+                        v_start = round(planned_windows[idx_b][0] + (0.15 if idx_b == 0 else 0.25), 3)
+                        pre_aligned_lines.append(ln.model_copy(update={"start_s": v_start, "on_camera": True}))
+
+                if pre_aligned_lines and orch.lipsync_client.detect_capabilities().get("available"):
+                    st_ls = await begin_stage(
+                        "audio_lipsync",
+                        f"Sincronizando labios de '{saved_char_entity.name}' en 1 pasada (MuseTalk 1.5 + GFPGAN v1.4)...",
+                    )
+                    try:
+                        speech_wav = series_tmp / "presenter_speech_16k.wav"
+                        sp_res = await asyncio.to_thread(
+                            build_speech_track_wav,
+                            dialogue_lines=pre_aligned_lines,
+                            duration_s=planned_total_s,
+                            output_path=speech_wav,
+                            only_on_camera=False,
+                        )
+                        if sp_res.get("created") and speech_wav.exists():
+                            synced_master = series_tmp / "presenter_synced_master.mp4"
+                            ls_res = await orch.lipsync_client.sync_video(
+                                video_path=presenter_silent_master,
+                                speech_wav_path=speech_wav,
+                                output_path=synced_master,
+                                active_intervals=sp_res.get("active_intervals") or [],
+                                full_frame_upscale=False,
+                            )
+                            if (
+                                ls_res.get("synced")
+                                and synced_master.exists()
+                                and synced_master.stat().st_size > 1024
+                            ):
+                                presenter_master_mp4 = synced_master
+                                presenter_lipsynced = True
+                        await end_stage(
+                            st_ls,
+                            "audio_lipsync",
+                            (
+                                f"Lip-Sync del presentador '{saved_char_entity.name}' listo en 1 pasada "
+                                f"({'bucle reutilizado' if presenter_loop_reused else 'bucle nuevo'})."
+                                if presenter_lipsynced
+                                else "Lip-Sync omitido; usando bucle de estudio del presentador."
+                            ),
+                            status="completed" if presenter_lipsynced else "skipped",
+                            details={
+                                "synced": presenter_lipsynced,
+                                "presenter_slug": saved_char_entity.slug,
+                                "loop_reused": presenter_loop_reused,
+                            },
+                        )
+                    except MediaGenerationCancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - safe degradation to studio loop
+                        await end_stage(
+                            st_ls,
+                            "audio_lipsync",
+                            f"Lip-Sync omitido de forma segura ({exc}); conservando bucle de estudio.",
+                            status="skipped",
+                        )
+
+            # Persist named studio/set if explicitly named in prompt
+            if plan.set_name and saved_set is None:
+                ref_set_img = next(iter(scene_images.values()), presenter_portrait_path)
+                saved_set_entity = orch.series_bible.upsert_entity(
+                    name=plan.set_name,
+                    kind="set",
+                    visual_prompt_en=plan.set_prompt_en or plan.visual_style_en,
+                    source_image_path=ref_set_img,
+                    chat_id=chat_id,
+                )
+
+            # ── Stage 4: Compose 1080p Presenter Full + PiP + Ken Burns + Graphic Cards + xfade ──
             orch._check_cancelled(gen_id)
             st_comp = await begin_stage(
                 "series_compose",
-                f"Montando {len(plan.beats)} planos en {target_w}×{target_h} @ {fps}fps (Ken Burns + tarjetas + xfade)...",
+                (
+                    f"Montando {len(plan.beats)} planos con presentador + PiP en {target_w}×{target_h} @ {fps}fps..."
+                    if presenter_master_mp4 is not None
+                    else f"Montando {len(plan.beats)} planos en {target_w}×{target_h} @ {fps}fps (Ken Burns + tarjetas + xfade)..."
+                ),
             )
             clips_dir = series_tmp / "clips"
             clips_dir.mkdir(parents=True, exist_ok=True)
-            first_backdrop = next(iter(scene_images.values()), None)
+            first_backdrop = next(iter(scene_images.values()), presenter_portrait_path)
             beat_clips: list[Path] = []
             for idx_b, beat in enumerate(plan.beats):
                 orch._check_cancelled(gen_id)
                 dur_b = beat_durations[idx_b]
                 clip_out = clips_dir / f"beat_{beat.index:02d}.mp4"
-                if beat.index in hero_videos:
+
+                # Slice frame-locked presenter segment if this beat shows full-screen OR PiP presenter
+                p_slice: Path | None = None
+                if presenter_master_mp4 is not None and (
+                    beat.kind == "presenter_full" or beat.show_pip_presenter
+                ):
+                    p_slice = clips_dir / f"pres_slice_{beat.index:02d}.mp4"
+                    await asyncio.to_thread(
+                        slice_video_segment,
+                        video_path=presenter_master_mp4,
+                        output_path=p_slice,
+                        start_s=planned_windows[idx_b][0],
+                        duration_s=dur_b,
+                        fps=fps,
+                    )
+
+                if beat.kind == "presenter_full" and p_slice is not None:
                     await asyncio.to_thread(
                         normalize_clip_for_series,
-                        video_path=hero_videos[beat.index],
+                        video_path=p_slice,
                         output_path=clip_out,
                         width=target_w,
                         height=target_h,
                         fps=fps,
                         target_duration_s=dur_b,
                     )
-                elif beat.kind == "graphic_card" or beat.index not in scene_images:
-                    await asyncio.to_thread(
-                        render_graphic_card_clip,
-                        output_path=clip_out,
-                        series_title=plan.series_title_es,
-                        card_title=beat.title_es or f"Paso {beat.index}",
-                        bullets=beat.bullets_es or [beat.narration_es[:68]],
-                        duration_s=dur_b,
-                        width=target_w,
-                        height=target_h,
-                        fps=fps,
-                        backdrop_image=first_backdrop,
-                    )
                 else:
-                    ov_png: Path | None = None
-                    if beat.title_es:
-                        ov_png = await asyncio.to_thread(
-                            render_lower_third_png,
-                            title=beat.title_es,
-                            badge=f"{beat.index:02d} / {len(plan.beats):02d}",
+                    needs_pip = bool(beat.show_pip_presenter and p_slice is not None)
+                    base_target = clips_dir / f"base_{beat.index:02d}.mp4" if needs_pip else clip_out
+
+                    if beat.index in hero_videos:
+                        await asyncio.to_thread(
+                            normalize_clip_for_series,
+                            video_path=hero_videos[beat.index],
+                            output_path=base_target,
                             width=target_w,
                             height=target_h,
-                            output_path=clips_dir / f"ov_{beat.index:02d}.png",
+                            fps=fps,
+                            target_duration_s=dur_b,
                         )
-                    await asyncio.to_thread(
-                        render_ken_burns_clip,
-                        image_path=scene_images[beat.index],
-                        output_path=clip_out,
-                        duration_s=dur_b,
-                        width=target_w,
-                        height=target_h,
-                        fps=fps,
-                        motion=beat.camera_motion,
-                        overlay_png=ov_png,
-                    )
+                    elif beat.kind == "graphic_card" or beat.index not in scene_images:
+                        await asyncio.to_thread(
+                            render_graphic_card_clip,
+                            output_path=base_target,
+                            series_title=plan.series_title_es,
+                            card_title=beat.title_es or f"Paso {beat.index}",
+                            bullets=beat.bullets_es or [beat.narration_es[:68]],
+                            duration_s=dur_b,
+                            width=target_w,
+                            height=target_h,
+                            fps=fps,
+                            backdrop_image=first_backdrop,
+                        )
+                    else:
+                        ov_png: Path | None = None
+                        if beat.title_es:
+                            ov_png = await asyncio.to_thread(
+                                render_lower_third_png,
+                                title=beat.title_es,
+                                badge=f"{beat.index:02d} / {len(plan.beats):02d}",
+                                width=target_w,
+                                height=target_h,
+                                output_path=clips_dir / f"ov_{beat.index:02d}.png",
+                            )
+                        await asyncio.to_thread(
+                            render_ken_burns_clip,
+                            image_path=scene_images[beat.index],
+                            output_path=base_target,
+                            duration_s=dur_b,
+                            width=target_w,
+                            height=target_h,
+                            fps=fps,
+                            motion=beat.camera_motion,
+                            overlay_png=ov_png,
+                        )
+
+                    if needs_pip and p_slice is not None:
+                        # Place PiP cleanly in top-right on landscape graphic cards so bullets stay unobstructed
+                        pip_corner: PipCorner = (
+                            "top_right"
+                            if (beat.kind == "graphic_card" and not is_portrait)
+                            else "bottom_right"
+                        )
+                        pip_ratio = 0.21 if (beat.kind == "graphic_card" and not is_portrait) else 0.27
+                        await asyncio.to_thread(
+                            compose_pip_overlay,
+                            background_video=base_target,
+                            pip_video=p_slice,
+                            output_path=clip_out,
+                            width=target_w,
+                            height=target_h,
+                            corner=pip_corner,
+                            pip_width_ratio=pip_ratio,
+                            fps=fps,
+                        )
                 beat_clips.append(clip_out)
 
             stitched_mp4 = series_tmp / "stitched_silent.mp4"
@@ -745,15 +1084,22 @@ async def run_hybrid_series_pipeline(
                 "series_title": plan.series_title_es,
                 "beat_count": len(plan.beats),
                 "scene_engine": scene_engine,
+                "presenter_mode": plan.wants_presenter,
+                "presenter_name": saved_char_entity.name if saved_char_entity else plan.presenter_name,
+                "presenter_slug": saved_char_entity.slug if saved_char_entity else "",
+                "presenter_reused": presenter_reused,
+                "presenter_loop_reused": presenter_loop_reused,
+                "presenter_lipsynced": presenter_lipsynced,
+                "set_name": saved_set_entity.name if saved_set_entity else "",
                 "audio_has_dialogue": bool(aligned_lines),
                 "audio_has_music": music_path is not None,
                 "audio_dialogue_lines": [
                     {
-                        "speaker_id": "narrador",
+                        "speaker_id": speaker_id,
                         "text": txt,
                         "start_s": st,
                         "end_s": en,
-                        "on_camera": False,
+                        "on_camera": bool(plan.wants_presenter),
                     }
                     for st, en, txt in narration_segments
                 ],
@@ -767,11 +1113,16 @@ async def run_hybrid_series_pipeline(
             if publishing.targets(user_prompt, video=True, size=(final_w, final_h)):
                 await orch._publish(gen_id, user_prompt, output_asset, final_params, progress_callback)
 
+            presenter_note = ""
+            if saved_char_entity is not None:
+                status_tag = "reutilizado de la Biblia de Serie" if presenter_reused else "guardado en la Biblia de Serie"
+                presenter_note = f" Presentador '{saved_char_entity.name}' ({status_tag})."
+
             assistant_msg = orch.repo.add_message(
                 chat_id=chat_id,
                 role="assistant",
                 content=(
-                    f"{plan.assistant_reply_es} "
+                    f"{plan.assistant_reply_es}{presenter_note} "
                     f"({len(plan.beats)} bloques · {final_dur_ms / 1000.0:.1f}s @ {final_fps} fps · {final_w}×{final_h})."
                 ),
             )

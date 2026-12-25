@@ -59,6 +59,11 @@ from backend.core.profiles import (
 from backend.core.series_pipeline import run_hybrid_series_pipeline
 from backend.core.vram_manager import InsufficientMemoryError, VRAMManager
 from backend.db.repository import KronosRepository
+from backend.db.series_bible import (
+    EntityKind,
+    SeriesBibleStore,
+    detect_explicit_save_entity_command,
+)
 from backend.image_engine import publishing
 from backend.image_engine.base import (
     BaseMediaEngine,
@@ -82,6 +87,7 @@ from backend.image_engine.continuity import (
     reuse_character,
 )
 from backend.image_engine.mask_utils import temporary_auto_mask
+from backend.image_engine.presenter_engine import create_presenter_studio_loop
 from backend.image_engine.upscale_client import (
     LocalVideoUpscalerClient,
     should_auto_upscale_video,
@@ -262,9 +268,13 @@ class KronosOrchestrator:
         music_client: LocalMusicClient | None = None,
         upscaler_client: LocalVideoUpscalerClient | None = None,
         voice_bank: ChatVoiceBank | None = None,
+        series_bible: SeriesBibleStore | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.repo = repository
+        self.series_bible: SeriesBibleStore = series_bible or SeriesBibleStore(
+            self.repo.db, self.settings.data_path
+        )
         self.vram = vram_manager or VRAMManager(self.settings)
         self.lmstudio: BaseLLMClient = lmstudio_client or LMStudioClient(self.settings)
         self.ollama: BaseLLMClient = ollama_client or OllamaClient(self.settings)
@@ -1987,6 +1997,123 @@ class KronosOrchestrator:
                 self._active_generation_id = None
                 self._cancel_requested_for.discard(gen_id)
 
+    async def _save_series_entity_from_chat(
+        self,
+        *,
+        chat: dict[str, Any],
+        user_prompt: str,
+        entity_kind: EntityKind,
+        entity_name: str,
+        input_asset: dict[str, Any] | None,
+        source_scene_prompt: str | None,
+    ) -> OrchestrationResult:
+        """Persist an attached or recently generated image as a reusable Series Bible character/set."""
+        chat_id = str(chat["id"])
+        target_asset = (
+            input_asset
+            if (input_asset is not None and input_asset.get("asset_type") == "image")
+            else self.repo.get_latest_chat_output_asset(chat_id, "image")
+        )
+        if target_asset is None:
+            raise ValueError(
+                "Primero genera o adjunta una imagen en este chat para guardarla en la Biblia de Serie."
+            )
+        img_path = self.resolve_asset_path(target_asset)
+        if not img_path.exists():
+            raise FileNotFoundError(f"Imagen de referencia no encontrada en disco: {img_path}")
+
+        started = time.perf_counter()
+        user_msg = self.repo.add_message(
+            chat_id=chat_id,
+            role="user",
+            content=user_prompt.strip(),
+            input_asset_id=target_asset["id"],
+        )
+        visual_prompt = (source_scene_prompt or "").strip()
+        if not visual_prompt:
+            origin = self.repo.get_asset_origin_generation(str(target_asset["id"]))
+            if origin:
+                visual_prompt = str(origin.get("positive_prompt") or "").strip()
+
+        # Precompute reusable 4s breathing/sway loop on CPU (0 VRAM) for saved presenters/characters
+        temp_loop: Path | None = None
+        tmp_dir: Path | None = None
+        try:
+            if entity_kind == "character":
+                w_img = int(target_asset.get("width") or 720)
+                h_img = int(target_asset.get("height") or 1280)
+                loop_w, loop_h = (720, 1280) if h_img >= w_img else (1280, 720)
+                tmp_dir = self.settings.temp_dir / f"bible_{uuid.uuid4().hex[:8]}"
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                temp_loop = tmp_dir / "loop.mp4"
+                await asyncio.to_thread(
+                    create_presenter_studio_loop,
+                    portrait_path=img_path,
+                    output_path=temp_loop,
+                    width=loop_w,
+                    height=loop_h,
+                    duration_s=4.0,
+                    fps=30,
+                )
+
+            entity = self.series_bible.upsert_entity(
+                name=entity_name,
+                kind=entity_kind,
+                visual_prompt_en=visual_prompt,
+                source_image_path=img_path,
+                source_loop_path=temp_loop,
+                chat_id=chat_id,
+            )
+        finally:
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        kind_es = "Escenario" if entity_kind == "set" else "Personaje/Presentador"
+        hint_es = (
+            f"en el escenario {entity.name}"
+            if entity_kind == "set"
+            else f"con {entity.name} o con mi presentador"
+        )
+        assistant_msg = self.repo.add_message(
+            chat_id=chat_id,
+            role="assistant",
+            content=(
+                f"{kind_es} '{entity.name}' guardado en la Biblia de Serie"
+                f"{' (retrato + bucle base listos)' if entity.presenter_loop_path else ''}. "
+                f"Puedes reutilizarlo en cualquier chat escribiendo '{hint_es}'."
+            ),
+        )
+        total_ms = int((time.perf_counter() - started) * 1000)
+        params = {"series_bible_saved": True, "entity": entity.model_dump()}
+        gen = self.repo.create_generation(
+            chat_id=chat_id,
+            user_message_id=user_msg["id"],
+            input_asset_id=target_asset["id"],
+            modality="image",
+            mode="t2i",
+            engine_name="series_bible",
+            checkpoint_name="sqlite",
+            brain_provider=chat["brain_provider"],
+            brain_model=chat["brain_model"] or "",
+            profile_id=chat["profile_id"],
+            params=params,
+        )
+        self.repo.update_generation(
+            gen["id"],
+            status="completed",
+            assistant_message_id=assistant_msg["id"],
+            params=params,
+            total_duration_ms=total_ms,
+            completed=True,
+        )
+        return OrchestrationResult(
+            generation=self.repo.get_generation(gen["id"]),
+            user_message=user_msg,
+            assistant_message=assistant_msg,
+            input_asset=target_asset,
+            total_duration_ms=total_ms,
+        )
+
     async def run_generation(
         self,
         *,
@@ -2087,6 +2214,27 @@ class KronosOrchestrator:
         if not mask_asset_id and publishing.export_only(user_prompt):
             return await self._export_existing(chat, user_prompt, input_asset, progress_callback)
 
+        known_entity_names = tuple(e.name for e in self.series_bible.list_entities())
+        save_entity_cmd = detect_explicit_save_entity_command(user_prompt)
+        if (
+            save_entity_cmd is not None
+            and not mask_asset_id
+            and not input_is_video
+            and not detect_series_or_educational_request(
+                user_prompt,
+                has_input_media=False,
+                known_entity_names=known_entity_names,
+            ).enabled
+        ):
+            return await self._save_series_entity_from_chat(
+                chat=chat,
+                user_prompt=user_prompt,
+                entity_kind=save_entity_cmd[0],
+                entity_name=save_entity_cmd[1],
+                input_asset=input_asset,
+                source_scene_prompt=source_scene_prompt,
+            )
+
         effective_overrides: dict[str, Any] = dict(param_overrides or {})
         auto_route_reason = ""
         fallback_brain_model: str | None = None
@@ -2121,6 +2269,7 @@ class KronosOrchestrator:
                 quality_preset=quality_preset or "fast",
                 default_provider=self.settings.default_brain_provider,
                 source_scene_prompt=source_scene_prompt,
+                known_entity_names=known_entity_names,
             )
             if not route.brain_model and not self.settings.kronos_kaggle:
                 raise ValueError(
@@ -2220,14 +2369,16 @@ class KronosOrchestrator:
         if (
             auto_route
             and is_video
-            and input_asset is None
+            and not input_is_video
             and mask_asset_id is None
             and not self.settings.kronos_kaggle
         ):
             series_intent = detect_series_or_educational_request(
                 user_prompt,
-                has_input_media=False,
+                has_input_media=(input_image_path is not None),
+                input_is_video=False,
                 has_mask=False,
+                known_entity_names=known_entity_names,
             )
             if series_intent.enabled:
                 return await run_hybrid_series_pipeline(
@@ -2241,6 +2392,8 @@ class KronosOrchestrator:
                     preferred_image_engine=image_engine,
                     video_engine=video_engine,
                     quality_preset=quality_preset or "fast",
+                    input_asset_id=input_asset_id,
+                    input_image_path=input_image_path,
                     progress_callback=progress_callback,
                 )
 

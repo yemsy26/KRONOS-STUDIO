@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from backend.db.series_bible import SeriesEntity, slugify_entity_name
 from backend.llm.agent_guard import (
     STATIC_IMAGE_INTENT_CUES,
     looks_like_english_only,
@@ -24,7 +25,7 @@ from backend.llm.prompt_translator import (
 )
 from backend.llm.translation_bridge import LocalTranslationBridge
 
-BeatKind = Literal["illustrated_motion", "graphic_card", "hero_video"]
+BeatKind = Literal["illustrated_motion", "graphic_card", "hero_video", "presenter_full"]
 CameraMotionKind = Literal["zoom_in", "zoom_out", "pan_left", "pan_right", "pan_up", "drift"]
 
 _SERIES_STRONG_CUES: tuple[str, ...] = (
@@ -112,6 +113,147 @@ _HERO_HOOK_CUES: tuple[str, ...] = (
     "hero hook",
 )
 
+_EXPLICIT_HERO_HOOK_CUES: tuple[str, ...] = (
+    "con gancho animado",
+    "con escena animada",
+    "apertura cinematográfica",
+    "apertura cinematografica",
+    "intro animada",
+    "hero hook",
+)
+
+_PRESENTER_CUES: tuple[str, ...] = (
+    "presentador",
+    "presentadora",
+    "profesor",
+    "profesora",
+    "anfitrión",
+    "anfitriona",
+    "anfitrion",
+    "conductor",
+    "conductora",
+    "hablando a cámara",
+    "hablando a camara",
+    "explicando a cámara",
+    "explicando a camara",
+    "en cámara",
+    "en camara",
+    "avatar",
+    "picture in picture",
+    "pip",
+    "recuadro",
+    "en la esquina",
+    "mi presentador",
+    "mi presentadora",
+    "mismo presentador",
+    "misma presentadora",
+    "mismo personaje",
+    "misma personaje",
+    "como presentador",
+    "como presentadora",
+    "este presentador",
+    "esta presentadora",
+)
+
+_NAME_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "en", "sobre", "para", "con", "de", "del", "que", "donde", "cuando",
+        "explicando", "hablando", "enseñando", "ensenando", "mostrando", "haciendo",
+        "usando", "dando", "contando", "presentando", "narrando", "creando",
+        "y", "e", "o", "u", "un", "una", "el", "la", "los", "las", "al", "a",
+        "por", "como", "este", "esta", "ese", "esa", "mi", "su", "tu",
+        "paso", "tutorial", "video", "vídeo", "episodio", "capítulo", "capitulo",
+        "fijo", "fija", "virtual", "digital", "realista", "joven", "adulto",
+        "hombre", "mujer", "chico", "chica", "femenino", "femenina", "masculino",
+        "masculina", "elegante", "carismático", "carismatico", "carismática",
+        "carismatica", "amigable", "profesional", "moderno", "moderna", "guardado",
+        "guardada", "mismo", "misma", "nuevo", "nueva", "tiktok", "youtube", "reels",
+    }
+)
+
+_TITLE_PREFIXES: frozenset[str] = frozenset(
+    {"profesor", "profesora", "doctor", "doctora", "dr", "dr.", "dra", "dra.", "maestro", "maestra"}
+)
+
+_NAMED_PRESENTER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:presentador(?:a)?|anfitri[oó]n(?:a)?|conductor(?:a)?|personaje|avatar)\s+"
+        r"llamad[oa]\s+[\"“«]?([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9.]+(?:\s+[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9.]+){0,2})[\"”»]?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(profesor(?:a)?|doctor(?:a)?|dra\.?|dr\.?|maestr[oa])\s+"
+        r"([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]+(?:\s+[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]+)?)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:presentador(?:a)?|anfitri[oó]n(?:a)?|conductor(?:a)?|avatar)\s+"
+        r"[\"“«]?([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9.]+(?:\s+[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9.]+){0,2})[\"”»]?",
+        re.IGNORECASE,
+    ),
+)
+
+_NAMED_SET_RE = re.compile(
+    r"\b(?:escenario|estudio|set)\s+llamad[oa]\s+"
+    r"[\"“«]?([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]+(?:\s+[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]+){0,2})[\"”»]?",
+    re.IGNORECASE,
+)
+
+
+def _clean_extracted_name(raw_tokens: list[str], *, require_non_title: bool = True) -> str:
+    kept: list[str] = []
+    for tok in raw_tokens:
+        clean = tok.strip(" ,.;:!?\"'“”«»()")
+        if not clean:
+            break
+        low = clean.lower()
+        if low in _NAME_STOP_WORDS:
+            break
+        kept.append(clean)
+        if len(kept) >= 3:
+            break
+    if not kept:
+        return ""
+    if require_non_title and all(t.lower().rstrip(".") in _TITLE_PREFIXES for t in kept):
+        return ""
+    formatted = [
+        (t[0].upper() + t[1:].lower()) if len(t) > 1 else t.upper()
+        for t in kept
+    ]
+    return " ".join(formatted)
+
+
+def extract_named_presenter(user_prompt: str) -> str:
+    """Extract an explicit presenter name (e.g. 'Profesor Kronos', 'Dra. Sofia') from Spanish text."""
+    text = (user_prompt or "").strip()
+    if not text:
+        return ""
+    for idx_p, pat in enumerate(_NAMED_PRESENTER_PATTERNS):
+        m = pat.search(text)
+        if not m:
+            continue
+        if idx_p == 1:
+            # Title + Name pattern (e.g., Profesor Kronos / Dra. Elena)
+            title_tok = m.group(1)
+            rest_toks = m.group(2).split()
+            cleaned_rest = _clean_extracted_name(rest_toks, require_non_title=True)
+            if cleaned_rest:
+                t_fmt = title_tok[0].upper() + title_tok[1:].lower()
+                return f"{t_fmt} {cleaned_rest}"
+            continue
+        cleaned = _clean_extracted_name(m.group(1).split(), require_non_title=True)
+        if cleaned:
+            return cleaned
+    return ""
+
+
+def extract_named_set(user_prompt: str) -> str:
+    """Extract an explicit studio/set name when mentioned with 'escenario/estudio llamado X'."""
+    m = _NAMED_SET_RE.search(user_prompt or "")
+    if not m:
+        return ""
+    return _clean_extracted_name(m.group(1).split(), require_non_title=False)
+
 _VERTICAL_CUES: tuple[str, ...] = (
     "reels",
     "reel",
@@ -153,6 +295,10 @@ class SeriesDirectorIntent(BaseModel):
     target_duration_s: float = 35.0
     beat_count: int = 5
     include_hero_hook: bool = False
+    wants_presenter: bool = False
+    presenter_name: str = ""
+    set_name: str = ""
+    use_attached_image_as_presenter: bool = False
     wants_subtitles: bool = True
     wants_music: bool = True
     reason: str = ""
@@ -168,6 +314,7 @@ class SeriesBeat(BaseModel):
     bullets_es: list[str] = Field(default_factory=list)
     visual_prompt_en: str = ""
     camera_motion: CameraMotionKind = "zoom_in"
+    show_pip_presenter: bool = False
 
 
 class SeriesPlan(BaseModel):
@@ -176,6 +323,11 @@ class SeriesPlan(BaseModel):
     series_title_es: str = Field(min_length=2)
     visual_style_en: str = "clean cinematic 35mm documentary photography, crisp lighting, rich colors"
     narrator_gender: Literal["female", "male", "neutral"] = "neutral"
+    wants_presenter: bool = False
+    presenter_name: str = ""
+    presenter_prompt_en: str = ""
+    set_name: str = ""
+    set_prompt_en: str = ""
     music_prompt_en: str = (
         "subtle modern ambient documentary underscore, soft warm synth pads and light pulse, "
         "no vocals, clean background bed"
@@ -192,11 +344,13 @@ def detect_series_or_educational_request(
     user_prompt: str,
     *,
     has_input_media: bool = False,
+    input_is_video: bool = False,
     has_mask: bool = False,
+    known_entity_names: tuple[str, ...] = (),
 ) -> SeriesDirectorIntent:
     """Detect when a chat prompt should run on the fast Audio-First hybrid series/tutorial engine."""
     raw = (user_prompt or "").strip()
-    if not raw or has_input_media or has_mask:
+    if not raw or input_is_video or has_mask:
         return SeriesDirectorIntent()
 
     # Strip quoted lines so spoken dialogue inside a cinema scene does not falsely trigger tutorial mode
@@ -206,10 +360,50 @@ def detect_series_or_educational_request(
     if any(cue in low for cue in _PURE_CINEMA_OPT_OUT_CUES):
         return SeriesDirectorIntent()
 
-    # Require explicit educational/tutorial/series/multi-topic cue (never hijack pure cinema scenes!)
+    matched_known_entity = next(
+        (
+            name
+            for name in known_entity_names
+            if name and f" {slugify_entity_name(name).replace('_', ' ')} " in f" {slugify_entity_name(low).replace('_', ' ')} "
+        ),
+        "",
+    )
+    wants_presenter = (
+        any(cue in low for cue in _PRESENTER_CUES)
+        or bool(matched_known_entity)
+    )
+    # When an image is attached, ONLY enter hybrid series mode if the prompt explicitly asks for
+    # a presenter/avatar/PiP (so normal image edits & Fase 1 behavior stay 100% untouched).
+    if has_input_media and not wants_presenter:
+        return SeriesDirectorIntent()
+
+    # Require explicit educational/tutorial/series/multi-topic cue (or saved presenter explaining a topic)
     matched_cue = next((cue for cue in _SERIES_STRONG_CUES if cue in low), None)
+    if (
+        not matched_cue
+        and wants_presenter
+        and any(
+            k in low
+            for k in (
+                "capítulo",
+                "capitulo",
+                "habla sobre",
+                "hablando sobre",
+                "video sobre",
+                "vídeo sobre",
+                "reel",
+                "tiktok",
+                "shorts",
+                "youtube",
+            )
+        )
+    ):
+        matched_cue = "presenter_series"
     if not matched_cue:
         return SeriesDirectorIntent()
+
+    presenter_name = matched_known_entity or extract_named_presenter(raw)
+    set_name = extract_named_set(raw)
 
     # Format classification
     if any(k in low for k in ("tutorial", "paso a paso", "guía", "guia", "curso", "cómo funciona", "como funciona")):
@@ -260,8 +454,18 @@ def detect_series_or_educational_request(
 
     wants_no_subs = any(k in low for k in ("sin subtítulos", "sin subtitulos", "no subtítulos", "no subtitulos"))
     wants_no_music = any(k in low for k in ("sin música", "sin musica", "solo voz", "sin banda sonora"))
-    include_hero = any(k in low for k in _HERO_HOOK_CUES) and "sin wan" not in low and "ligero" not in low
+    # In Presenter Mode, Beat 1 is the crisp talking presenter (MuseTalk+GFPGAN); skip heavy Wan 2.2
+    # unless the user explicitly requested an animated opening hook.
+    if wants_presenter:
+        include_hero = any(k in low for k in _EXPLICIT_HERO_HOOK_CUES) and "sin wan" not in low
+    else:
+        include_hero = any(k in low for k in _HERO_HOOK_CUES) and "sin wan" not in low and "ligero" not in low
 
+    presenter_tag = (
+        f" · Presentador '{presenter_name}'"
+        if presenter_name
+        else (" · Presentador fijo + PiP" if wants_presenter else "")
+    )
     return SeriesDirectorIntent(
         enabled=True,
         format_kind=fmt,
@@ -269,10 +473,14 @@ def detect_series_or_educational_request(
         target_duration_s=round(target_s, 1),
         beat_count=beat_count,
         include_hero_hook=include_hero,
+        wants_presenter=wants_presenter,
+        presenter_name=presenter_name,
+        set_name=set_name,
+        use_attached_image_as_presenter=bool(has_input_media and wants_presenter),
         wants_subtitles=not wants_no_subs,
         wants_music=not wants_no_music,
         reason=(
-            f"Auto Híbrido ({fmt} · {beat_count} bloques · {aspect} · Audio-First bajo consumo)"
+            f"Auto Híbrido ({fmt} · {beat_count} bloques · {aspect}{presenter_tag} · Audio-First)"
         ),
     )
 
@@ -326,11 +534,24 @@ async def plan_series_episode(
     intent: SeriesDirectorIntent,
     context_length: int | None = None,
     translation_bridge: LocalTranslationBridge | None = None,
+    saved_character: SeriesEntity | None = None,
+    saved_set: SeriesEntity | None = None,
 ) -> SeriesPlan:
     """Use the local LLM to plan a cohesive Audio-First multi-topic episode blueprint."""
     n = max(3, min(12, int(intent.beat_count)))
     words_per_beat = max(9, min(16, round((intent.target_duration_s / max(n, 1)) * 2.1)))
-    narrator_gender = _detect_narrator_gender(user_prompt)
+    narrator_gender = (
+        saved_character.gender
+        if (saved_character is not None and saved_character.gender != "neutral")
+        else _detect_narrator_gender(user_prompt)
+    )
+    wants_presenter = bool(intent.wants_presenter or saved_character is not None)
+    effective_presenter_name = (
+        (saved_character.name if saved_character is not None else "")
+        or intent.presenter_name
+        or ("Presentador" if wants_presenter else "")
+    )
+    effective_set_name = (saved_set.name if saved_set is not None else "") or intent.set_name
 
     card_guidance = (
         "Use `kind: \"graphic_card\"` for 1-2 structured beats (such as a clean title/overview card "
@@ -343,10 +564,31 @@ async def plan_series_episode(
             "`kind: \"graphic_card\"` if a chapter title or takeaway summary fits naturally."
         )
     )
+    presenter_guidance = (
+        f"PRESENTER MODE ACTIVE (Host: '{effective_presenter_name}'): "
+        "Set Beat 1 `kind` to `\"presenter_full\"` (engaging host hook directly to camera) and "
+        f"Beat {n} `kind` to `\"presenter_full\"` (host closing wrap-up). For middle beats (2..{n - 1}), "
+        "set `show_pip_presenter: true` so the talking host stays visible in a Picture-in-Picture bubble "
+        "while B-roll (`illustrated_motion`) or step cards (`graphic_card`) fill the main frame. "
+        "Also populate `presenter_prompt_en` describing a crisp front-facing chest-up studio portrait "
+        "of the host looking straight into the lens with a relaxed closed mouth and warm lighting, "
+        "and `set_prompt_en` describing the clean studio background."
+        if wants_presenter
+        else ""
+    )
+    if saved_character is not None and saved_character.visual_prompt_en:
+        presenter_guidance += f" SAVED HOST APPEARANCE TO KEEP: {saved_character.visual_prompt_en}."
+    if saved_set is not None and saved_set.visual_prompt_en:
+        presenter_guidance += f" SAVED STUDIO/SET TO KEEP: {saved_set.visual_prompt_en}."
+
     hero_guidance = (
         "Set Beat 1 `kind` to `\"hero_video\"` for an eye-catching animated opening hook."
         if intent.include_hero_hook
-        else "Do NOT use `hero_video` — use ONLY `illustrated_motion` and `graphic_card` for ultra-fast low-VRAM rendering."
+        else (
+            "Do NOT use `hero_video` — use `presenter_full`, `illustrated_motion`, and `graphic_card`."
+            if wants_presenter
+            else "Do NOT use `hero_video` — use ONLY `illustrated_motion` and `graphic_card` for ultra-fast low-VRAM rendering."
+        )
     )
 
     system_prompt = (
@@ -354,6 +596,7 @@ async def plan_series_episode(
         f"Plan a cohesive {n}-beat {intent.format_kind} video episode (~{int(intent.target_duration_s)}s, "
         f"aspect {intent.aspect_ratio}) matching EVERY topic, step, or scenario the user asked for.\n"
         f"{card_guidance}\n"
+        f"{presenter_guidance}\n"
         f"{hero_guidance}\n\n"
         "STRICT RULES:\n"
         f"1. Create EXACTLY {n} ordered beats (index 1..{n}) flowing naturally from Hook -> Main Topics/Scenes -> Closing.\n"
@@ -361,20 +604,23 @@ async def plan_series_episode(
         "1-2 short clear sentences using ONLY commas and periods — NO em-dashes, NO brackets, NO markdown).\n"
         "3. `title_es` MUST be a punchy short SPANISH header (2-5 words, max 38 chars) for that beat.\n"
         "4. For `graphic_card` beats, `bullets_es` MUST contain 2-4 crisp SPANISH points (max 44 chars each); "
-        "for `illustrated_motion` beats, `bullets_es` can be empty `[]`.\n"
+        "for `illustrated_motion` / `presenter_full` beats, `bullets_es` can be empty `[]`.\n"
         "5. `visual_prompt_en` MUST be 30-60 words of vivid, concrete 100% ENGLISH visual photography/cinematography "
-        "describing the exact scene, environment, subject, lighting, and camera framing for that beat — "
-        "NEVER include on-screen text, captions, watermarks, or Spanish words in `visual_prompt_en`.\n"
+        "describing ONLY the pure subject, environment, lighting, and camera framing for that beat — "
+        "NEVER include on-screen text, captions, watermarks, Spanish words, or ANY picture-in-picture, "
+        "corner bubble, inset host, webcam overlay, or cartoon professor (the real presenter PiP is composited separately).\n"
         "6. Keep a unified `visual_style_en` palette/look across all beats while changing scenarios cleanly as topics progress.\n"
         "7. `music_prompt_en` MUST be a concise English instrumental underscore prompt (no vocals).\n"
         "8. Output ONLY ONE valid JSON object with NO markdown fences and NO extra commentary.\n\n"
         "REQUIRED JSON SCHEMA:\n"
         '{"series_title_es":"<short Spanish title>","visual_style_en":"<unified English look & lighting>",'
+        '"presenter_prompt_en":"<front-facing chest-up studio portrait in English if presenter mode, else empty>",'
+        '"set_prompt_en":"<studio/set backdrop in English if presenter mode, else empty>",'
         '"music_prompt_en":"<English instrumental background music description>",'
         '"assistant_reply_es":"<1 concise Spanish sentence summarizing the planned episode>",'
         '"reasoning_es":"<1 short Spanish sentence explaining structure & pacing>",'
-        '"beats":[{"index":1,"kind":"illustrated_motion|graphic_card|hero_video",'
-        '"title_es":"<short Spanish header>","narration_es":"<natural Spanish voiceover>",'
+        '"beats":[{"index":1,"kind":"presenter_full|illustrated_motion|graphic_card|hero_video",'
+        '"show_pip_presenter":false,"title_es":"<short Spanish header>","narration_es":"<natural Spanish voiceover>",'
         '"bullets_es":["<optional bullet>"],"visual_prompt_en":"<concrete English visual scene>",'
         '"camera_motion":"zoom_in|zoom_out|pan_left|pan_right|pan_up|drift"}]}'
     )
@@ -413,6 +659,8 @@ async def plan_series_episode(
     beats_out: list[SeriesBeat] = []
     style_en = "clean cinematic 35mm documentary photography, crisp lighting, rich natural colors, shallow depth of field"
     series_title = "Episodio KRONOS"
+    presenter_prompt_en = saved_character.visual_prompt_en if saved_character is not None else ""
+    set_prompt_en = saved_set.visual_prompt_en if saved_set is not None else ""
     music_en = (
         "modern warm ambient documentary underscore, soft analog synth pads and subtle rhythmic pulse, "
         "instrumental only, no vocals"
@@ -425,6 +673,14 @@ async def plan_series_episode(
         style_cand = str(raw_obj.get("visual_style_en") or "").strip()
         if style_cand and validate_english_visual_prompt(style_cand) is None:
             style_en = style_cand[:260]
+        if not presenter_prompt_en:
+            pres_cand = str(raw_obj.get("presenter_prompt_en") or "").strip()
+            if pres_cand and validate_english_visual_prompt(pres_cand) is None:
+                presenter_prompt_en = pres_cand[:320]
+        if not set_prompt_en:
+            set_cand = str(raw_obj.get("set_prompt_en") or "").strip()
+            if set_cand and validate_english_visual_prompt(set_cand) is None:
+                set_prompt_en = set_cand[:240]
         mus_cand = str(raw_obj.get("music_prompt_en") or "").strip()
         if mus_cand and validate_english_visual_prompt(mus_cand) is None:
             music_en = mus_cand[:240]
@@ -440,7 +696,9 @@ async def plan_series_episode(
                 if len(narration) < 4:
                     continue
                 kind_raw = str(item.get("kind") or "illustrated_motion").strip().lower()
-                if kind_raw not in ("illustrated_motion", "graphic_card", "hero_video"):
+                if kind_raw not in ("illustrated_motion", "graphic_card", "hero_video", "presenter_full"):
+                    kind_raw = "illustrated_motion"
+                if kind_raw == "presenter_full" and not wants_presenter:
                     kind_raw = "illustrated_motion"
                 if kind_raw == "hero_video" and (not intent.include_hero_hook or idx_b > 1):
                     kind_raw = "illustrated_motion"
@@ -459,6 +717,17 @@ async def plan_series_episode(
                     bullets = [_trim_word_boundary(p, 52) for p in parts[:3]] or [title]
 
                 vis_en = str(item.get("visual_prompt_en") or "").strip()
+                if kind_raw == "illustrated_motion" and vis_en:
+                    # Strip any leaked PiP/corner-host/inset descriptions so B-roll stays 100% clean full-bleed photography
+                    vis_en = re.sub(
+                        r",?\s*\b(?:with\s+(?:a\s+)?)?(?:picture[- ]in[- ]picture|pip\b|inset\s+(?:box|portrait|host|presenter|video)|"
+                        r"webcam\s+overlay|corner\s+(?:bubble|portrait|inset|host)|"
+                        r"(?:presenter|host|professor|avatar)\s+in\s+(?:the\s+)?(?:bottom|top|right|left|corner)[^.,;]*|"
+                        r"cartoon\s+(?:professor|host|presenter)[^.,;]*)",
+                        "",
+                        vis_en,
+                        flags=re.IGNORECASE,
+                    ).strip(" ,.")
                 if not vis_en or validate_english_visual_prompt(vis_en) is not None:
                     if translation_bridge is not None and translation_bridge.detect_capabilities().get("available"):
                         tr_vis, _ = await translation_bridge.es_to_en(f"{title}. {narration}")
@@ -477,6 +746,7 @@ async def plan_series_episode(
                         bullets_es=bullets,
                         visual_prompt_en=vis_en,
                         camera_motion=cam_raw,  # type: ignore[arg-type]
+                        show_pip_presenter=bool(item.get("show_pip_presenter")) and wants_presenter,
                     )
                 )
 
@@ -540,14 +810,58 @@ async def plan_series_episode(
             "ajustados al milisegundo con consumo mínimo de VRAM."
         )
 
-    # Guarantee beat indices are strictly 1..K
+    # Guarantee beat indices are strictly 1..K and enforce crisp Presenter Full + PiP structure
     for idx_i, b in enumerate(beats_out, start=1):
         b.index = idx_i
+
+    if wants_presenter and beats_out:
+        if beats_out[0].kind != "hero_video":
+            beats_out[0].kind = "presenter_full"
+            beats_out[0].show_pip_presenter = False
+        if len(beats_out) >= 3:
+            beats_out[-1].kind = "presenter_full"
+            beats_out[-1].show_pip_presenter = False
+        for mid in beats_out[1:-1]:
+            if mid.kind != "presenter_full":
+                mid.show_pip_presenter = True
+            else:
+                mid.show_pip_presenter = False
+
+        # Anchor a MuseTalk+GFPGAN-ready frontal closed-mouth studio portrait prompt
+        set_bg = set_prompt_en or "modern warm architectural studio backdrop with soft bookshelf and subtle depth of field"
+        host_gender_phrase = (
+            "charismatic young adult woman host wearing smart modern studio attire"
+            if narrator_gender == "female"
+            else (
+                "charismatic adult man host wearing smart modern studio attire"
+                if narrator_gender == "male"
+                else "charismatic modern educational host wearing clean smart studio attire"
+            )
+        )
+        base_host = presenter_prompt_en or f"{host_gender_phrase} in {set_bg}"
+        if "closed mouth" not in base_host.lower():
+            lead = (
+                base_host.rstrip(".")
+                if re.match(r"^(?:front[- ]facing|chest[- ]up|head[- ]and[- ]shoulders|studio\s+portrait|portrait\s+of)\b", base_host.strip(), re.IGNORECASE)
+                else f"Front-facing chest-up studio portrait of {base_host.rstrip('.')}"
+            )
+            base_host = (
+                f"{lead}, "
+                "looking directly into the camera lens, centered face, calm friendly expression "
+                "with relaxed closed mouth, clear unobstructed chin and lips, soft even frontal "
+                f"studio key light, {set_bg}, photorealistic 50mm broadcast portrait, clean frame with no text."
+            )
+        presenter_prompt_en = base_host
 
     return SeriesPlan(
         series_title_es=series_title,
         visual_style_en=style_en,
         narrator_gender=narrator_gender,
+        wants_presenter=wants_presenter,
+        presenter_name=effective_presenter_name,
+        presenter_prompt_en=presenter_prompt_en,
+        set_name=effective_set_name,
+        set_prompt_en=set_prompt_en,
         music_prompt_en=music_en,
         wants_music=intent.wants_music,
         wants_subtitles=intent.wants_subtitles,

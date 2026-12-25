@@ -13,7 +13,7 @@ from fastapi import Depends, Request
 from backend.config import Settings, get_settings
 from backend.core.orchestrator import KronosOrchestrator, OrchestrationResult
 from backend.core.vram_manager import VRAMManager
-from backend.db import Database, KronosRepository
+from backend.db import Database, KronosRepository, SeriesBibleStore
 from backend.image_engine import (
     BaseMediaEngine,
     ComfyUIClient,
@@ -181,6 +181,7 @@ class AppContainer:
         self.db = db or Database(self.settings.db_path)
         self.db.initialize()
         self.repo = repo or KronosRepository(self.db)
+        self.series_bible = SeriesBibleStore(self.db, self.settings.data_path)
         self.vram = vram or VRAMManager(self.settings)
         self.export_chat_id: str | None = None
         self.lmstudio: BaseLLMClient = lmstudio or LMStudioClient(self.settings)
@@ -198,6 +199,7 @@ class AppContainer:
             ollama_client=self.ollama,
             prompt_translator=self.translator,
             image_engine=self.image_engine,
+            series_bible=self.series_bible,
         )
         self.jobs = JobStreamManager(self.orchestrator)
 

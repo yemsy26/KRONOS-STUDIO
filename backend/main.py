@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend import __version__
-from backend.api import AppContainer, chats_router, generate_router, system_router
+from backend.api import AppContainer, chats_router, generate_router, series_router, system_router
 from backend.config import PROJECT_ROOT
 
 
@@ -50,6 +50,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     app.include_router(system_router)
     app.include_router(chats_router)
     app.include_router(generate_router)
+    app.include_router(series_router)
 
     dist_dir = PROJECT_ROOT / "frontend" / "dist"
     assets_dir = dist_dir / "assets"

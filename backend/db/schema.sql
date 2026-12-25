@@ -98,3 +98,22 @@ CREATE INDEX IF NOT EXISTS idx_generations_assistant_msg
 
 CREATE INDEX IF NOT EXISTS idx_stages_generation
     ON generation_stages (generation_id, id);
+
+CREATE TABLE IF NOT EXISTS series_entities (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    slug TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK (kind IN ('character', 'set')),
+    visual_prompt_en TEXT NOT NULL DEFAULT '',
+    reference_image_path TEXT NOT NULL DEFAULT '',
+    presenter_loop_path TEXT NOT NULL DEFAULT '',
+    voice_speaker_id TEXT NOT NULL DEFAULT '',
+    voice_description TEXT NOT NULL DEFAULT '',
+    gender TEXT NOT NULL DEFAULT 'neutral',
+    chat_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_series_entities_kind
+    ON series_entities (kind, updated_at DESC);
