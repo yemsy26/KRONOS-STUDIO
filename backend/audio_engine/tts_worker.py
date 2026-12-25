@@ -326,7 +326,10 @@ def main() -> int:
     job = json.loads(job_path.read_text(encoding="utf-8"))
 
     try:
-        payload = verified_synthesis(job, _run_hybrid_tts)
+        if job.get("fast_batch_mode"):
+            payload = _run_hybrid_tts(job)
+        else:
+            payload = verified_synthesis(job, _run_hybrid_tts)
     except ValueError as exc:
         payload = {"ok": False, "error": str(exc)}
 

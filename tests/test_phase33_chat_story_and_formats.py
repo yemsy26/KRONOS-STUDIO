@@ -40,7 +40,9 @@ from backend.llm.base import (
 from backend.llm.chat_story_director import (
     ChatCharacterSpec,
     ChatMessageItem,
+    _normalize_characters,
     detect_chat_story_request,
+    generate_unique_studio_cast,
     strip_emojis_for_tts,
 )
 
@@ -72,13 +74,41 @@ def test_chat_story_detection_and_creative_format_routing() -> None:
     assert i_auto.target_duration_s == 300
 
     i_yt = detect_chat_story_request(
-        "Historia de risa estilo chat de WhatsApp pantalla completa para YouTube de 12 minutos"
+        "Historia de risa estilo chat de WhatsApp pantalla completa para YouTube de 14 minutos"
     )
     assert i_yt.enabled is True
     assert i_yt.genre == "comedy"
     assert i_yt.aspect_ratio == "16:9"
     assert i_yt.layout_mode == "full_chat"
-    assert i_yt.target_duration_s == 720
+    assert i_yt.target_duration_s == 840
+
+    # New-cast directive detected cleanly
+    i_new = detect_chat_story_request("Historia de WhatsApp con personajes nuevos de 10 minutos")
+    assert i_new.wants_new_cast is True
+    assert i_new.target_duration_s == 600
+
+    # Unique per-install cast generator: zero third-party names & distinct avatars
+    cast_a = generate_unique_studio_cast(count=3)
+    cast_b = generate_unique_studio_cast(count=3)
+    assert len(cast_a) == 3
+    assert {c.name.lower() for c in cast_a}.isdisjoint({"mike", "caja", "flora"})
+    assert len({c.avatar_prompt_en for c in cast_a}) == 3
+    # Across 6 fresh casts, names vary across installations
+    distinct_casts = {tuple(c.name for c in generate_unique_studio_cast(count=3)) for _ in range(6)}
+    assert len(distinct_casts) >= 2
+    assert len(cast_b) == 3
+
+    # Duplicate or placeholder ('...') LLM avatar prompts get automatically replaced with distinct archetypes
+    norm_chars = _normalize_characters(
+        [
+            {"name": "Tobi", "side": "left", "gender": "male", "avatar_prompt_en": "..."},
+            {"name": "Nala", "side": "left", "gender": "female", "avatar_prompt_en": "funny expressive profile photo"},
+            {"name": "Rocco", "side": "right", "gender": "male", "avatar_prompt_en": "funny expressive profile photo"},
+        ]
+    )
+    assert len(norm_chars) == 3
+    assert all("..." not in c.avatar_prompt_en and len(c.avatar_prompt_en) > 35 for c in norm_chars)
+    assert len({c.avatar_prompt_en for c in norm_chars}) == 3
 
     # Explicit format override works even without mentioning "WhatsApp"
     i_forced = detect_chat_story_request(
@@ -331,6 +361,7 @@ class _SpyChatTTS(LocalTTSClient):
     def __init__(self, settings: Settings) -> None:
         super().__init__(settings)
         self.received_refs: list[dict[str, dict[str, str]]] = []
+        self.fast_modes: list[bool] = []
 
     def detect_capabilities(self) -> dict[str, Any]:
         return {"available": True, "engine": "f5_tts_spanish"}
@@ -342,12 +373,14 @@ class _SpyChatTTS(LocalTTSClient):
         output_dir: Path,
         voice_references: dict[str, dict[str, str]] | None = None,
         timeout_sec: float = 60.0,
+        fast_batch_mode: bool = False,
     ) -> list[SynthesizedLine]:
         self.received_refs.append(dict(voice_references or {}))
+        self.fast_modes.append(bool(fast_batch_mode))
         output_dir.mkdir(parents=True, exist_ok=True)
         out: list[SynthesizedLine] = []
         for idx, ln in enumerate(script.dialogue_lines):
-            wav_p = _write_test_wav(output_dir / f"msg_{idx:02d}.wav", duration_s=1.0)
+            wav_p = _write_test_wav(output_dir / f"msg_{idx:02d}.wav", duration_s=1.2)
             out.append(
                 SynthesizedLine(
                     index=idx,
@@ -356,7 +389,7 @@ class _SpyChatTTS(LocalTTSClient):
                     start_s=ln.start_s,
                     on_camera=False,
                     wav_path=wav_p,
-                    duration_s=1.0,
+                    duration_s=1.2,
                     sample_rate=24000,
                     engine="f5_tts_spanish_clone" if ln.speaker_id in (voice_references or {}) else "qwen3_tts_voicedesign",
                 )
@@ -447,9 +480,27 @@ async def test_chat_story_end_to_end_reuses_bible_voices_avatars_and_multi_act(t
     assert params["message_count"] >= 7
     # Caja's avatar was reused from Biblia -> only Mike & Flora needed new avatars (2 calls, not 3)
     assert len(media.calls) == 2
-    # Mike's exact Biblia voice WAV was passed to TTS
+    # Mike's exact Biblia voice WAV was passed to TTS with fast_batch_mode=True
+    assert tts.fast_modes and all(tts.fast_modes)
     assert tts.received_refs[0]["chat_mike"]["ref_text"] == v_mike.ref_text
     assert Path(tts.received_refs[0]["chat_mike"]["ref_wav"]).name == f"{v_mike.slug}.wav"
+    # New character voices (Caja, Flora) were automatically persisted into Biblia -> Voces for Episode 2+!
+    saved_voice_slugs = {v.slug for v in orch.series_bible.list_voices()}
+    assert {"mike", "caja", "flora"}.issubset(saved_voice_slugs)
     # Output MP4 exists on disk and is valid
     out_mp4 = orch.resolve_asset_path(res.output_asset)
     assert out_mp4.exists() and out_mp4.stat().st_size > 10000
+
+    # Episode 2: user passes ONLY a new story idea (no character names) -> recurring cast + avatars + voices reused!
+    media.calls.clear()
+    res2 = await orch.run_generation(
+        chat_id=chat["id"],
+        user_prompt="Haz otra historia de suspenso sobre una puerta oculta en el sótano sin música",
+        auto_route=True,
+        creative_format="chat_story",
+    )
+    assert res2.generation["status"] == "completed"
+    p2 = res2.generation["params"]
+    assert p2["recurring_cast_reused"] is True
+    assert len(media.calls) == 0  # ALL 3 avatars reused from Biblia!
+    assert set(p2["reused_voices"].keys()) >= {"Caja", "Mike", "Flora"}

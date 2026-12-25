@@ -565,7 +565,7 @@ export function Composer({
                   </div>
                   {creativeFormat === "chat_story" && (
                     <span className="hidden rounded-full border border-emerald-500/25 bg-emerald-500/[0.08] px-2 py-0.5 text-[10px] text-emerald-300 sm:inline">
-                      0 VRAM · 1–12 min · Voces de Biblia
+                      0 VRAM · 1–16 min · Elenco Biblia
                     </span>
                   )}
                 </div>
@@ -1039,7 +1039,7 @@ export function Composer({
                 : attachedAsset
                   ? "Describe qué corregir, editar, transformar o animar en esta imagen... (Enter para ejecutar)"
                   : autoMode && creativeFormat === "chat_story"
-                    ? "Ej: Historia de terror en grupo de WhatsApp entre Mike, Caja y Flora de 2 minutos... (Enter para generar)"
+                    ? "Ej: Historia de terror en grupo de WhatsApp de 10 minutos sobre una puerta oculta en la casa... (Enter para generar)"
                     : autoMode && creativeFormat === "series_tutorial"
                       ? "Ej: Explica cómo funciona un tema con presentador 3D y portada... (Enter para generar)"
                       : autoMode

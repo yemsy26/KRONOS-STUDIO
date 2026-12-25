@@ -85,6 +85,7 @@ class LocalTTSClient:
         output_dir: Path,
         voice_references: dict[str, dict[str, str]] | None = None,
         timeout_sec: float | None = None,
+        fast_batch_mode: bool = False,
     ) -> list[SynthesizedLine]:
         """Synthesize all dialogue lines in `script` into WAV files inside `output_dir`."""
         if not script.dialogue_lines:
@@ -124,6 +125,7 @@ class LocalTTSClient:
                 "f5_spanish_vocab": str(self.f5_spanish_vocab),
                 "f5_vocos_dir": str(self.f5_vocos_dir),
                 "voice_references": voice_references or {},
+                "fast_batch_mode": bool(fast_batch_mode),
                 "cast": [c.model_dump() for c in script.cast],
                 "lines": lines_payload,
             }

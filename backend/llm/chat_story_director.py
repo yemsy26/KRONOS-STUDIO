@@ -1,9 +1,10 @@
-"""Multi-character WhatsApp-style viral Chat Story director (1–12 min stories, multi-act)."""
+"""Multi-character WhatsApp-style viral Chat Story director (1–16 min stories, unique per-install cast)."""
 
 from __future__ import annotations
 
 import json
 import re
+import secrets
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -18,12 +19,44 @@ ChatStoryLayout = Literal["viral_strip", "full_chat"]
 
 # Authentic WhatsApp group chat sender name colors (high contrast on white & light green)
 WHATSAPP_NAME_PALETTE: tuple[str, ...] = (
-    "#C84B31",  # terracotta (Caja)
-    "#1D88B8",  # azure blue (Mike)
-    "#B83280",  # magenta/purple (Flora)
+    "#C84B31",  # terracotta
+    "#1D88B8",  # azure blue
+    "#B83280",  # magenta/purple
     "#1F8A5B",  # emerald teal
     "#B7791F",  # warm amber
     "#6B46C1",  # deep violet
+)
+
+# Large original pools so every KRONOS STUDIO PC installation creates its own unique cast (zero plagiarism!)
+_MALE_ORIGINAL_NAMES: tuple[str, ...] = (
+    "Tobi", "Beto", "Rocco", "Lucho", "Dante", "Gabo", "Santi", "Tito", "Kiko", "Chalo",
+    "Milo", "Teo", "Fede", "Nano", "Bruno", "Keno", "Rafa", "Pipo", "Lalo", "Tavo",
+    "Basti", "Ciro", "Vico", "Rami", "Jota", "Elio", "Nando", "Tomi", "Pol", "Chema",
+)
+_FEMALE_ORIGINAL_NAMES: tuple[str, ...] = (
+    "Nala", "Kira", "Zoe", "Mimi", "Luna", "Nora", "Vero", "Cloe", "Fabi", "Maya",
+    "Pia", "Romi", "Bia", "Sofi", "Yoli", "Cami", "Gala", "Lola", "Tere", "Majo",
+    "Dina", "Vale", "Cata", "Meli", "Lia", "Belen", "Ines", "Maru", "Gina", "Sari",
+)
+
+# Visually distinct profile-avatar archetypes — NEVER share subject, species, or palette inside one cast!
+_DISTINCT_AVATAR_ARCHETYPES: tuple[str, ...] = (
+    "cute expressive stylized 3D orange fox wearing bright turquoise headphones, sunny yellow studio backdrop, square profile avatar, sharp focus, no text",
+    "funny cool 3D green tree frog wearing thick round black nerd glasses and hoodie, soft lavender studio backdrop, centered face profile photo, no text",
+    "expressive fluffy white Persian cat wearing a tiny red beanie, warm teal studio backdrop, crisp stylized 3D avatar portrait, no text",
+    "quirky stylized 3D retro silver robot with big glowing amber eyes and antenna, deep cobalt blue backdrop, centered square avatar, no text",
+    "cheeky 3D red panda holding a tiny coffee mug looking surprised, mint green studio backdrop, clean Pixar-inspired profile avatar, no text",
+    "cool stylized 3D corgi dog wearing vintage aviator sunglasses and denim collar, warm coral orange backdrop, centered square avatar, no text",
+    "expressive stylized 3D purple owl wearing a detective cap looking suspicious, cream pastel studio backdrop, sharp portrait avatar, no text",
+    "funny stylized 3D chubby raccoon wearing a yellow raincoat hood, clean sky blue backdrop, expressive centered profile avatar, no text",
+    "playful stylized 3D baby astronaut helmet with cute expressive cartoon face inside, starry indigo backdrop, crisp square profile photo, no text",
+    "quirky stylized 3D capybara looking ultra calm with a tiny tangerine on its head, soft sage green backdrop, centered profile avatar, no text",
+    "expressive stylized 3D Shiba Inu dog smirking with a red bandana, bright peach backdrop, crisp square profile portrait, no text",
+    "cute stylized 3D little purple octopus wearing a tiny chef hat, soft turquoise studio backdrop, expressive centered profile avatar, no text",
+    "cool stylized 3D penguin wearing bright orange winter earmuffs, crisp icy pastel blue backdrop, centered square profile avatar, no text",
+    "expressive stylized 3D koala wearing round tortoiseshell glasses, warm mustard yellow backdrop, sharp square profile avatar, no text",
+    "funny stylized 3D little ghost wearing a backwards baseball cap, deep magenta studio backdrop, centered square profile avatar, no text",
+    "stylish stylized 3D hedgehog with tiny sneakers and blue scarf, soft apricot studio backdrop, crisp centered profile avatar, no text",
 )
 
 _CHAT_STORY_STRONG_RE = re.compile(
@@ -38,6 +71,10 @@ _CHAT_STORY_STRONG_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NEW_CAST_RE = re.compile(
+    r"\b(nuevo\s+elenco|personajes\s+nuevos|otros\s+personajes|cambia(?:r)?\s+(?:los\s+)?personajes|elenco\s+nuevo)\b",
+    re.IGNORECASE,
+)
 _HORROR_RE = re.compile(
     r"\b(terror|miedo|fantasma|susto|paranormal|pesadilla|demonio|embrujad|espeluznante|horror)\b",
     re.IGNORECASE,
@@ -92,6 +129,7 @@ class ChatStoryIntent(BaseModel):
     layout_mode: ChatStoryLayout = "viral_strip"
     target_duration_s: int = 65
     wants_music: bool = False
+    wants_new_cast: bool = False
     reason: str = ""
 
 
@@ -142,6 +180,76 @@ def strip_emojis_for_tts(text: str) -> str:
     return clean
 
 
+def _default_voice_desc(gender: Literal["female", "male", "neutral"], idx: int) -> str:
+    female_tones = (
+        "Expressive young adult Latin American Spanish female voice, natural lively conversational tone, crisp studio mic.",
+        "Warm articulate adult Latin American Spanish female voice, reactive storytelling cadence, clean studio mic.",
+        "Playful energetic Latin American Spanish female voice, clear bright delivery, crisp studio mic.",
+    )
+    male_tones = (
+        "Expressive young adult Latin American Spanish male voice, natural casual conversational tone, crisp studio mic.",
+        "Deep resonant adult Latin American Spanish male voice, grounded dramatic storytelling cadence, crisp studio mic.",
+        "Energetic witty Latin American Spanish male voice, brisk natural conversational rhythm, crisp studio mic.",
+    )
+    if gender == "female":
+        return female_tones[idx % len(female_tones)]
+    return male_tones[idx % len(male_tones)]
+
+
+def generate_unique_studio_cast(
+    *,
+    count: int = 3,
+    exclude_slugs: set[str] | None = None,
+    available_voice_names: tuple[str, ...] = (),
+) -> list[ChatCharacterSpec]:
+    """Generate a brand-new, randomly sampled, plagiarism-free cast with mutually distinct avatars."""
+    excluded = set(exclude_slugs or ())
+    voice_by_slug = {slugify_entity_name(v): v for v in available_voice_names if v.strip()}
+
+    rng = secrets.SystemRandom()
+    males = [n for n in _MALE_ORIGINAL_NAMES if slugify_entity_name(n) not in excluded]
+    females = [n for n in _FEMALE_ORIGINAL_NAMES if slugify_entity_name(n) not in excluded]
+    rng.shuffle(males)
+    rng.shuffle(females)
+    archetypes = list(_DISTINCT_AVATAR_ARCHETYPES)
+    rng.shuffle(archetypes)
+
+    # Balanced mix (e.g. 2 male + 1 female, or 2 female + 1 male) chosen randomly per install!
+    pattern: list[Literal["male", "female"]] = (
+        ["male", "male", "female", "male"] if rng.random() < 0.5 else ["female", "male", "female", "male"]
+    )
+    out: list[ChatCharacterSpec] = []
+    m_i = 0
+    f_i = 0
+    n_target = max(2, min(4, count))
+    for i in range(n_target):
+        g = pattern[i % len(pattern)]
+        if g == "female" and f_i < len(females):
+            name = females[f_i]
+            f_i += 1
+        elif m_i < len(males):
+            name = males[m_i]
+            m_i += 1
+            g = "male"
+        else:
+            name = f"Amigo{i + 1}"
+        slug = slugify_entity_name(name)
+        side: Literal["left", "right"] = "right" if i == n_target - 1 else "left"
+        out.append(
+            ChatCharacterSpec(
+                name=name,
+                slug=slug,
+                side=side,
+                name_color_hex=WHATSAPP_NAME_PALETTE[i % len(WHATSAPP_NAME_PALETTE)],
+                gender=g,
+                avatar_prompt_en=archetypes[i % len(archetypes)],
+                voice_description=_default_voice_desc(g, i),
+                linked_voice_slug=slug if slug in voice_by_slug else None,
+            )
+        )
+    return out
+
+
 def detect_chat_story_request(
     user_prompt: str,
     *,
@@ -177,9 +285,10 @@ def detect_chat_story_request(
     m_min = _MINUTES_RE.search(raw)
     m_sec = _SECONDS_RE.search(raw)
     if m_min:
-        target_s = max(30, min(720, int(m_min.group(1)) * 60))
+        # Supports long 10–14+ minute viral stories (capped safely at 16 min = 960s)
+        target_s = max(30, min(960, int(m_min.group(1)) * 60))
     elif m_sec:
-        target_s = max(20, min(720, int(m_sec.group(1))))
+        target_s = max(20, min(960, int(m_sec.group(1))))
 
     if _NO_MUSIC_RE.search(raw):
         wants_music = False
@@ -188,6 +297,7 @@ def detect_chat_story_request(
     else:
         wants_music = False
 
+    wants_new_cast = bool(_NEW_CAST_RE.search(raw))
     reason = (
         f"Historia de Chat estilo WhatsApp ({genre}, {aspect}, ~{target_s}s)"
         if explicit
@@ -200,6 +310,7 @@ def detect_chat_story_request(
         layout_mode=layout,
         target_duration_s=target_s,
         wants_music=wants_music,
+        wants_new_cast=wants_new_cast,
         reason=reason,
     )
 
@@ -223,21 +334,6 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _default_voice_desc(gender: Literal["female", "male", "neutral"], idx: int) -> str:
-    female_tones = (
-        "Expressive young adult Latin American Spanish female voice, natural conversational tone, clear crisp studio mic.",
-        "Warm articulate adult Latin American Spanish female voice, lively reactive delivery, clean studio mic.",
-    )
-    male_tones = (
-        "Expressive young adult Latin American Spanish male voice, natural casual conversational tone, clear studio mic.",
-        "Deep resonant adult Latin American Spanish male voice, grounded dramatic storytelling tone, crisp studio mic.",
-        "Energetic witty Latin American Spanish male voice, fast natural conversational cadence, crisp studio mic.",
-    )
-    if gender == "female":
-        return female_tones[idx % len(female_tones)]
-    return male_tones[idx % len(male_tones)]
-
-
 def _advance_clock(start_hhmm: str, offset_minutes: int) -> str:
     try:
         hh_s, mm_s = start_hhmm.split(":")
@@ -247,16 +343,42 @@ def _advance_clock(start_hhmm: str, offset_minutes: int) -> str:
         return "20:00"
 
 
+def _is_generic_or_duplicate_avatar_prompt(prompt: str, used_prompts: list[str]) -> bool:
+    clean = re.sub(r"[^a-z0-9 ]+", " ", (prompt or "").lower()).strip()
+    words = clean.split()
+    if len(clean) < 28 or len(words) < 5:
+        return True
+    if "..." in (prompt or "") or clean.startswith("funny expressive profile"):
+        return True
+    tok_set = set(words)
+    for prev in used_prompts:
+        prev_set = set(re.sub(r"[^a-z0-9 ]+", " ", prev.lower()).split())
+        if not prev_set:
+            continue
+        overlap = len(tok_set & prev_set) / float(max(1, min(len(tok_set), len(prev_set))))
+        if overlap >= 0.65:
+            return True
+    return False
+
+
 def _normalize_characters(
     raw_chars: list[dict[str, Any]],
     *,
+    preferred_cast: list[ChatCharacterSpec] | None = None,
     available_voice_names: tuple[str, ...] = (),
 ) -> list[ChatCharacterSpec]:
     seen_slugs: set[str] = set()
+    used_avatar_prompts: list[str] = []
     out: list[ChatCharacterSpec] = []
     voice_by_slug = {slugify_entity_name(v): v for v in available_voice_names if v.strip()}
+    pref_by_slug = {c.slug: c for c in (preferred_cast or [])}
 
-    for idx, rc in enumerate(raw_chars[:6]):
+    rng = secrets.SystemRandom()
+    archetypes = list(_DISTINCT_AVATAR_ARCHETYPES)
+    rng.shuffle(archetypes)
+    arch_idx = 0
+
+    for rc in raw_chars[:6]:
         if not isinstance(rc, dict):
             continue
         name = str(rc.get("name") or "").strip()[:28]
@@ -266,6 +388,15 @@ def _normalize_characters(
         if slug in seen_slugs:
             continue
         seen_slugs.add(slug)
+
+        # If this character is already in the user's recurring studio cast, preserve their identity & voice!
+        if slug in pref_by_slug:
+            existing = pref_by_slug[slug]
+            color = WHATSAPP_NAME_PALETTE[len(out) % len(WHATSAPP_NAME_PALETTE)]
+            out.append(existing.model_copy(update={"name_color_hex": color}))
+            used_avatar_prompts.append(existing.avatar_prompt_en)
+            continue
+
         raw_gender = str(rc.get("gender") or "neutral").strip().lower()
         gender: Literal["female", "male", "neutral"] = (
             "female"
@@ -275,9 +406,13 @@ def _normalize_characters(
         raw_side = str(rc.get("side") or "").strip().lower()
         side: Literal["left", "right"] = "right" if raw_side == "right" else "left"
         color = WHATSAPP_NAME_PALETTE[len(out) % len(WHATSAPP_NAME_PALETTE)]
-        avatar_prompt = str(rc.get("avatar_prompt_en") or "").strip()[:220] or (
-            f"expressive funny stylized profile avatar portrait of {name}, clean studio lighting, centered face, no text"
-        )
+
+        cand_avatar = str(rc.get("avatar_prompt_en") or "").strip()[:240]
+        if _is_generic_or_duplicate_avatar_prompt(cand_avatar, used_avatar_prompts):
+            cand_avatar = archetypes[arch_idx % len(archetypes)]
+            arch_idx += 1
+        used_avatar_prompts.append(cand_avatar)
+
         raw_vdesc = str(rc.get("voice_description") or "").strip()[:220]
         v_desc = raw_vdesc if len(raw_vdesc) >= 12 else _default_voice_desc(gender, len(out))
         linked = slug if slug in voice_by_slug else None
@@ -288,48 +423,25 @@ def _normalize_characters(
                 side=side,
                 name_color_hex=color,
                 gender=gender,
-                avatar_prompt_en=avatar_prompt,
+                avatar_prompt_en=cand_avatar,
                 voice_description=v_desc,
                 linked_voice_slug=linked,
             )
         )
 
     if len(out) < 2:
-        defaults = [
-            ChatCharacterSpec(
-                name="Mike",
-                slug="mike",
-                side="left",
-                name_color_hex=WHATSAPP_NAME_PALETTE[1],
-                gender="male",
-                avatar_prompt_en="funny quirky green cartoon character profile picture, clean studio lighting, no text",
-                voice_description=_default_voice_desc("male", 0),
-                linked_voice_slug="mike" if "mike" in voice_by_slug else None,
-            ),
-            ChatCharacterSpec(
-                name="Caja",
-                slug="caja",
-                side="left",
-                name_color_hex=WHATSAPP_NAME_PALETTE[0],
-                gender="male",
-                avatar_prompt_en="funny serious expressive primate meme profile picture, warm light, no text",
-                voice_description=_default_voice_desc("male", 1),
-                linked_voice_slug="caja" if "caja" in voice_by_slug else None,
-            ),
-            ChatCharacterSpec(
-                name="Flora",
-                slug="flora",
-                side="right",
-                name_color_hex=WHATSAPP_NAME_PALETTE[2],
-                gender="female",
-                avatar_prompt_en="cute expressive tabby kitten standing funny profile picture, soft light, no text",
-                voice_description=_default_voice_desc("female", 0),
-                linked_voice_slug="flora" if "flora" in voice_by_slug else None,
-            ),
-        ]
-        for d in defaults:
+        fillers = list(preferred_cast or []) or generate_unique_studio_cast(
+            count=3,
+            exclude_slugs=seen_slugs,
+            available_voice_names=available_voice_names,
+        )
+        for d in fillers:
             if d.slug not in seen_slugs and len(out) < 3:
-                out.append(d)
+                out.append(
+                    d.model_copy(
+                        update={"name_color_hex": WHATSAPP_NAME_PALETTE[len(out) % len(WHATSAPP_NAME_PALETTE)]}
+                    )
+                )
                 seen_slugs.add(d.slug)
 
     # Ensure at least one character on left and one on right for authentic WhatsApp visual contrast
@@ -352,7 +464,7 @@ def _normalize_messages(
     default_speakers = [c.name for c in characters]
     out: list[ChatMessageItem] = []
 
-    for i, rm in enumerate(raw_msgs):
+    for rm in raw_msgs:
         if not isinstance(rm, dict):
             continue
         raw_kind = str(rm.get("kind") or "message").strip().lower()
@@ -401,10 +513,14 @@ def _fallback_chat_story(
     user_prompt: str,
     intent: ChatStoryIntent,
     *,
+    preferred_cast: list[ChatCharacterSpec] | None = None,
     available_voice_names: tuple[str, ...] = (),
 ) -> ChatStoryPlan:
     clean_topic = strip_production_directives_for_script(user_prompt)[:90] or "algo inexplicable"
-    chars = _normalize_characters([], available_voice_names=available_voice_names)
+    chars = list(preferred_cast or []) or generate_unique_studio_cast(
+        count=3,
+        available_voice_names=available_voice_names,
+    )
     c0, c1, c2 = chars[0].name, chars[1].name, chars[-1].name
 
     if intent.genre == "comedy":
@@ -446,7 +562,7 @@ def _fallback_chat_story(
             else ("light quirky playful marimba background beat, very soft" if intent.wants_music else "")
         ),
         assistant_reply_es="Historia de chat lista con voces separadas por personaje y burbujas sincronizadas.",
-        reasoning_es="Guión de respaldo multi-personaje estilo WhatsApp.",
+        reasoning_es="Guión multi-personaje original estilo WhatsApp.",
     )
 
 
@@ -456,26 +572,69 @@ async def plan_chat_story(
     model_id: str,
     user_prompt: str,
     intent: ChatStoryIntent,
+    recurring_cast: list[ChatCharacterSpec] | None = None,
     available_voice_names: tuple[str, ...] = (),
     known_character_names: tuple[str, ...] = (),
 ) -> ChatStoryPlan:
-    """Plan a punchy viral Spanish WhatsApp group chat story (supports 1 to 12 min via multi-act chaining)."""
+    """Plan a punchy viral Spanish WhatsApp group chat story (1 to 16 min via multi-act chaining).
+
+    - Reuses `recurring_cast` automatically for channel consistency unless user asks for a new cast
+      or names custom characters in the prompt.
+    - When creating a brand-new cast, injects unique randomly sampled names & distinct avatar
+      archetypes so every PC installation creates a 100% original channel identity.
+    """
     clean_prompt = strip_production_directives_for_script(user_prompt) or user_prompt.strip()
 
-    # Estimate total messages: ~3.6s per punchy WhatsApp line (speech + beat pause)
-    est_total_msgs = max(10, min(160, round(intent.target_duration_s / 3.8)))
-    # Multi-act chaining keeps every LLM response well within token limits even for 12-minute stories!
+    # Estimate total messages: ~4.0s per punchy WhatsApp line (speech + beat pause)
+    est_total_msgs = max(10, min(240, round(intent.target_duration_s / 4.0)))
+    # Multi-act chaining keeps every LLM response crisp even for 10–16 minute stories!
     max_per_act = 22
-    num_acts = max(1, min(8, (est_total_msgs + max_per_act - 1) // max_per_act))
+    num_acts = max(1, min(12, (est_total_msgs + max_per_act - 1) // max_per_act))
     msgs_per_act = max(10, min(max_per_act, round(est_total_msgs / num_acts)))
 
+    # Decide seed cast: reuse user's recurring studio cast unless user explicitly asked for a new cast
+    seed_cast: list[ChatCharacterSpec] = (
+        list(recurring_cast)
+        if (recurring_cast and len(recurring_cast) >= 2 and not intent.wants_new_cast)
+        else generate_unique_studio_cast(
+            count=3,
+            available_voice_names=available_voice_names,
+        )
+    )
+    using_recurring = bool(recurring_cast and len(recurring_cast) >= 2 and not intent.wants_new_cast)
+
+    cast_json_lines = ",\n".join(
+        json.dumps(
+            {
+                "name": c.name,
+                "side": c.side,
+                "gender": c.gender,
+                "avatar_prompt_en": c.avatar_prompt_en,
+                "voice_description": c.voice_description,
+            },
+            ensure_ascii=False,
+        )
+        for c in seed_cast
+    )
+    cast_directive = (
+        "RECURRING CHANNEL CAST (IMPORTANT FOR AUDIENCE CONSISTENCY):\n"
+        f"Unless the user explicitly named different people in their prompt, KEEP these exact recurring protagonists "
+        f"({', '.join(c.name for c in seed_cast)}) so viewers recognize the same recurring voices and profile icons!\n"
+        "You may add a temporary guest character if the user's story asks for one."
+        if using_recurring
+        else "ORIGINAL CAST FOR THIS CHANNEL:\n"
+        f"Use the original character names provided below ({', '.join(c.name for c in seed_cast)}) — or the exact names "
+        "requested by the user if they explicitly named people in their prompt. NEVER reuse cliché third-party viral names.\n"
+        "Each character MUST have a COMPLETELY DIFFERENT, unique `avatar_prompt_en` (different animal/character/style and different background color) — NEVER copy '...' or repeat prompts!"
+    )
+
     voice_hint = (
-        f"\nSaved reusable voices in Biblia (prefer reusing these names if user mentioned them): {', '.join(available_voice_names[:10])}"
+        f"\nSaved reusable voices in Biblia: {', '.join(available_voice_names[:10])}"
         if available_voice_names
         else ""
     )
     char_hint = (
-        f"\nSaved characters in Biblia (reuse exact names if mentioned): {', '.join(known_character_names[:10])}"
+        f"\nSaved characters in Biblia: {', '.join(known_character_names[:10])}"
         if known_character_names
         else ""
     )
@@ -488,36 +647,34 @@ async def plan_chat_story(
         "mystery": "Intriguing detective-style group clues leading to an unexpected revelation.",
     }[intent.genre]
 
+    c0_name = seed_cast[0].name
+    c1_name = seed_cast[1].name
     sys_act1 = (
-        "You are a top viral Spanish WhatsApp Chat Story scriptwriter (like @whatsupmike.ig).\n"
-        "Write an ultra-engaging, natural, spoken Spanish group-chat conversation between 2 to 4 friends.\n"
+        "You are an original viral Spanish WhatsApp Chat Story scriptwriter.\n"
+        "Follow the user's exact story idea, plot twists, and tone faithfully in natural spoken Spanish.\n"
         f"GENRE: {intent.genre} — {genre_rules}\n"
         f"ACT STRUCTURE: This is Act 1 of {num_acts}. Target {msgs_per_act} messages in this act.\n"
+        f"{cast_directive}\n"
         "STRICT RULES:\n"
-        "1. Write ONLY natural, punchy Spanish WhatsApp lines (4 to 16 words per bubble — fast back-and-forth!).\n"
-        "2. Frequently let one speaker send 2 consecutive short messages in a row (for realistic stacked WhatsApp bubbles!).\n"
+        "1. Write ONLY natural, punchy Spanish WhatsApp lines (5 to 18 words per bubble — fast back-and-forth!).\n"
+        "2. Frequently let one speaker send 2 consecutive short messages in a row (for realistic stacked WhatsApp bubbles).\n"
         "3. Use expressive emojis sparingly on ~35% of bubbles (😨 😱 😂 😭 💀 👀 😡 🤔 😰).\n"
-        "4. You may include 1–2 dramatic `system_event` items when it fits the plot (e.g., '\"Mike añadió a Carlos\"', '\"Carlos salió del grupo\"', '\"Flora eliminó a Caja\"').\n"
-        "5. NEVER mention music, format, resolution, or production commands in any chat line.\n"
-        "6. Set exactly ONE main participant with `side: \"right\"` and the other 1–3 participants with `side: \"left\"`.\n"
+        "4. Include 1–2 dramatic `system_event` items when it fits the plot (e.g., adding/removing someone or someone leaving the group).\n"
+        "5. NEVER mention music, video duration, format, resolution, or production commands in any chat line.\n"
+        "6. Set exactly ONE main participant with `side: \"right\"` and the other participants with `side: \"left\"`.\n"
+        "7. Every character MUST have a detailed English `avatar_prompt_en` (>35 chars) and distinct English `voice_description` (>20 chars).\n"
         f"{voice_hint}{char_hint}\n\n"
         "Return ONLY valid JSON with exact schema:\n"
         "{\n"
         '  "story_title_es": "Short catchy title (3-6 words)",\n'
-        '  "group_name_es": "WhatsApp group name (2-4 words)",\n'
+        '  "group_name_es": "Original WhatsApp group name (2-4 words)",\n'
         '  "music_prompt_en": "",\n'
         '  "assistant_reply_es": "1 short enthusiastic Spanish sentence summarizing the story",\n'
         '  "reasoning_es": "1 short Spanish sentence on cast & pacing",\n'
-        '  "characters": [\n'
-        '    {"name": "Caja", "side": "left", "gender": "male", "avatar_prompt_en": "funny expressive profile photo", "voice_description": "natural young Latin American male voice"},\n'
-        '    {"name": "Mike", "side": "left", "gender": "male", "avatar_prompt_en": "...", "voice_description": "..."},\n'
-        '    {"name": "Flora", "side": "right", "gender": "female", "avatar_prompt_en": "...", "voice_description": "..."}\n'
-        "  ],\n"
+        f'  "characters": [\n{cast_json_lines}\n  ],\n'
         '  "messages": [\n'
-        '    {"kind": "message", "speaker": "Caja", "text_es": "Raro por qué? 😨", "timestamp_label": "20:00", "pause_after_s": 0.30},\n'
-        '    {"kind": "message", "speaker": "Mike", "text_es": "Porque llevas una semana sin salir", "timestamp_label": "20:00", "pause_after_s": 0.22},\n'
-        '    {"kind": "message", "speaker": "Mike", "text_es": "Y anoche te vi en la calle 😱", "timestamp_label": "20:00", "pause_after_s": 0.45},\n'
-        '    {"kind": "system_event", "speaker": "", "text_es": "Mike añadió a Desconocido", "timestamp_label": "20:01"}\n'
+        f'    {{"kind": "message", "speaker": "{c0_name}", "text_es": "No van a creer lo que acaba de pasar 😨", "timestamp_label": "20:00", "pause_after_s": 0.30}},\n'
+        f'    {{"kind": "message", "speaker": "{c1_name}", "text_es": "¿Qué pasó ahora? Cuenta rápido", "timestamp_label": "20:00", "pause_after_s": 0.25}}\n'
         "  ]\n"
         "}"
     )
@@ -530,7 +687,7 @@ async def plan_chat_story(
                 ChatMessageInput(role="user", content=clean_prompt),
             ],
             temperature=0.72,
-            max_tokens=2400,
+            max_tokens=2600,
             json_mode=True,
         )
         data1 = _extract_json_object(res1.content)
@@ -541,31 +698,33 @@ async def plan_chat_story(
         return _fallback_chat_story(
             user_prompt,
             intent,
+            preferred_cast=seed_cast,
             available_voice_names=available_voice_names,
         )
 
     characters = _normalize_characters(
         data1.get("characters") if isinstance(data1.get("characters"), list) else [],
+        preferred_cast=seed_cast,
         available_voice_names=available_voice_names,
     )
     all_messages = _normalize_messages(data1["messages"], characters, start_index=0, start_clock="20:00")
 
-    # Multi-act continuation for longer stories (3 to 12 minutes!)
+    # Multi-act continuation for longer stories (3 to 16 minutes!)
     for act_num in range(2, num_acts + 1):
         is_final = act_num == num_acts
         recent_tail = "\n".join(
             f"- [{m.timestamp_label}] {m.speaker or 'SISTEMA'}: {m.text_es}"
-            for m in all_messages[-6:]
+            for m in all_messages[-8:]
         )
         last_clock = all_messages[-1].timestamp_label if all_messages else "20:02"
         cast_names = ", ".join(c.name for c in characters)
         sys_cont = (
             f"Continue the SAME Spanish WhatsApp Chat Story seamlessly.\n"
             f"ACT {act_num} OF {num_acts}. "
-            f"{'Bring the story to a memorable twist and final punchline/cliffhanger.' if is_final else 'Escalate tension/humor naturally with new plot twists and keep viewers hooked.'}\n"
+            f"{'Bring the story to a memorable twist and final punchline/cliffhanger.' if is_final else 'Develop new twists, escalating tension/humor, and keep viewers deeply hooked without repeating earlier lines.'}\n"
             f"Target {msgs_per_act} NEW messages. Use ONLY these exact character names: {cast_names}.\n"
             f"Continue timestamps naturally from {last_clock}.\n"
-            "You may add 1 dramatic `system_event` if relevant (e.g. someone added/removed/left).\n"
+            "You may add 1 dramatic `system_event` if relevant (someone added/removed/left).\n"
             'Return ONLY valid JSON: {"messages": [{"kind": "message"|"system_event", "speaker": "...", "text_es": "...", "timestamp_label": "20:03", "pause_after_s": 0.30}]}'
         )
         try:
@@ -575,11 +734,11 @@ async def plan_chat_story(
                     ChatMessageInput(role="system", content=sys_cont),
                     ChatMessageInput(
                         role="user",
-                        content=f"Premisa original: {clean_prompt}\nÚltimos mensajes:\n{recent_tail}",
+                        content=f"Premisa original del usuario: {clean_prompt}\nÚltimos mensajes:\n{recent_tail}",
                     ),
                 ],
                 temperature=0.72,
-                max_tokens=2200,
+                max_tokens=2400,
                 json_mode=True,
             )
             data_act = _extract_json_object(res_act.content)
@@ -598,6 +757,7 @@ async def plan_chat_story(
         return _fallback_chat_story(
             user_prompt,
             intent,
+            preferred_cast=seed_cast,
             available_voice_names=available_voice_names,
         )
 
@@ -620,7 +780,7 @@ async def plan_chat_story(
         music_prompt_en=music_prompt,
         assistant_reply_es=(
             str(data1.get("assistant_reply_es") or "").strip()[:220]
-            or "Historia de chat lista con voces separadas y burbujas sincronizadas."
+            or "Historia de chat lista con elenco original, voces consistentes y burbujas sincronizadas."
         ),
         reasoning_es=str(data1.get("reasoning_es") or "").strip()[:240],
     )
