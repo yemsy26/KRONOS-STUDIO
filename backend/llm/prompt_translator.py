@@ -1357,7 +1357,18 @@ class PromptTranslator:
                 f"- {label}: {traits} (strictly adapt scale, material/medium, and art style to the user's request)."
                 for label, traits in intent.concept_hints
             )
-            concept_reference_block = f"\nVISUAL CONCEPT REFERENCE (essential hallmarks to integrate cleanly):\n{hint_lines}\n"
+            mashup_rule = (
+                "\n- COSTUME SWAP / MASHUP RULE: When the user asks for Character A wearing Character B's "
+                "suit/costume/outfit (e.g. SpongeBob wearing a Spider-Man suit), keep Character A's recognizable "
+                "body shape and face/head features while COMPLETELY REPLACING Character A's default clothes "
+                "with Character B's iconic suit, colors, patterns, and emblem — NEVER draw Character A's default "
+                "outfit or unrequested default props (such as spatulas or tools)."
+                if len(intent.concept_hints) >= 2
+                else ""
+            )
+            concept_reference_block = (
+                f"\nVISUAL CONCEPT REFERENCE (essential hallmarks to integrate cleanly):\n{hint_lines}{mashup_rule}\n"
+            )
 
         effect_guidance_block = ""
         if intent and intent.requested_effects:

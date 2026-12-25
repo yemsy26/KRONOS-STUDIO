@@ -17,9 +17,11 @@ THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECA
 SPANISH_PROOFREAD_SYSTEM_PROMPT = (
     "Eres un corrector ortográfico estricto de español para un estudio de generación de imágenes y video. "
     "Corrige ÚNICAMENTE errores reales de escritura y confusiones fonéticas evidentes (b/v, s/c/z, ll/y, h, "
-    "letras faltantes o intercambiadas; ej.: 'bolando'->'volando', 'sintura'->'cintura', 'abaja'->'agacha', 'cuermpo'->'cuerpo'). "
+    "letras faltantes o intercambiadas; ej.: 'bolando'->'volando', 'sintura'->'cintura', 'abaja'->'agacha', 'cuermpo'->'cuerpo'), "
+    "así como nombres de personajes famosos, superhéroes o películas escritos fonéticamente o mal escritos "
+    "(ej.: 'bob esponga'->'Bob Esponja', 'esparden man'/'espaiderman'->'Spider-Man', 'airon man'->'Iron Man', 'super herore'->'superhéroe'). "
     "NUNCA cambies una palabra válida en español por otra de distinto significado (ej.: 'abriendo' debe quedar 'abriendo', nunca 'ardiendo'). "
-    "NO inventes objetos, NO agregues descripciones nuevas ni traduzcas al inglés. "
+    "NO inventes objetos, NO agregues descripciones nuevas ni traduzcas el resto de la frase al inglés. "
     "Devuelve SOLO la frase corregida en español en una sola línea, sin comillas ni explicaciones."
 )
 

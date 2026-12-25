@@ -179,12 +179,11 @@ export function Composer({
   const isVideoContinuation = isVideo && attachedAsset?.asset_type === "video";
   const activeVideoPreset = videoPresets.find((p) => p.id === qualityPreset);
   const activeVideoFps = activeVideoPreset?.fps ?? (videoEngine === "wan22_a14b_cine" ? 16 : 24);
-  const hasAnyBrainModel = ollamaModels.length > 0 || lmstudioModels.length > 0;
   const canSubmit =
     prompt.trim().length > 0 &&
     !isGenerating &&
     !isUploading &&
-    (autoMode ? hasAnyBrainModel : modelId.length > 0 && (!isVideo || videoAvailable));
+    (autoMode ? true : modelId.length > 0 && (!isVideo || videoAvailable));
 
   return (
     <div className="border-t border-slate-800/80 bg-[#0d1017] px-4 py-3 sm:px-6">

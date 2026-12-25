@@ -31,12 +31,30 @@ TYPO_CORRECTIONS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"\btranforme\b", re.IGNORECASE), "Transformer", "tranforme -> Transformer"),
     (re.compile(r"\btranformer\b", re.IGNORECASE), "Transformer", "tranformer -> Transformer"),
     (re.compile(r"\bbot\s+esponja\b", re.IGNORECASE), "Bob Esponja", "bot esponja -> Bob Esponja"),
+    (re.compile(r"\bbob\s+esponga\b", re.IGNORECASE), "Bob Esponja", "bob esponga -> Bob Esponja"),
+    (re.compile(r"\bbobsponja\b", re.IGNORECASE), "Bob Esponja", "bobsponja -> Bob Esponja"),
+    (
+        re.compile(r"\besp(?:a|i|ai|ay)r?de(?:r|n)?\s*-?\s*man\b", re.IGNORECASE),
+        "Spider-Man",
+        "esparden/espider man -> Spider-Man",
+    ),
+    (re.compile(r"\bspider\s+man\b", re.IGNORECASE), "Spider-Man", "spider man -> Spider-Man"),
+    (re.compile(r"\bhombre\s+arana\b", re.IGNORECASE), "Hombre Araña", "hombre arana -> Hombre Araña"),
+    (re.compile(r"\bairon\s*-?\s*man\b", re.IGNORECASE), "Iron Man", "airon man -> Iron Man"),
+    (re.compile(r"\bbat\s+man\b", re.IGNORECASE), "Batman", "bat man -> Batman"),
+    (re.compile(r"\bsuper\s+man\b", re.IGNORECASE), "Superman", "super man -> Superman"),
+    (re.compile(r"\b(?:deadpul|dedpul)\b", re.IGNORECASE), "Deadpool", "deadpul -> Deadpool"),
+    (re.compile(r"\b(?:wolberin|wolverin)\b", re.IGNORECASE), "Wolverine", "wolverin -> Wolverine"),
     (re.compile(r"\bholk\b", re.IGNORECASE), "Hulk", "holk -> Hulk"),
+    (re.compile(r"\b(?:julk|jolk)\b", re.IGNORECASE), "Hulk", "julk -> Hulk"),
+    (re.compile(r"\b(?:picachu|pica\s+chu)\b", re.IGNORECASE), "Pikachu", "picachu -> Pikachu"),
+    (re.compile(r"\btanos\b", re.IGNORECASE), "Thanos", "tanos -> Thanos"),
+    (re.compile(r"\b(?:darth|dar)\s+bader\b", re.IGNORECASE), "Darth Vader", "darth bader -> Darth Vader"),
     (re.compile(r"\bmuneco\b", re.IGNORECASE), "muñeco", "muneco -> muñeco"),
     (re.compile(r"\bmuneca\b", re.IGNORECASE), "muñeca", "muneca -> muñeca"),
     (re.compile(r"\bde\s+silicon\b", re.IGNORECASE), "de silicona", "de silicon -> de silicona"),
-    (re.compile(r"\bsuper\s+eroe\b", re.IGNORECASE), "superhéroe", "super eroe -> superhéroe"),
-    (re.compile(r"\bsupereroe\b", re.IGNORECASE), "superhéroe", "supereroe -> superhéroe"),
+    (re.compile(r"\bsuper\s+(?:eroe|herore|erore)\b", re.IGNORECASE), "superhéroe", "super herore -> superhéroe"),
+    (re.compile(r"\bsuper(?:eroe|herore|erore)\b", re.IGNORECASE), "superhéroe", "superherore -> superhéroe"),
     (re.compile(r"\ben\s+el\s+aua\b", re.IGNORECASE), "en el agua", "en el aua -> en el agua"),
     (re.compile(r"\bpisina\b", re.IGNORECASE), "piscina", "pisina -> piscina"),
     (re.compile(r"\bdebo\s+de\s+los\s+pies\b", re.IGNORECASE), "dedos de los pies", "debo -> dedos"),
@@ -367,6 +385,8 @@ NAMED_ENTITY_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("batman", ("batman",)),
     ("spider-man", ("spider-man", "spiderman")),
     ("spiderman", ("spider-man", "spiderman")),
+    ("hombre araña", ("spider-man", "spiderman")),
+    ("hombre arana", ("spider-man", "spiderman")),
     ("iron man", ("iron man", "ironman")),
     ("thor", ("thor",)),
     ("superman", ("superman",)),
@@ -414,7 +434,7 @@ RECOGNIZABLE_CONCEPT_HINTS: tuple[tuple[tuple[str, ...], str, str], ...] = (
         ),
     ),
     (
-        ("spider-man", "spiderman"),
+        ("spider-man", "spiderman", "hombre araña", "hombre arana"),
         "Spider-Man",
         (
             "agile superhero in form-fitting red-and-blue webbed suit, expressive white eye lenses, "
@@ -1771,6 +1791,7 @@ def resolve_autonomous_route(
     ollama_models: list[dict[str, object]],
     lmstudio_models: list[dict[str, object]],
     preferred_ollama_model: str,
+    preferred_lmstudio_model: str = "",
     z_image_available: bool,
     flux_available: bool,
     sdxl_available: bool,
@@ -1831,7 +1852,7 @@ def resolve_autonomous_route(
     needs_vision = has_input_image or input_is_video
     brain_model, fallback_brain = _pick_specialist_brain(
         active_models,
-        preferred_model=preferred_ollama_model if provider == "ollama" else "",
+        preferred_model=preferred_ollama_model if provider == "ollama" else preferred_lmstudio_model,
         needs_vision=needs_vision,
         wants_unrestricted=wants_unrestricted,
     )
@@ -1866,17 +1887,18 @@ def resolve_autonomous_route(
             image_engine = "flux_kontext"
         else:
             image_engine = "sdxl_checkpoint"
+        wan_label = "Wan 2.2 Cine 14B" if video_engine == "wan22_a14b_cine" else "Wan 2.2 5B"
         if input_is_video:
-            reason = f"Auto: Continuación Wan 2.2 Cine 14B + {brain_model}"
+            reason = f"Auto: Continuación {wan_label} + {brain_model}"
         elif has_input_image:
-            reason = f"Auto: Animación I2V Wan 2.2 Cine 14B + {brain_model}"
+            reason = f"Auto: Animación I2V {wan_label} + {brain_model}"
         else:
             kf_name = (
                 "SDXL"
                 if image_engine == "sdxl_checkpoint"
                 else ("Z-Image-Turbo" if image_engine == "z_image_turbo" else "FLUX.1 Kontext")
             )
-            reason = f"Auto: Video desde cero ({kf_name} → Wan 2.2 Cine 14B) + {brain_model}"
+            reason = f"Auto: Video desde cero ({kf_name} → {wan_label}) + {brain_model}"
     elif has_mask:
         image_engine = "sdxl_checkpoint" if sdxl_available else "flux_kontext"
         reason = f"Auto: SDXL Inpainting local (máscara bloqueada) + {brain_model}"

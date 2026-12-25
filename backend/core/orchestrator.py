@@ -289,6 +289,165 @@ class KronosOrchestrator:
     def get_llm_client(self, provider: Literal["lmstudio", "ollama"]) -> BaseLLMClient:
         return self.lmstudio if provider == "lmstudio" else self.ollama
 
+    async def _list_live_brain_models(
+        self,
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        """Probe Ollama and LM Studio live without failing when one provider is offline."""
+
+        async def _safe_list(client: BaseLLMClient) -> list[dict[str, object]]:
+            try:
+                return [m.model_dump() for m in await client.list_models()]
+            except (LLMError, OSError, TimeoutError, ValueError):
+                return []
+
+        ollama_models, lms_models = await asyncio.gather(
+            _safe_list(self.ollama),
+            _safe_list(self.lmstudio),
+        )
+        return ollama_models, lms_models
+
+    @staticmethod
+    def _pick_live_model(
+        models: list[dict[str, object]],
+        *,
+        preferred: str = "",
+        needs_vision: bool = False,
+    ) -> str:
+        """Pick an installed model ID from a live provider list (never a deleted ID)."""
+        if not models:
+            return ""
+        if preferred and any(str(m.get("id") or "") == preferred for m in models):
+            return preferred
+        if needs_vision:
+            vision = [m for m in models if bool(m.get("supports_vision"))]
+            if vision:
+                vision.sort(key=lambda m: int(m.get("size_bytes") or 0), reverse=True)
+                return str(vision[0]["id"])
+        return str(models[0]["id"])
+
+    def _build_brain_failover_chain(
+        self,
+        *,
+        primary_provider: Literal["lmstudio", "ollama"],
+        primary_model: str,
+        preferred_fallback: str | None,
+        ollama_models: list[dict[str, object]],
+        lms_models: list[dict[str, object]],
+        needs_vision: bool = False,
+    ) -> list[tuple[Literal["lmstudio", "ollama"], str]]:
+        """Build deduplicated backup `(provider, model_id)` candidates across both live providers."""
+        chain: list[tuple[Literal["lmstudio", "ollama"], str]] = []
+        seen: set[tuple[str, str]] = {(primary_provider, primary_model)}
+
+        def _add(prov: Literal["lmstudio", "ollama"], mid: str) -> None:
+            key = (prov, mid)
+            if mid and key not in seen:
+                seen.add(key)
+                chain.append((prov, mid))
+
+        if preferred_fallback:
+            _add(primary_provider, preferred_fallback)
+
+        def _ordered(models: list[dict[str, object]]) -> list[dict[str, object]]:
+            return sorted(
+                models,
+                key=lambda m: (
+                    1 if (needs_vision and bool(m.get("supports_vision"))) else 0,
+                    int(m.get("size_bytes") or 0),
+                ),
+                reverse=True,
+            )
+
+        primary_list = ollama_models if primary_provider == "ollama" else lms_models
+        other_provider: Literal["lmstudio", "ollama"] = (
+            "lmstudio" if primary_provider == "ollama" else "ollama"
+        )
+        other_list = lms_models if other_provider == "lmstudio" else ollama_models
+
+        for m in _ordered(primary_list):
+            _add(primary_provider, str(m.get("id") or ""))
+        for m in _ordered(other_list):
+            _add(other_provider, str(m.get("id") or ""))
+        return chain
+
+    async def _resolve_live_brain_for_post_edit(
+        self,
+        *,
+        chat: dict[str, Any],
+        brain_provider: Literal["lmstudio", "ollama"] | None,
+        brain_model: str | None,
+        auto_route: bool,
+    ) -> tuple[
+        Literal["lmstudio", "ollama"],
+        str,
+        list[tuple[Literal["lmstudio", "ollama"], str]],
+    ]:
+        """Resolve a live installed LLM brain for instant chat post-edits even if an old model was deleted."""
+        if self.settings.kronos_kaggle:
+            return "ollama", self.settings.ollama_default_model, []
+
+        ollama_models, lms_models = await self._list_live_brain_models()
+        req_provider: Literal["lmstudio", "ollama"] = (
+            brain_provider or chat.get("brain_provider") or self.settings.default_brain_provider
+        )
+        req_model = (brain_model or chat.get("brain_model") or "").strip()
+
+        by_prov: dict[Literal["lmstudio", "ollama"], list[dict[str, object]]] = {
+            "ollama": ollama_models,
+            "lmstudio": lms_models,
+        }
+        other_prov: Literal["lmstudio", "ollama"] = (
+            "lmstudio" if req_provider == "ollama" else "ollama"
+        )
+
+        # In Auto mode (or whenever the saved model was deleted/missing), pick any live available model
+        active_list = by_prov[req_provider]
+        other_list = by_prov[other_prov]
+        if auto_route or not req_model or (active_list and not any(str(m.get("id")) == req_model for m in active_list)):
+            if active_list:
+                pref = (
+                    req_model
+                    if (not auto_route and any(str(m.get("id")) == req_model for m in active_list))
+                    else (
+                        self.settings.ollama_default_model
+                        if req_provider == "ollama"
+                        else self.settings.lmstudio_default_model
+                    )
+                )
+                provider = req_provider
+                model_id = self._pick_live_model(active_list, preferred=pref)
+            elif other_list:
+                provider = other_prov
+                pref = (
+                    self.settings.ollama_default_model
+                    if other_prov == "ollama"
+                    else self.settings.lmstudio_default_model
+                )
+                model_id = self._pick_live_model(other_list, preferred=pref)
+            else:
+                provider = req_provider
+                model_id = req_model or (
+                    self.settings.lmstudio_default_model
+                    if provider == "lmstudio"
+                    else self.settings.ollama_default_model
+                )
+        elif not active_list and other_list:
+            provider = other_prov
+            model_id = self._pick_live_model(other_list)
+        else:
+            provider = req_provider
+            model_id = req_model
+
+        failover = self._build_brain_failover_chain(
+            primary_provider=provider,
+            primary_model=model_id,
+            preferred_fallback=None,
+            ollama_models=ollama_models,
+            lms_models=lms_models,
+            needs_vision=False,
+        )
+        return provider, model_id, failover
+
     def register_upload(
         self,
         *,
@@ -1012,23 +1171,20 @@ class KronosOrchestrator:
         post_edit: VideoPostEditIntent,
         brain_provider: Literal["lmstudio", "ollama"] | None,
         brain_model: str | None,
+        auto_route: bool = False,
         progress_callback: ProgressCallback | None,
     ) -> OrchestrationResult:
         """Execute instant chat post-edits (mute, voice/audio redub, 1080p upscale, clean ASS subtitles)
         without re-rendering Wan 2.2."""
         chat_id = str(chat["id"])
-        provider: Literal["lmstudio", "ollama"] = (
-            brain_provider or chat.get("brain_provider") or self.settings.default_brain_provider
+        provider, model_id, post_brain_failover = await self._resolve_live_brain_for_post_edit(
+            chat=chat,
+            brain_provider=brain_provider,
+            brain_model=brain_model,
+            auto_route=auto_route or chat.get("profile_id") == AUTO_PROFILE_ID,
         )
-        model_id = (brain_model or chat.get("brain_model") or "").strip()
-        if self.settings.kronos_kaggle:
-            provider, model_id = "ollama", self.settings.ollama_default_model
-        if not model_id:
-            model_id = (
-                self.settings.lmstudio_default_model
-                if provider == "lmstudio"
-                else self.settings.ollama_default_model
-            )
+        if provider != chat.get("brain_provider") or model_id != chat.get("brain_model"):
+            self.repo.update_chat(chat_id, brain_provider=provider, brain_model=model_id)
 
         origin_params = (origin_gen or {}).get("params") or {}
         user_msg = self.repo.add_message(
@@ -1212,19 +1368,37 @@ class KronosOrchestrator:
                             "Diseñando banda sonora dedicada para mezclar bajo el audio actual...",
                         )
                         try:
-                            mus_script = await plan_audio_script(
-                                client=llm_client,
-                                model_id=model_id,
-                                user_prompt=user_prompt,
-                                scene_context=source_scene_prompt
-                                or str(origin_params.get("scene_context") or ""),
-                                duration_s=cur_dur_s,
-                                wants_dialogue=False,
-                                wants_lipsync=False,
-                                wants_music=True,
-                                dedicated_music_available=True,
-                                context_length=self.settings.lmstudio_context_length,
-                            )
+                            mus_script = None
+                            candidates: list[tuple[Literal["lmstudio", "ollama"], str]] = [
+                                (provider, model_id),
+                                *post_brain_failover,
+                            ]
+                            last_llm_err: Exception | None = None
+                            for idx_c, (cand_prov, cand_model) in enumerate(candidates):
+                                if idx_c > 0:
+                                    await llm_client.unload_all()
+                                    provider, model_id = cand_prov, cand_model
+                                    llm_client = self.get_llm_client(provider)
+                                    await self.vram.prepare_for_llm(provider)
+                                try:
+                                    mus_script = await plan_audio_script(
+                                        client=llm_client,
+                                        model_id=model_id,
+                                        user_prompt=user_prompt,
+                                        scene_context=source_scene_prompt
+                                        or str(origin_params.get("scene_context") or ""),
+                                        duration_s=cur_dur_s,
+                                        wants_dialogue=False,
+                                        wants_lipsync=False,
+                                        wants_music=True,
+                                        dedicated_music_available=True,
+                                        context_length=self.settings.lmstudio_context_length,
+                                    )
+                                    break
+                                except LLMError as exc:
+                                    last_llm_err = exc
+                            if mus_script is None:
+                                raise last_llm_err or LLMError("No hay ningún cerebro LLM disponible.")
                         finally:
                             await llm_client.unload_all()
                         await end_stage(
@@ -1904,6 +2078,7 @@ class KronosOrchestrator:
                     post_edit=post_edit_intent,
                     brain_provider=brain_provider,
                     brain_model=brain_model,
+                    auto_route=auto_route,
                     progress_callback=progress_callback,
                 )
 
@@ -1913,17 +2088,9 @@ class KronosOrchestrator:
         effective_overrides: dict[str, Any] = dict(param_overrides or {})
         auto_route_reason = ""
         fallback_brain_model: str | None = None
+        brain_failover_chain: list[tuple[Literal["lmstudio", "ollama"], str]] = []
         if auto_route:
-            async def _safe_list_models(client: BaseLLMClient) -> list[dict[str, object]]:
-                try:
-                    return [m.model_dump() for m in await client.list_models()]
-                except (LLMError, OSError, TimeoutError, ValueError):
-                    return []
-
-            ollama_models, lms_models = await asyncio.gather(
-                _safe_list_models(self.ollama),
-                _safe_list_models(self.lmstudio),
-            )
+            ollama_models, lms_models = await self._list_live_brain_models()
             video_assets_probe = self.settings.detect_local_video_assets()
             fast_loras_probe = self.settings.detect_local_fast_loras()
             z_img_probe = self.settings.detect_local_z_image_assets()
@@ -1941,6 +2108,7 @@ class KronosOrchestrator:
                 ollama_models=ollama_models,
                 lmstudio_models=lms_models,
                 preferred_ollama_model=self.settings.ollama_default_model,
+                preferred_lmstudio_model=self.settings.lmstudio_default_model,
                 z_image_available=bool(z_img_probe.get("available")),
                 flux_available=flux_probe,
                 sdxl_available=sdxl_probe,
@@ -1952,10 +2120,23 @@ class KronosOrchestrator:
                 default_provider=self.settings.default_brain_provider,
                 source_scene_prompt=source_scene_prompt,
             )
+            if not route.brain_model and not self.settings.kronos_kaggle:
+                raise ValueError(
+                    "No hay ningún cerebro LLM disponible en Ollama ni en LM Studio. "
+                    "Inicia uno de los servidores o instala al menos un modelo."
+                )
             modality = route.modality
             provider = route.brain_provider
-            model_id = route.brain_model or (brain_model or chat["brain_model"] or "").strip()
+            model_id = route.brain_model
             fallback_brain_model = route.fallback_brain_model
+            brain_failover_chain = self._build_brain_failover_chain(
+                primary_provider=provider,
+                primary_model=model_id,
+                preferred_fallback=fallback_brain_model,
+                ollama_models=ollama_models,
+                lms_models=lms_models,
+                needs_vision=(input_image_path is not None or input_is_video),
+            )
             image_engine = route.image_engine
             video_engine = route.video_engine
             requested_profile = AUTO_PROFILE_ID
@@ -1967,10 +2148,57 @@ class KronosOrchestrator:
             provider = brain_provider or chat["brain_provider"]
             model_id = (brain_model or chat["brain_model"] or "").strip()
             requested_profile = profile_id or chat["profile_id"] or self.settings.default_profile_id
+            if not self.settings.kronos_kaggle:
+                ollama_models, lms_models = await self._list_live_brain_models()
+                active_list = ollama_models if provider == "ollama" else lms_models
+                other_provider: Literal["lmstudio", "ollama"] = (
+                    "lmstudio" if provider == "ollama" else "ollama"
+                )
+                other_list = lms_models if other_provider == "lmstudio" else ollama_models
+                if not model_id:
+                    if active_list:
+                        model_id = self._pick_live_model(
+                            active_list,
+                            preferred=(
+                                self.settings.ollama_default_model
+                                if provider == "ollama"
+                                else self.settings.lmstudio_default_model
+                            ),
+                            needs_vision=(input_image_path is not None or input_is_video),
+                        )
+                    elif other_list:
+                        provider = other_provider
+                        model_id = self._pick_live_model(
+                            other_list,
+                            needs_vision=(input_image_path is not None or input_is_video),
+                        )
+                elif active_list and not any(str(m.get("id")) == model_id for m in active_list):
+                    # Selected model was deleted from this provider -> auto-heal to an installed model
+                    model_id = self._pick_live_model(
+                        active_list,
+                        needs_vision=(input_image_path is not None or input_is_video),
+                    )
+                elif not active_list and other_list:
+                    # Selected provider went offline or empty -> switch to the other live provider
+                    provider = other_provider
+                    model_id = self._pick_live_model(
+                        other_list,
+                        needs_vision=(input_image_path is not None or input_is_video),
+                    )
+                if model_id:
+                    brain_failover_chain = self._build_brain_failover_chain(
+                        primary_provider=provider,
+                        primary_model=model_id,
+                        preferred_fallback=None,
+                        ollama_models=ollama_models,
+                        lms_models=lms_models,
+                        needs_vision=(input_image_path is not None or input_is_video),
+                    )
 
         if self.settings.kronos_kaggle:
             provider, model_id = "ollama", self.settings.ollama_default_model
             fallback_brain_model = None
+            brain_failover_chain = []
             auto_route_reason = "Kaggle T4 · Ollama CPU"
         if not model_id:
             if provider == "lmstudio":
@@ -2434,24 +2662,45 @@ class KronosOrchestrator:
                 llm_client = self.get_llm_client(provider)
 
                 async def translate_with_fallback(**kwargs: Any) -> PromptPlan:
-                    nonlocal model_id, auto_route_reason
-                    try:
-                        return await self.translator.translate(
-                            client=llm_client,
-                            model_id=model_id,
-                            **kwargs,
-                        )
-                    except PromptTranslationError:
-                        if fallback_brain_model and fallback_brain_model != model_id:
-                            model_id = fallback_brain_model
+                    nonlocal provider, model_id, llm_client, auto_route_reason
+                    candidates: list[tuple[Literal["lmstudio", "ollama"], str]] = [
+                        (provider, model_id),
+                        *brain_failover_chain,
+                    ]
+                    if fallback_brain_model and (provider, fallback_brain_model) not in candidates:
+                        candidates.append((provider, fallback_brain_model))
+
+                    last_err: Exception | None = None
+                    for idx_c, (cand_prov, cand_model) in enumerate(candidates):
+                        if idx_c > 0:
+                            if cand_prov != provider:
+                                try:
+                                    await llm_client.unload_all()
+                                except (LLMError, OSError, TimeoutError):
+                                    pass
+                                provider = cand_prov
+                                llm_client = self.get_llm_client(provider)
+                                await self.vram.prepare_for_llm(provider)
+                            model_id = cand_model
+                            self.repo.update_chat(
+                                chat_id,
+                                brain_provider=provider,
+                                brain_model=model_id,
+                            )
                             if auto_route_reason:
-                                auto_route_reason = f"{auto_route_reason} (respaldo → {fallback_brain_model})"
+                                auto_route_reason = (
+                                    f"{auto_route_reason} (respaldo → {cand_prov}/{cand_model})"
+                                )
+                        try:
                             return await self.translator.translate(
                                 client=llm_client,
-                                model_id=fallback_brain_model,
+                                model_id=model_id,
                                 **kwargs,
                             )
-                        raise
+                        except (PromptTranslationError, LLMError) as exc:
+                            last_err = exc
+                            continue
+                    raise last_err or PromptTranslationError("No se pudo traducir con ningún cerebro disponible.")
 
                 # ── Stage 1: Prepare memory for LLM ───────────────────────
                 self._check_cancelled(gen_id)

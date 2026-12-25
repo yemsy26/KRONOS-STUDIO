@@ -99,7 +99,18 @@ async def list_available_models(container: ContainerDep) -> dict[str, Any]:
             (str(m.get("id") or "") for m in ollama_models if m.get("supports_vision")),
             "",
         )
-        default_ollama_model = vision_ollama or (ollama_ids[0] if ollama_ids else preferred_ollama)
+        default_ollama_model = vision_ollama or (ollama_ids[0] if ollama_ids else "")
+
+    preferred_lms = container.settings.lmstudio_default_model
+    lms_ids = [str(m.get("id") or "") for m in lms_models]
+    if preferred_lms in lms_ids:
+        default_lms_model = preferred_lms
+    else:
+        vision_lms = next(
+            (str(m.get("id") or "") for m in lms_models if m.get("supports_vision")),
+            "",
+        )
+        default_lms_model = vision_lms or (lms_ids[0] if lms_ids else "")
 
     return {
         "lmstudio": lms_models,
@@ -110,7 +121,7 @@ async def list_available_models(container: ContainerDep) -> dict[str, Any]:
         },
         "defaults": {
             "brain_provider": default_provider,
-            "lmstudio_model": container.settings.lmstudio_default_model,
+            "lmstudio_model": default_lms_model,
             "ollama_model": default_ollama_model,
             "profile_id": container.settings.default_profile_id,
             "context_length": (

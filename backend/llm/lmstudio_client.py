@@ -131,8 +131,20 @@ class LMStudioClient(BaseLLMClient):
                 error=str(exc),
             )
 
+    async def _assert_server_online(self) -> str:
+        """Verify LM Studio HTTP server is actively listening so Auto mode never picks an offline server."""
+        base_url = await self.resolve_base_url(force_refresh=True)
+        try:
+            async with httpx.AsyncClient(timeout=2.5) as client:
+                resp = await client.get(f"{base_url}/v1/models")
+                resp.raise_for_status()
+            return base_url
+        except (httpx.HTTPError, OSError, TimeoutError) as exc:
+            raise LLMError(f"LM Studio server is offline at {base_url}: {exc}") from exc
+
     async def list_models(self) -> list[LLMModelInfo]:
-        """List usable local LLM/VLM models from LM Studio, excluding embeddings and unrunnable drafts."""
+        """List usable local LLM/VLM models from a live LM Studio server, excluding embeddings and drafts."""
+        base_url = await self._assert_server_online()
         installed = await self._get_installed_ls()
         loaded_list = await self._get_loaded_ps()
         loaded_by_key = {
@@ -180,7 +192,6 @@ class LMStudioClient(BaseLLMClient):
             return models
 
         # Fallback to REST /api/v0/models when `lms` CLI is unavailable
-        base_url = await self.resolve_base_url()
         try:
             async with httpx.AsyncClient(timeout=8.0) as client:
                 resp = await client.get(f"{base_url}/api/v0/models")

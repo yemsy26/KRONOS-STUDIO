@@ -259,6 +259,7 @@ export function App() {
         await Promise.all([
           loadChats(searchQuery),
           loadThread(job.chat_id),
+          refreshSystem().catch(() => undefined),
           api.getTelemetry().then(setTelemetry).catch(() => undefined),
         ]);
         if (kind === "error" && message) {
@@ -293,7 +294,7 @@ export function App() {
         }
       });
     },
-    [loadChats, loadThread, searchQuery, showNotice],
+    [loadChats, loadThread, refreshSystem, searchQuery, showNotice],
   );
 
   // Initial bootstrap
@@ -314,8 +315,14 @@ export function App() {
           const defaultProvider = models.defaults.brain_provider;
           const defaultModel =
             defaultProvider === "ollama"
-              ? models.defaults.ollama_model || models.ollama[0]?.id || ""
-              : models.lmstudio[0]?.id || models.defaults.lmstudio_model || "";
+              ? models.ollama.find((m) => m.id === models.defaults.ollama_model)?.id ||
+                models.ollama.find((m) => m.supports_vision)?.id ||
+                models.ollama[0]?.id ||
+                ""
+              : models.lmstudio.find((m) => m.id === models.defaults.lmstudio_model)?.id ||
+                models.lmstudio.find((m) => m.supports_vision)?.id ||
+                models.lmstudio[0]?.id ||
+                "";
           const created = await api.createChat({
             title: "Estudio principal",
             brain_provider: defaultProvider,
@@ -372,6 +379,24 @@ export function App() {
     const id = window.setInterval(tick, 3000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Re-probe available LLM brains & engines when returning to the tab (no F5 needed after deleting/installing models)
+  useEffect(() => {
+    let lastRefreshAt = Date.now();
+    const maybeRefresh = () => {
+      if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - lastRefreshAt < 5000) return;
+      lastRefreshAt = now;
+      void refreshSystem().catch(() => undefined);
+    };
+    window.addEventListener("focus", maybeRefresh);
+    document.addEventListener("visibilitychange", maybeRefresh);
+    return () => {
+      window.removeEventListener("focus", maybeRefresh);
+      document.removeEventListener("visibilitychange", maybeRefresh);
+    };
+  }, [refreshSystem]);
 
   // Debounced sidebar search
   useEffect(() => {
@@ -472,11 +497,16 @@ export function App() {
   const handleCreateChat = async () => {
     try {
       const list = provider === "lmstudio" ? modelsData?.lmstudio ?? [] : modelsData?.ollama ?? [];
+      const defaultForProvider =
+        provider === "ollama"
+          ? modelsData?.defaults.ollama_model
+          : modelsData?.defaults.lmstudio_model;
       const chosenModel =
         (modelId && list.some((m) => m.id === modelId) ? modelId : "") ||
-        (provider === "ollama"
-          ? modelsData?.defaults.ollama_model || list.find((m) => m.supports_vision)?.id
-          : modelsData?.defaults.lmstudio_model) ||
+        (defaultForProvider && list.some((m) => m.id === defaultForProvider)
+          ? defaultForProvider
+          : "") ||
+        list.find((m) => m.supports_vision)?.id ||
         list[0]?.id ||
         "";
       const created = await api.createChat({
