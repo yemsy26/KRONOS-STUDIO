@@ -1,28 +1,112 @@
-import { BookOpen, Film, Image as ImageIcon, Loader2, Sparkles, Trash2, User, X } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import {
+  BookOpen,
+  Film,
+  Image as ImageIcon,
+  Loader2,
+  Mic,
+  RotateCcw,
+  Sparkles,
+  Square,
+  Trash2,
+  Upload,
+  User,
+  Volume2,
+  Wand2,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
-import type { SeriesEntityRecord, SeriesEpisodeRecord } from "../types";
+import type {
+  SeriesEntityRecord,
+  SeriesEpisodeRecord,
+  SeriesVoiceRecord,
+} from "../types";
 
 interface SeriesBibleDrawerProps {
   onClose: () => void;
   onInsertPrompt: (snippet: string) => void;
 }
 
+type DrawerTab = "entities" | "voices" | "seasons";
+type VoiceCreateMode = "record" | "upload" | "design";
+type GenderOption = "neutral" | "female" | "male";
+
+const SOURCE_LABELS: Record<SeriesVoiceRecord["source_kind"], { label: string; cls: string }> = {
+  recorded: { label: "Grabada", cls: "bg-emerald-500/15 text-emerald-300" },
+  uploaded: { label: "Subida", cls: "bg-sky-500/15 text-sky-300" },
+  designed: { label: "Voz IA", cls: "bg-fuchsia-500/15 text-fuchsia-300" },
+};
+
+const MAX_RECORD_SECONDS = 14;
+
 export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawerProps) {
-  const [tab, setTab] = useState<"entities" | "seasons">("entities");
+  const [tab, setTab] = useState<DrawerTab>("entities");
   const [entities, setEntities] = useState<SeriesEntityRecord[]>([]);
+  const [voices, setVoices] = useState<SeriesVoiceRecord[]>([]);
   const [episodes, setEpisodes] = useState<SeriesEpisodeRecord[]>([]);
+  const [guideTextEs, setGuideTextEs] = useState(
+    "Hola, soy la voz oficial de este canal y hoy te voy a explicar paso a paso cómo funciona esta historia.",
+  );
   const [loading, setLoading] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+
+  // Voice Studio state
+  const [voiceMode, setVoiceMode] = useState<VoiceCreateMode>("record");
+  const [voiceName, setVoiceName] = useState("");
+  const [voiceGender, setVoiceGender] = useState<GenderOption>("neutral");
+  const [voiceRefText, setVoiceRefText] = useState("");
+  const [voiceDesignDesc, setVoiceDesignDesc] = useState("");
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [submittingVoice, setSubmittingVoice] = useState(false);
+
+  // Microphone recorder state
+  const [recording, setRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const [recordedBlob, setRecordedBlob] = useState<Blob | null>(null);
+  const [recordedUrl, setRecordedUrl] = useState<string | null>(null);
+
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const timerRef = useRef<number | null>(null);
+
+  const stopTracks = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      mediaStreamRef.current = null;
+    }
+  }, []);
+
+  const clearRecordedClip = useCallback(() => {
+    setRecordedBlob(null);
+    setRecordedUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setRecordSeconds(0);
+  }, []);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [ents, eps] = await Promise.all([
+      const [ents, vData, eps] = await Promise.all([
         api.listSeriesEntities(),
+        api.listSeriesVoices(),
         api.listSeriesEpisodes(),
       ]);
       setEntities(ents);
+      setVoices(vData.voices);
+      if (vData.guide_text_es) {
+        setGuideTextEs(vData.guide_text_es);
+        setVoiceRefText((prev) => prev || vData.guide_text_es);
+      }
       setEpisodes(eps);
     } finally {
       setLoading(false);
@@ -35,8 +119,207 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [loadAll, onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      stopTracks();
+    };
+  }, [loadAll, onClose, stopTracks]);
+
+  useEffect(() => {
+    return () => {
+      if (recordedUrl) URL.revokeObjectURL(recordedUrl);
+    };
+  }, [recordedUrl]);
+
+  const handleStopRecording = useCallback(() => {
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      rec.stop();
+    }
+    setRecording(false);
+    stopTracks();
+  }, [stopTracks]);
+
+  const handleStartRecording = async () => {
+    setNotice(null);
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setNotice({
+        kind: "err",
+        text: "Este navegador no permite grabar micrófono. Usa la pestaña Subir.",
+      });
+      return;
+    }
+    clearRecordedClip();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      mediaStreamRef.current = stream;
+      chunksRef.current = [];
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : MediaRecorder.isTypeSupported("audio/webm")
+          ? "audio/webm"
+          : "";
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        const blob = new Blob(chunksRef.current, {
+          type: recorder.mimeType || "audio/webm",
+        });
+        if (blob.size > 256) {
+          setRecordedBlob(blob);
+          setRecordedUrl(URL.createObjectURL(blob));
+        }
+      };
+
+      recorder.start(250);
+      setRecording(true);
+      setRecordSeconds(0);
+      const startedAt = Date.now();
+      timerRef.current = window.setInterval(() => {
+        const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+        setRecordSeconds(elapsed);
+        if (elapsed >= MAX_RECORD_SECONDS) {
+          handleStopRecording();
+        }
+      }, 250);
+    } catch {
+      stopTracks();
+      setNotice({
+        kind: "err",
+        text: "No se pudo acceder al micrófono. Verifica el permiso del navegador.",
+      });
+    }
+  };
+
+  const handleSaveVoice = async () => {
+    const cleanName = voiceName.trim();
+    if (cleanName.length < 2) {
+      setNotice({ kind: "err", text: "Escribe un nombre para la voz (ej. Mi voz o Carlos)." });
+      return;
+    }
+    setNotice(null);
+    setSubmittingVoice(true);
+    try {
+      if (voiceMode === "record") {
+        if (!recordedBlob) {
+          setNotice({ kind: "err", text: "Graba primero 5 a 10 segundos de tu voz." });
+          return;
+        }
+        const ext = recordedBlob.type.includes("ogg")
+          ? "ogg"
+          : recordedBlob.type.includes("mp4")
+            ? "m4a"
+            : "webm";
+        const res = await api.uploadSeriesVoice({
+          file: recordedBlob,
+          filename: `mic_sample.${ext}`,
+          name: cleanName,
+          ref_text: voiceRefText.trim(),
+          gender: voiceGender,
+          source_kind: "recorded",
+        });
+        setVoices((prev) => [res.voice, ...prev.filter((v) => v.slug !== res.voice.slug)]);
+        setVoiceName("");
+        clearRecordedClip();
+        setNotice({
+          kind: "ok",
+          text: `Voz '${res.voice.name}' guardada (${res.voice.duration_s.toFixed(1)}s). Úsala escribiendo "con la voz de ${res.voice.name}".`,
+        });
+      } else if (voiceMode === "upload") {
+        if (!uploadFile) {
+          setNotice({ kind: "err", text: "Selecciona un archivo de audio (WAV, MP3, M4A, OGG o WebM)." });
+          return;
+        }
+        const res = await api.uploadSeriesVoice({
+          file: uploadFile,
+          filename: uploadFile.name,
+          name: cleanName,
+          ref_text: voiceRefText.trim(),
+          gender: voiceGender,
+          source_kind: "uploaded",
+        });
+        setVoices((prev) => [res.voice, ...prev.filter((v) => v.slug !== res.voice.slug)]);
+        setVoiceName("");
+        setUploadFile(null);
+        setNotice({
+          kind: "ok",
+          text: res.auto_transcribed
+            ? `Voz '${res.voice.name}' guardada y transcrita automáticamente (${res.voice.duration_s.toFixed(1)}s).`
+            : `Voz '${res.voice.name}' guardada (${res.voice.duration_s.toFixed(1)}s).`,
+        });
+      } else {
+        const desc = voiceDesignDesc.trim();
+        if (desc.length < 4) {
+          setNotice({ kind: "err", text: "Describe cómo quieres que suene la voz IA." });
+          return;
+        }
+        const res = await api.designSeriesVoice({
+          name: cleanName,
+          voice_description: desc,
+          gender: voiceGender,
+          sample_text: guideTextEs,
+        });
+        setVoices((prev) => [res.voice, ...prev.filter((v) => v.slug !== res.voice.slug)]);
+        setVoiceName("");
+        setVoiceDesignDesc("");
+        setNotice({
+          kind: "ok",
+          text: `Voz IA '${res.voice.name}' creada y lista para reutilizar en cualquier serie.`,
+        });
+      }
+    } catch (err) {
+      setNotice({
+        kind: "err",
+        text: err instanceof Error ? err.message : "No se pudo guardar la voz.",
+      });
+    } finally {
+      setSubmittingVoice(false);
+    }
+  };
+
+  const handleDeleteVoice = async (slug: string) => {
+    setBusyKey(`voice:${slug}`);
+    setNotice(null);
+    try {
+      await api.deleteSeriesVoice(slug);
+      setVoices((prev) => prev.filter((v) => v.slug !== slug));
+      setEntities((prev) =>
+        prev.map((ent) =>
+          ent.linked_voice_slug === slug ? { ...ent, linked_voice_slug: null } : ent,
+        ),
+      );
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleAssignEntityVoice = async (entitySlug: string, voiceSlug: string) => {
+    setBusyKey(`bind:${entitySlug}`);
+    setNotice(null);
+    try {
+      const updated = await api.assignEntityVoice(entitySlug, voiceSlug || null);
+      setEntities((prev) => prev.map((e) => (e.slug === entitySlug ? updated : e)));
+    } catch (err) {
+      setNotice({
+        kind: "err",
+        text: err instanceof Error ? err.message : "No se pudo asignar la voz.",
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   const handleDeleteEntity = async (slug: string) => {
     setBusyKey(`ent:${slug}`);
@@ -101,31 +384,54 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
           </button>
         </div>
 
-        {/* Compact Tabs */}
-        <div className="flex gap-1 border-b border-slate-800/80 px-5 py-2.5">
+        {/* Compact 3-tab navigation */}
+        <div className="grid grid-cols-3 gap-1 border-b border-slate-800/80 px-4 py-2.5">
           <button
             type="button"
             onClick={() => setTab("entities")}
-            className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+            className={`rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
               tab === "entities"
                 ? "bg-amber-500/15 text-amber-200 ring-1 ring-amber-500/40"
                 : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
             }`}
           >
-            Personajes y Escenarios ({entities.length})
+            Personajes ({entities.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("voices")}
+            className={`rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+              tab === "voices"
+                ? "bg-emerald-500/15 text-emerald-200 ring-1 ring-emerald-500/40"
+                : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
+            }`}
+          >
+            Voces ({voices.length})
           </button>
           <button
             type="button"
             onClick={() => setTab("seasons")}
-            className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+            className={`rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
               tab === "seasons"
-                ? "bg-amber-500/15 text-amber-200 ring-1 ring-amber-500/40"
+                ? "bg-fuchsia-500/15 text-fuchsia-200 ring-1 ring-fuchsia-500/40"
                 : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
             }`}
           >
             Temporadas ({seasons.length})
           </button>
         </div>
+
+        {notice && (
+          <div
+            className={`mx-4 mt-3 rounded-lg border px-3 py-2 text-[11px] ${
+              notice.kind === "ok"
+                ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+                : "border-rose-500/35 bg-rose-500/10 text-rose-200"
+            }`}
+          >
+            {notice.text}
+          </div>
+        )}
 
         <div className="flex-1 overflow-y-auto p-4">
           {loading ? (
@@ -180,6 +486,27 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                         <p className="mt-1 line-clamp-2 text-[11px] text-slate-400">
                           {ent.visual_prompt_en || "Referencia visual guardada"}
                         </p>
+
+                        {isChar && voices.length > 0 && (
+                          <div className="mt-2 flex items-center gap-1.5">
+                            <Volume2 className="h-3 w-3 shrink-0 text-emerald-400" />
+                            <select
+                              value={ent.linked_voice_slug ?? ""}
+                              disabled={busyKey === `bind:${ent.slug}`}
+                              onChange={(e) => void handleAssignEntityVoice(ent.slug, e.target.value)}
+                              className="w-full rounded-md border border-slate-700/80 bg-[#090b10] px-2 py-1 text-[11px] text-slate-200 outline-none focus:border-emerald-500/60"
+                              aria-label={`Voz asignada a ${ent.name}`}
+                            >
+                              <option value="">Voz automática del personaje</option>
+                              {voices.map((v) => (
+                                <option key={v.slug} value={v.slug}>
+                                  Voz: {v.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+
                         <div className="mt-2 flex items-center gap-1.5">
                           <button
                             type="button"
@@ -212,6 +539,258 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                 })}
               </div>
             )
+          ) : tab === "voices" ? (
+            <div className="space-y-4">
+              {/* Compact Voice Studio Creator */}
+              <div className="rounded-xl border border-slate-800/90 bg-[#10141d] p-3.5">
+                <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#090b10] p-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVoiceMode("record");
+                      setVoiceRefText((prev) => prev || guideTextEs);
+                    }}
+                    className={`flex items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-medium transition ${
+                      voiceMode === "record"
+                        ? "bg-emerald-500/20 text-emerald-200"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    <Mic className="h-3 w-3" />
+                    Grabar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVoiceMode("upload");
+                      setVoiceRefText("");
+                    }}
+                    className={`flex items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-medium transition ${
+                      voiceMode === "upload"
+                        ? "bg-sky-500/20 text-sky-200"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    <Upload className="h-3 w-3" />
+                    Subir
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVoiceMode("design")}
+                    className={`flex items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-medium transition ${
+                      voiceMode === "design"
+                        ? "bg-fuchsia-500/20 text-fuchsia-200"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    <Wand2 className="h-3 w-3" />
+                    Voz IA
+                  </button>
+                </div>
+
+                <div className="mt-3 grid grid-cols-3 gap-2">
+                  <input
+                    type="text"
+                    value={voiceName}
+                    onChange={(e) => setVoiceName(e.target.value)}
+                    placeholder="Nombre (ej. Mi voz)"
+                    maxLength={48}
+                    className="col-span-2 rounded-lg border border-slate-700/80 bg-[#090b10] px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-emerald-500/60"
+                  />
+                  <select
+                    value={voiceGender}
+                    onChange={(e) => setVoiceGender(e.target.value as GenderOption)}
+                    className="rounded-lg border border-slate-700/80 bg-[#090b10] px-2 py-1.5 text-xs text-slate-200 outline-none focus:border-emerald-500/60"
+                  >
+                    <option value="neutral">Neutral</option>
+                    <option value="male">Masculina</option>
+                    <option value="female">Femenina</option>
+                  </select>
+                </div>
+
+                {voiceMode === "record" && (
+                  <div className="mt-3 space-y-2.5">
+                    <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-2.5">
+                      <p className="text-[10px] font-medium uppercase tracking-wider text-emerald-300/90">
+                        Lee esta frase con calma (5–10s)
+                      </p>
+                      <textarea
+                        rows={2}
+                        value={voiceRefText}
+                        onChange={(e) => setVoiceRefText(e.target.value)}
+                        className="mt-1 w-full resize-none bg-transparent text-[11px] leading-relaxed text-slate-200 outline-none"
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {!recording ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleStartRecording()}
+                          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25"
+                        >
+                          <Mic className="h-3.5 w-3.5" />
+                          {recordedBlob ? "Grabar de nuevo" : "Grabar mi voz"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleStopRecording}
+                          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-rose-500/50 bg-rose-500/20 px-3 py-2 text-xs font-medium text-rose-200 transition hover:bg-rose-500/30"
+                        >
+                          <Square className="h-3 w-3 fill-current" />
+                          Detener · 00:{String(recordSeconds).padStart(2, "0")} / 00:{MAX_RECORD_SECONDS}
+                        </button>
+                      )}
+                      {recordedBlob && !recording && (
+                        <button
+                          type="button"
+                          onClick={clearRecordedClip}
+                          className="rounded-lg border border-slate-700/80 p-2 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+                          title="Descartar grabación"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    {recordedUrl && (
+                      <audio controls src={recordedUrl} className="h-8 w-full" />
+                    )}
+                  </div>
+                )}
+
+                {voiceMode === "upload" && (
+                  <div className="mt-3 space-y-2.5">
+                    <label className="flex cursor-pointer items-center justify-between rounded-lg border border-dashed border-slate-700 bg-[#090b10] px-3 py-2.5 text-xs text-slate-300 transition hover:border-sky-500/50">
+                      <span className="truncate">
+                        {uploadFile ? uploadFile.name : "Elegir audio (WAV, MP3, M4A, OGG, WebM)..."}
+                      </span>
+                      <Upload className="ml-2 h-3.5 w-3.5 shrink-0 text-sky-400" />
+                      <input
+                        type="file"
+                        accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac"
+                        className="hidden"
+                        onChange={(e) => setUploadFile(e.target.files?.[0] ?? null)}
+                      />
+                    </label>
+                    <input
+                      type="text"
+                      value={voiceRefText}
+                      onChange={(e) => setVoiceRefText(e.target.value)}
+                      placeholder="Texto hablado (opcional — vacío = transcripción automática)"
+                      className="w-full rounded-lg border border-slate-700/80 bg-[#090b10] px-2.5 py-1.5 text-[11px] text-slate-200 placeholder-slate-500 outline-none focus:border-sky-500/60"
+                    />
+                  </div>
+                )}
+
+                {voiceMode === "design" && (
+                  <div className="mt-3">
+                    <textarea
+                      rows={2}
+                      value={voiceDesignDesc}
+                      onChange={(e) => setVoiceDesignDesc(e.target.value)}
+                      placeholder="Describe el estilo (ej. Voz masculina grave de documental, ritmo tranquilo y cálido)"
+                      maxLength={300}
+                      className="w-full resize-none rounded-lg border border-slate-700/80 bg-[#090b10] px-2.5 py-2 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-fuchsia-500/60"
+                    />
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={submittingVoice || recording}
+                  onClick={() => void handleSaveVoice()}
+                  className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500/20 px-3 py-2 text-xs font-semibold text-emerald-100 ring-1 ring-emerald-500/40 transition hover:bg-emerald-500/30 disabled:opacity-45"
+                >
+                  {submittingVoice ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      {voiceMode === "design" ? "Generando voz IA..." : "Limpiando y guardando..."}
+                    </>
+                  ) : voiceMode === "design" ? (
+                    <>
+                      <Wand2 className="h-3.5 w-3.5" />
+                      Generar y guardar voz IA
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="h-3.5 w-3.5" />
+                      Guardar voz en la Biblia
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {/* Saved Voices List */}
+              {voices.length === 0 ? (
+                <div className="rounded-xl border border-slate-800/80 bg-[#090b10] p-4 text-center text-xs text-slate-400">
+                  <p className="font-medium text-slate-300">Sin voces guardadas todavía</p>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Graba 6 segundos de tu voz o diseña una voz IA arriba y luego escríbela en cualquier chat:
+                    <span className="text-emerald-300"> &ldquo;con mi voz&rdquo;</span> o
+                    <span className="text-emerald-300"> &ldquo;con la voz de Nombre&rdquo;</span>.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {voices.map((v) => {
+                    const badge = SOURCE_LABELS[v.source_kind] ?? SOURCE_LABELS.uploaded;
+                    return (
+                      <div
+                        key={v.id}
+                        className="rounded-xl border border-slate-800/90 bg-[#10141d] p-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <Volume2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                            <p className="truncate text-xs font-semibold text-slate-100">{v.name}</p>
+                            <span className="text-[10px] text-slate-500">
+                              {v.duration_s.toFixed(1)}s
+                            </span>
+                          </div>
+                          <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                        </div>
+
+                        {v.audio_url && (
+                          <audio
+                            controls
+                            preload="none"
+                            src={v.audio_url}
+                            className="mt-2 h-8 w-full"
+                          />
+                        )}
+
+                        <div className="mt-2 flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onInsertPrompt(`con la voz de ${v.name}, `);
+                              onClose();
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/20"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            Usar en chat
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyKey === `voice:${v.slug}`}
+                            onClick={() => void handleDeleteVoice(v.slug)}
+                            className="ml-auto rounded-md p-1.5 text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+                            title="Eliminar voz guardada"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           ) : seasons.length === 0 ? (
             <div className="rounded-xl border border-slate-800/80 bg-[#090b10] p-5 text-center text-xs text-slate-400">
               <p className="font-medium text-slate-300">Aún no hay temporadas registradas</p>

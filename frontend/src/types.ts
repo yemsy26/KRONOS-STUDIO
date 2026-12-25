@@ -340,6 +340,25 @@ export interface SeriesEntityRecord {
   updated_at: string;
   image_url: string | null;
   has_presenter_loop: boolean;
+  linked_voice_slug: string | null;
+}
+
+export type VoiceSourceKind = "recorded" | "uploaded" | "designed";
+
+export interface SeriesVoiceRecord {
+  id: string;
+  name: string;
+  slug: string;
+  source_kind: VoiceSourceKind;
+  wav_path: string;
+  ref_text: string;
+  voice_description: string;
+  gender: "female" | "male" | "neutral";
+  duration_s: number;
+  sample_rate: number;
+  created_at: string;
+  updated_at: string;
+  audio_url: string | null;
 }
 
 export interface SeriesEpisodeRecord {

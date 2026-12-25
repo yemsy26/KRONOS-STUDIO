@@ -560,6 +560,8 @@ _PRODUCTION_DIRECTIVE_RE = re.compile(
     r"(?:,?\s*(?:explicad[oa]|narrad[oa]|hech[oa]|grabado|presentad[oa])?\s*(?:y\s+)?)?"
     r"\b(?:sin\s+m[uú]sica(?:\s+de\s+fondo)?|sin\s+banda\s+sonora|sin\s+efectos(?:\s+de\s+sonido)?|"
     r"sin\s+sfx|sin\s+portada|sin\s+intro|sin\s+car[aá]tula|solo\s+voz|"
+    r"(?:con|usa(?:ndo)?)\s+mi\s+(?:propia\s+)?voz|"
+    r"(?:con\s+la\s+voz(?:\s+de)?|usa(?:ndo)?\s+la\s+voz(?:\s+de)?)\s+[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9_-]+(?:\s+[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9_-]+)?|"
     r"sin\s+subt[ií]tulos?|no\s+subt[ií]tulos?|con\s+subt[ií]tulos?|"
     r"sin\s+wan|modo\s+ligero|(?:en\s+)?formato\s+(?:vertical|horizontal|9:16|16:9)|"
     r"(?:en\s+|con\s+)?picture[- ]in[- ]picture|(?:en\s+|con\s+)?pip)\b",

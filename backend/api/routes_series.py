@@ -1,24 +1,58 @@
-"""Series Bible REST endpoints: list, inspect, preview, and delete persistent characters and sets."""
+"""Series Bible REST endpoints: characters/sets, season episodes, and named reusable voices."""
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+import asyncio
+import tempfile
+from pathlib import Path
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 
 from backend.api.deps import ContainerDep
-from backend.db.series_bible import EntityKind, SeriesEntity
+from backend.audio_engine import AudioScript, DialogueLine, VoiceCharacter
+from backend.audio_engine.voice_studio import (
+    DEFAULT_RECORDING_GUIDE_ES,
+    prepare_voice_sample_wav,
+    transcribe_voice_sample_offline,
+)
+from backend.db.series_bible import EntityKind, SeriesEntity, SeriesVoice, VoiceSourceKind
 
 router = APIRouter(prefix="/api/series", tags=["series"])
+
+
+class AssignEntityVoiceRequest(BaseModel):
+    voice_slug: str | None = None
+
+
+class DesignVoiceRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=48)
+    voice_description: str = Field(min_length=4, max_length=320)
+    gender: Literal["female", "male", "neutral"] = "neutral"
+    sample_text: str = Field(default=DEFAULT_RECORDING_GUIDE_ES, max_length=260)
 
 
 def _serialize_entity(container: ContainerDep, ent: SeriesEntity) -> dict[str, Any]:
     ref_path = container.series_bible.resolve_path(ent.reference_image_path)
     loop_path = container.series_bible.resolve_path(ent.presenter_loop_path)
+    linked_voice = (
+        ent.voice_speaker_id.removeprefix("voice:").strip()
+        if ent.voice_speaker_id.startswith("voice:")
+        else None
+    )
     data = ent.model_dump()
     data["image_url"] = f"/api/series/entities/{ent.slug}/image" if ref_path is not None else None
     data["has_presenter_loop"] = loop_path is not None
+    data["linked_voice_slug"] = linked_voice or None
+    return data
+
+
+def _serialize_voice(container: ContainerDep, voice: SeriesVoice) -> dict[str, Any]:
+    wav_p = container.series_bible.resolve_path(voice.wav_path)
+    data = voice.model_dump()
+    data["audio_url"] = f"/api/series/voices/{voice.slug}/audio" if wav_p is not None else None
     return data
 
 
@@ -45,6 +79,22 @@ async def get_series_entity_image(slug: str, container: ContainerDep) -> FileRes
     if path is None or not path.exists():
         raise HTTPException(status_code=404, detail="Imagen de referencia no encontrada en disco.")
     return FileResponse(path)
+
+
+@router.patch("/entities/{slug}/voice")
+async def assign_series_entity_voice(
+    slug: str,
+    payload: AssignEntityVoiceRequest,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    """Bind or unbind a named reusable voice to a saved character/presenter."""
+    try:
+        updated = container.series_bible.assign_voice_to_entity(slug, payload.voice_slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Personaje no encontrado en la Biblia de Serie.")
+    return {"entity": _serialize_entity(container, updated)}
 
 
 @router.delete("/entities/{slug}")
@@ -76,3 +126,169 @@ async def delete_series_episodes(series_slug: str, container: ContainerDep) -> d
     if removed == 0:
         raise HTTPException(status_code=404, detail="Serie no encontrada en el historial de episodios.")
     return {"deleted": True, "series_slug": series_slug, "removed_count": removed}
+
+
+# ── Named Reusable Voice Library (`Biblia -> Voces`) ──
+
+
+@router.get("/voices")
+async def list_series_voices(container: ContainerDep) -> dict[str, Any]:
+    """List all saved reusable voices (recorded mic, uploaded audio, or AI-designed)."""
+    items = container.series_bible.list_voices()
+    return {
+        "voices": [_serialize_voice(container, v) for v in items],
+        "count": len(items),
+        "guide_text_es": DEFAULT_RECORDING_GUIDE_ES,
+    }
+
+
+@router.get("/voices/{slug}/audio")
+async def get_series_voice_audio(slug: str, container: ContainerDep) -> FileResponse:
+    """Serve the clean 24 kHz mono WAV reference clip for preview playback."""
+    voice = container.series_bible.get_voice_by_slug(slug)
+    if voice is None:
+        raise HTTPException(status_code=404, detail="Voz no encontrada en la Biblia de Serie.")
+    path = container.series_bible.resolve_path(voice.wav_path)
+    if path is None or not path.exists():
+        raise HTTPException(status_code=404, detail="Archivo de audio no encontrado en disco.")
+    return FileResponse(path, media_type="audio/wav", filename=f"{voice.slug}.wav")
+
+
+@router.post("/voices/upload")
+async def upload_or_record_series_voice(
+    container: ContainerDep,
+    file: Annotated[UploadFile, File()],
+    name: Annotated[str, Form()],
+    ref_text: Annotated[str, Form()] = "",
+    gender: Annotated[Literal["female", "male", "neutral"], Form()] = "neutral",
+    source_kind: Annotated[VoiceSourceKind, Form()] = "recorded",
+) -> dict[str, Any]:
+    """Clean, normalize, auto-transcribe (if needed), and save a recorded/uploaded voice for F5-TTS cloning."""
+    clean_name = name.strip()
+    if len(clean_name) < 2:
+        raise HTTPException(status_code=422, detail="Escribe un nombre válido para la voz (mín. 2 caracteres).")
+    raw_bytes = await file.read()
+    if not raw_bytes or len(raw_bytes) < 256:
+        raise HTTPException(status_code=422, detail="El archivo de audio está vacío.")
+    if len(raw_bytes) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="El audio supera el límite de 25 MB.")
+
+    container.settings.ensure_data_dirs()
+    container.settings.temp_dir.mkdir(parents=True, exist_ok=True)
+    ext = Path(file.filename or "sample.webm").suffix.lower() or ".webm"
+    with tempfile.TemporaryDirectory(dir=str(container.settings.temp_dir)) as td:
+        td_path = Path(td)
+        raw_in = td_path / f"input{ext}"
+        raw_in.write_bytes(raw_bytes)
+        clean_wav = td_path / "clean_24k.wav"
+        try:
+            prep = await asyncio.to_thread(
+                prepare_voice_sample_wav,
+                input_audio_path=raw_in,
+                output_wav_path=clean_wav,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        final_ref_text = ref_text.strip()
+        auto_transcribed = False
+        if len(final_ref_text) < 4:
+            detected = await transcribe_voice_sample_offline(
+                wav_path=clean_wav,
+                runtime_python=container.settings.comfyui_python,
+                language="es",
+            )
+            if len(detected) >= 4:
+                final_ref_text = detected
+                auto_transcribed = True
+            else:
+                final_ref_text = DEFAULT_RECORDING_GUIDE_ES
+
+        saved = container.series_bible.upsert_voice(
+            name=clean_name,
+            source_kind=source_kind if source_kind in ("recorded", "uploaded") else "uploaded",
+            source_wav_path=clean_wav,
+            ref_text=final_ref_text,
+            voice_description=f"Voz personalizada '{clean_name}'",
+            gender=gender,
+            duration_s=float(prep["duration_s"]),
+            sample_rate=int(prep["sample_rate"]),
+        )
+    return {
+        "voice": _serialize_voice(container, saved),
+        "auto_transcribed": auto_transcribed,
+    }
+
+
+@router.post("/voices/design")
+async def design_ai_series_voice(
+    payload: DesignVoiceRequest,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    """Generate a reusable named AI voice sample via Qwen3-TTS VoiceDesign and save it for F5-TTS cloning."""
+    if container.jobs.active_job is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Espera a que termine la generación activa antes de diseñar una nueva voz IA.",
+        )
+    caps = container.orchestrator.tts_client.detect_capabilities()
+    if not caps.get("available"):
+        raise HTTPException(
+            status_code=503,
+            detail="El motor local de voces (Qwen3-TTS / F5-TTS) no está disponible.",
+        )
+
+    sample_text = payload.sample_text.strip() or DEFAULT_RECORDING_GUIDE_ES
+    gender_en = (
+        "adult female" if payload.gender == "female" else ("adult male" if payload.gender == "male" else "adult")
+    )
+    style_desc = (
+        f"Clear studio Spanish {gender_en} voice: {payload.voice_description.strip()}. "
+        "Natural broadcast clarity, steady pacing, clean studio microphone."
+    )
+    script = AudioScript(
+        foley_prompt="clean studio room tone",
+        cast=[VoiceCharacter(speaker_id="custom_voice", voice_description=style_desc, language="Spanish")],
+        dialogue_lines=[DialogueLine(speaker_id="custom_voice", text=sample_text, start_s=0.0, on_camera=False)],
+        music_prompt="",
+    )
+
+    container.settings.ensure_data_dirs()
+    container.settings.temp_dir.mkdir(parents=True, exist_ok=True)
+    async with container.vram.gpu_lock:
+        await container.vram.release_comfyui(free_memory=True)
+        with tempfile.TemporaryDirectory(dir=str(container.settings.temp_dir)) as td:
+            td_path = Path(td)
+            lines = await container.orchestrator.tts_client.synthesize_script(
+                script=script,
+                output_dir=td_path / "tts",
+                voice_references={},
+            )
+            if not lines or not lines[0].wav_path.exists():
+                raise HTTPException(status_code=500, detail="No se pudo sintetizar la muestra de voz IA.")
+            clean_wav = td_path / "designed_24k.wav"
+            prep = await asyncio.to_thread(
+                prepare_voice_sample_wav,
+                input_audio_path=lines[0].wav_path,
+                output_wav_path=clean_wav,
+            )
+            saved = container.series_bible.upsert_voice(
+                name=payload.name.strip(),
+                source_kind="designed",
+                source_wav_path=clean_wav,
+                ref_text=sample_text,
+                voice_description=style_desc,
+                gender=payload.gender,
+                duration_s=float(prep["duration_s"]),
+                sample_rate=int(prep["sample_rate"]),
+            )
+    return {"voice": _serialize_voice(container, saved)}
+
+
+@router.delete("/voices/{slug}")
+async def delete_series_voice(slug: str, container: ContainerDep) -> dict[str, Any]:
+    """Delete a saved named voice and unbind any characters linked to it."""
+    deleted = container.series_bible.delete_voice(slug)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Voz no encontrada en la Biblia de Serie.")
+    return {"deleted": True, "slug": slug}

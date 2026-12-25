@@ -753,6 +753,16 @@ class KronosOrchestrator:
                 if (chat_id and allow_voice_clone)
                 else {}
             )
+            # Honor explicit named voices from Biblia ('con la voz de Carlos', 'con mi voz') in cinema videos too
+            named_voice = self.series_bible.find_matching_voice(user_prompt)
+            if named_voice is not None and script.cast:
+                nv_wav = self.series_bible.resolve_path(named_voice.wav_path)
+                if nv_wav is not None and nv_wav.exists():
+                    primary_sid = script.cast[0].speaker_id
+                    voice_refs[primary_sid] = {
+                        "ref_wav": str(nv_wav.resolve()),
+                        "ref_text": named_voice.ref_text,
+                    }
             tts_engine_label = (
                 "F5-TTS Spanish (clonación consistente) + Qwen3-TTS"
                 if voice_refs

@@ -7,6 +7,8 @@ from backend.db.series_bible import (
     SeriesBibleStore,
     SeriesEntity,
     SeriesEpisode,
+    SeriesVoice,
+    VoiceSourceKind,
     detect_explicit_save_entity_command,
     slugify_entity_name,
 )
@@ -19,6 +21,8 @@ __all__ = [
     "SeriesBibleStore",
     "SeriesEntity",
     "SeriesEpisode",
+    "SeriesVoice",
+    "VoiceSourceKind",
     "detect_explicit_save_entity_command",
     "slugify_entity_name",
     "utc_now_iso",

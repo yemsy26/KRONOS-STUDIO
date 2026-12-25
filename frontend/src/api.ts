@@ -16,6 +16,7 @@ import type {
   QualityPresetId,
   SeriesEntityRecord,
   SeriesEpisodeRecord,
+  SeriesVoiceRecord,
   SystemStatus,
   TelemetryPayload,
   VideoEngineId,
@@ -206,6 +207,72 @@ export const api = {
   deleteSeriesEntity: (slug: string) =>
     requestJson<{ deleted: boolean; slug: string }>(
       `/api/series/entities/${encodeURIComponent(slug)}`,
+      { method: "DELETE" },
+    ),
+  assignEntityVoice: async (
+    entitySlug: string,
+    voiceSlug: string | null,
+  ): Promise<SeriesEntityRecord> => {
+    const data = await requestJson<{ entity: SeriesEntityRecord }>(
+      `/api/series/entities/${encodeURIComponent(entitySlug)}/voice`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ voice_slug: voiceSlug }),
+      },
+    );
+    return data.entity;
+  },
+  listSeriesVoices: async (): Promise<{
+    voices: SeriesVoiceRecord[];
+    guide_text_es: string;
+  }> => {
+    const data = await requestJson<{
+      voices: SeriesVoiceRecord[];
+      guide_text_es?: string;
+    }>("/api/series/voices");
+    return {
+      voices: data.voices,
+      guide_text_es: data.guide_text_es ?? "",
+    };
+  },
+  uploadSeriesVoice: async (payload: {
+    file: Blob;
+    filename: string;
+    name: string;
+    ref_text?: string;
+    gender?: "female" | "male" | "neutral";
+    source_kind?: "recorded" | "uploaded";
+  }): Promise<{ voice: SeriesVoiceRecord; auto_transcribed: boolean }> => {
+    const form = new FormData();
+    form.append("file", payload.file, payload.filename);
+    form.append("name", payload.name);
+    form.append("ref_text", payload.ref_text ?? "");
+    form.append("gender", payload.gender ?? "neutral");
+    form.append("source_kind", payload.source_kind ?? "recorded");
+    return requestJson<{ voice: SeriesVoiceRecord; auto_transcribed: boolean }>(
+      "/api/series/voices/upload",
+      {
+        method: "POST",
+        body: form,
+      },
+    );
+  },
+  designSeriesVoice: async (payload: {
+    name: string;
+    voice_description: string;
+    gender?: "female" | "male" | "neutral";
+    sample_text?: string;
+  }): Promise<{ voice: SeriesVoiceRecord }> => {
+    return requestJson<{ voice: SeriesVoiceRecord }>("/api/series/voices/design", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteSeriesVoice: (slug: string) =>
+    requestJson<{ deleted: boolean; slug: string }>(
+      `/api/series/voices/${encodeURIComponent(slug)}`,
       { method: "DELETE" },
     ),
   listSeriesEpisodes: async (seriesSlug?: string): Promise<SeriesEpisodeRecord[]> => {

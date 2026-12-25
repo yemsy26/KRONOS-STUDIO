@@ -141,3 +141,21 @@ CREATE INDEX IF NOT EXISTS idx_series_episodes_slug
 
 CREATE INDEX IF NOT EXISTS idx_series_episodes_chat
     ON series_episodes (chat_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS series_voices (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    slug TEXT NOT NULL UNIQUE,
+    source_kind TEXT NOT NULL DEFAULT 'uploaded' CHECK (source_kind IN ('recorded', 'uploaded', 'designed')),
+    wav_path TEXT NOT NULL DEFAULT '',
+    ref_text TEXT NOT NULL DEFAULT '',
+    voice_description TEXT NOT NULL DEFAULT '',
+    gender TEXT NOT NULL DEFAULT 'neutral',
+    duration_s REAL NOT NULL DEFAULT 0.0,
+    sample_rate INTEGER NOT NULL DEFAULT 24000,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_series_voices_updated
+    ON series_voices (updated_at DESC);

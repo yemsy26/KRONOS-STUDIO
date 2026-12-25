@@ -1,0 +1,156 @@
+"""0-VRAM voice sample studio: FFmpeg noise-cleaning/normalization + offline faster-whisper transcription."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import subprocess
+import tempfile
+import wave
+from pathlib import Path
+from typing import Any
+
+from backend.image_engine.video_utils import find_ffmpeg_executable
+
+DEFAULT_RECORDING_GUIDE_ES = (
+    "Hola, esta es mi voz oficial en Kronos Studio para narrar series, "
+    "tutoriales y episodios con total claridad."
+)
+
+
+def probe_wav_info(wav_path: Path) -> tuple[float, int]:
+    """Return `(duration_s, sample_rate)` of a PCM WAV file."""
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = int(wf.getframerate() or 24000)
+        frames = int(wf.getnframes() or 0)
+        return round(frames / float(max(1, sr)), 2), sr
+
+
+def prepare_voice_sample_wav(
+    *,
+    input_audio_path: Path,
+    output_wav_path: Path,
+    max_duration_s: float = 11.5,
+    timeout_sec: float = 45.0,
+) -> dict[str, Any]:
+    """Convert any uploaded/recorded audio (webm/ogg/mp3/m4a/wav) into a clean 24 kHz mono F5-TTS ref WAV."""
+    src = Path(input_audio_path)
+    if not src.exists() or src.stat().st_size < 256:
+        raise ValueError("El archivo de audio está vacío o dañado.")
+
+    dest = Path(output_wav_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg = find_ffmpeg_executable()
+
+    # Pass 1: studio voice filter chain (highpass 80 Hz + light denoise + trim silence + normalize)
+    af_clean = (
+        "highpass=f=80,lowpass=f=11000,afftdn=nf=-25,"
+        "silenceremove=start_periods=1:start_threshold=-42dB:start_silence=0.12:"
+        "stop_periods=-1:stop_duration=0.45:stop_threshold=-42dB,"
+        "loudnorm=I=-16:TP=-1.5:LRA=11"
+    )
+    af_fallback = "highpass=f=80,lowpass=f=11000,loudnorm=I=-16:TP=-1.5:LRA=11"
+
+    def _run_ffmpeg(af_chain: str) -> subprocess.CompletedProcess[str]:
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(src),
+            "-vn",
+            "-t",
+            f"{max(2.0, float(max_duration_s)):.2f}",
+            "-af",
+            af_chain,
+            "-ac",
+            "1",
+            "-ar",
+            "24000",
+            "-c:a",
+            "pcm_s16le",
+            str(dest),
+        ]
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
+
+    proc = _run_ffmpeg(af_clean)
+    dur_s = 0.0
+    sr = 24000
+    if proc.returncode == 0 and dest.exists() and dest.stat().st_size > 2048:
+        try:
+            dur_s, sr = probe_wav_info(dest)
+        except (OSError, wave.Error):
+            dur_s = 0.0
+
+    # If aggressive silence-trim over-trimmed a quiet mic recording, retry without silence trim
+    if dur_s < 1.0:
+        proc = _run_ffmpeg(af_fallback)
+        if proc.returncode != 0 or not dest.exists() or dest.stat().st_size <= 2048:
+            err = (proc.stderr or proc.stdout or "formato de audio no compatible").strip()[:240]
+            raise ValueError(f"No se pudo procesar el audio: {err}")
+        dur_s, sr = probe_wav_info(dest)
+
+    if dur_s < 1.0:
+        dest.unlink(missing_ok=True)
+        raise ValueError(
+            "La grabación es demasiado corta (mínimo 1.5s; ideal 4–10s hablando con claridad)."
+        )
+
+    return {
+        "wav_path": dest,
+        "duration_s": dur_s,
+        "sample_rate": sr,
+        "size_bytes": dest.stat().st_size,
+    }
+
+
+async def transcribe_voice_sample_offline(
+    *,
+    wav_path: Path,
+    runtime_python: Path,
+    language: str = "es",
+    timeout_sec: float = 45.0,
+) -> str:
+    """Auto-transcribe a short voice reference WAV on CPU via faster-whisper (0 VRAM)."""
+    if not wav_path.exists() or not runtime_python.exists():
+        return ""
+
+    script = (
+        "import json, sys\n"
+        "from faster_whisper import WhisperModel\n"
+        "wav_p, out_p, lang = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "m = WhisperModel('base', device='cpu', compute_type='int8', cpu_threads=3, local_files_only=True)\n"
+        "segs, _ = m.transcribe(wav_p, language=lang, beam_size=3, condition_on_previous_text=False)\n"
+        "txt = ' '.join(s.text.strip() for s in segs if s.text.strip()).strip()\n"
+        "open(out_p, 'w', encoding='utf-8').write(json.dumps({'text': txt}, ensure_ascii=False))\n"
+    )
+    with tempfile.TemporaryDirectory(dir=str(wav_path.parent)) as td:
+        td_path = Path(td)
+        py_file = td_path / "transcribe_ref.py"
+        out_file = td_path / "out.json"
+        py_file.write_text(script, encoding="utf-8")
+        proc = await asyncio.create_subprocess_exec(
+            str(runtime_python),
+            str(py_file),
+            str(wav_path),
+            str(out_file),
+            language,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return ""
+        if proc.returncode != 0 or not out_file.exists():
+            return ""
+        try:
+            data = json.loads(out_file.read_text(encoding="utf-8"))
+            return re.sub(r"\s+", " ", str(data.get("text") or "")).strip()[:320]
+        except (OSError, ValueError):
+            return ""

@@ -15,6 +15,22 @@ from pydantic import BaseModel, Field
 from backend.db.database import Database, utc_now_iso
 
 EntityKind = Literal["character", "set"]
+VoiceSourceKind = Literal["recorded", "uploaded", "designed"]
+
+_MY_VOICE_CUES: tuple[str, ...] = (
+    "con mi voz",
+    "usa mi voz",
+    "usando mi voz",
+    "mi propia voz",
+    "la voz mía",
+    "la voz mia",
+)
+
+_VOICE_MENTION_RE = re.compile(
+    r"\b(?:con\s+la\s+voz(?:\s+de)?|usa(?:ndo)?\s+la\s+voz(?:\s+de)?|voz(?:\s+de)?)\s+"
+    r"[\"“«]?([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 ._-]{1,36})[\"”»]?",
+    re.IGNORECASE,
+)
 
 _REUSE_PRESENTER_CUES: tuple[str, ...] = (
     "mi presentador",
@@ -79,6 +95,23 @@ class SeriesEntity(BaseModel):
     updated_at: str = ""
 
 
+class SeriesVoice(BaseModel):
+    """Reusable named voice profile (recorded mic, uploaded audio, or AI-designed) for F5-TTS cloning."""
+
+    id: str
+    name: str
+    slug: str
+    source_kind: VoiceSourceKind = "uploaded"
+    wav_path: str = ""
+    ref_text: str = ""
+    voice_description: str = ""
+    gender: Literal["female", "male", "neutral"] = "neutral"
+    duration_s: float = 0.0
+    sample_rate: int = 24000
+    created_at: str = ""
+    updated_at: str = ""
+
+
 class SeriesEpisode(BaseModel):
     """Persisted episode record enabling multi-episode season continuity across turns and chats."""
 
@@ -119,9 +152,11 @@ class SeriesBibleStore:
         self.db = db
         self.data_path = Path(data_path)
         self.assets_dir = self.data_path / "series_bible"
+        self.voices_dir = self.assets_dir / "voices"
 
     def ensure_dirs(self) -> None:
         self.assets_dir.mkdir(parents=True, exist_ok=True)
+        self.voices_dir.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
     def _row_to_entity(row: Any) -> SeriesEntity:
@@ -471,3 +506,218 @@ class SeriesBibleStore:
 
         # 3. Fallback to most recently created series globally
         return self.list_episodes(series_slug=all_eps[0].series_slug)
+
+    # ── Named Reusable Voice Library (`series_voices`) ──
+
+    @staticmethod
+    def _row_to_voice(row: Any) -> SeriesVoice:
+        raw_gender = str(row["gender"] or "neutral").lower()
+        gender: Literal["female", "male", "neutral"] = (
+            raw_gender if raw_gender in ("female", "male", "neutral") else "neutral"  # type: ignore[assignment]
+        )
+        raw_src = str(row["source_kind"] or "uploaded").lower()
+        src_kind: VoiceSourceKind = (
+            raw_src if raw_src in ("recorded", "uploaded", "designed") else "uploaded"  # type: ignore[assignment]
+        )
+        return SeriesVoice(
+            id=str(row["id"]),
+            name=str(row["name"]),
+            slug=str(row["slug"]),
+            source_kind=src_kind,
+            wav_path=str(row["wav_path"] or ""),
+            ref_text=str(row["ref_text"] or ""),
+            voice_description=str(row["voice_description"] or ""),
+            gender=gender,
+            duration_s=float(row["duration_s"] or 0.0),
+            sample_rate=int(row["sample_rate"] or 24000),
+            created_at=str(row["created_at"] or ""),
+            updated_at=str(row["updated_at"] or ""),
+        )
+
+    def list_voices(self) -> list[SeriesVoice]:
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM series_voices ORDER BY updated_at DESC;"
+            ).fetchall()
+        return [self._row_to_voice(r) for r in rows]
+
+    def get_voice_by_slug(self, slug: str) -> SeriesVoice | None:
+        clean_slug = slugify_entity_name(slug)
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM series_voices WHERE slug = ?;",
+                (clean_slug,),
+            ).fetchone()
+        return self._row_to_voice(row) if row else None
+
+    def upsert_voice(
+        self,
+        *,
+        name: str,
+        source_kind: VoiceSourceKind = "uploaded",
+        source_wav_path: Path,
+        ref_text: str,
+        voice_description: str = "",
+        gender: Literal["female", "male", "neutral"] = "neutral",
+        duration_s: float = 0.0,
+        sample_rate: int = 24000,
+    ) -> SeriesVoice:
+        """Persist a named reusable voice clip inside `data/series_bible/voices/` and SQLite."""
+        self.ensure_dirs()
+        clean_name = re.sub(r"\s+", " ", (name or "").strip())[:48] or "Mi Voz"
+        slug = slugify_entity_name(clean_name)
+        existing = self.get_voice_by_slug(slug)
+        now = utc_now_iso()
+
+        src = Path(source_wav_path)
+        if not src.exists() or src.stat().st_size < 1024:
+            raise FileNotFoundError(f"Muestra WAV inválida para voz '{clean_name}': {src}")
+        dest_wav = self.voices_dir / f"{slug}.wav"
+        if src.resolve() != dest_wav.resolve():
+            shutil.copy2(src, dest_wav)
+        rel_wav = f"series_bible/voices/{dest_wav.name}"
+        clean_ref = re.sub(r"\s+", " ", (ref_text or "").strip())[:320]
+
+        with self.db.transaction() as conn:
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE series_voices
+                    SET name = ?, source_kind = ?, wav_path = ?, ref_text = ?,
+                        voice_description = ?, gender = ?, duration_s = ?, sample_rate = ?, updated_at = ?
+                    WHERE slug = ?;
+                    """,
+                    (
+                        clean_name,
+                        source_kind,
+                        rel_wav,
+                        clean_ref,
+                        voice_description.strip()[:320],
+                        gender,
+                        round(float(duration_s), 2),
+                        int(sample_rate or 24000),
+                        now,
+                        slug,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO series_voices (
+                        id, name, slug, source_kind, wav_path, ref_text,
+                        voice_description, gender, duration_s, sample_rate, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        uuid.uuid4().hex,
+                        clean_name,
+                        slug,
+                        source_kind,
+                        rel_wav,
+                        clean_ref,
+                        voice_description.strip()[:320],
+                        gender,
+                        round(float(duration_s), 2),
+                        int(sample_rate or 24000),
+                        now,
+                        now,
+                    ),
+                )
+        saved = self.get_voice_by_slug(slug)
+        assert saved is not None
+        return saved
+
+    def delete_voice(self, slug: str) -> bool:
+        existing = self.get_voice_by_slug(slug)
+        if not existing:
+            return False
+        p = self.resolve_path(existing.wav_path)
+        if p is not None and self.assets_dir.resolve() in p.parents:
+            p.unlink(missing_ok=True)
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM series_voices WHERE slug = ?;", (existing.slug,))
+            # Unbind any character pointing to this deleted named voice
+            conn.execute(
+                "UPDATE series_entities SET voice_speaker_id = 'presenter_' || slug WHERE voice_speaker_id = ?;",
+                (f"voice:{existing.slug}",),
+            )
+        return True
+
+    def assign_voice_to_entity(self, entity_slug: str, voice_slug: str | None) -> SeriesEntity | None:
+        """Bind (or unbind when `voice_slug` is None/empty) a named SeriesVoice to a character."""
+        ent = self.get_by_slug(entity_slug)
+        if ent is None:
+            return None
+        if voice_slug:
+            voice = self.get_voice_by_slug(voice_slug)
+            if voice is None:
+                raise ValueError(f"Voz '{voice_slug}' no encontrada.")
+            new_speaker_id = f"voice:{voice.slug}"
+            new_desc = voice.voice_description or ent.voice_description
+            new_gender = voice.gender if voice.gender != "neutral" else ent.gender
+        else:
+            new_speaker_id = f"presenter_{ent.slug}" if ent.kind == "character" else ""
+            new_desc = ent.voice_description
+            new_gender = ent.gender
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE series_entities
+                SET voice_speaker_id = ?, voice_description = ?, gender = ?, updated_at = ?
+                WHERE slug = ?;
+                """,
+                (new_speaker_id, new_desc, new_gender, now, ent.slug),
+            )
+        return self.get_by_slug(ent.slug)
+
+    def resolve_entity_linked_voice(self, entity: SeriesEntity | None) -> SeriesVoice | None:
+        """Return the named `SeriesVoice` explicitly bound to `entity`, if any."""
+        if entity is None or not entity.voice_speaker_id.startswith("voice:"):
+            return None
+        v_slug = entity.voice_speaker_id.removeprefix("voice:").strip()
+        voice = self.get_voice_by_slug(v_slug)
+        if voice is None:
+            return None
+        wav_p = self.resolve_path(voice.wav_path)
+        return voice if (wav_p is not None and wav_p.exists()) else None
+
+    def find_matching_voice(self, prompt: str) -> SeriesVoice | None:
+        """Match a saved named voice mentioned in `prompt` ('con la voz de Carlos', 'con mi voz', etc.)."""
+        voices = [v for v in self.list_voices() if self.resolve_path(v.wav_path) is not None]
+        if not voices:
+            return None
+
+        plain_prompt = f" {_strip_accents(prompt)} "
+
+        # 1. Explicit voice name match (longest name first so 'Voz Carlos Epica' beats 'Carlos')
+        for v in sorted(voices, key=lambda x: len(x.name), reverse=True):
+            plain_name = _strip_accents(v.name)
+            if not plain_name:
+                continue
+            # Require either voice cue in prompt or exact 'voz <name>' / 'voz de <name>' phrase
+            if (
+                f" voz de {plain_name} " in plain_prompt
+                or f" voz {plain_name} " in plain_prompt
+                or (" voz " in plain_prompt and f" {plain_name} " in plain_prompt)
+            ):
+                return v
+
+        # 2. Match explicit regex capture against slugs
+        m = _VOICE_MENTION_RE.search(prompt or "")
+        if m:
+            raw_cand = _strip_accents(m.group(1))
+            for v in voices:
+                pn = _strip_accents(v.name)
+                if pn and raw_cand.startswith(pn):
+                    return v
+
+        # 3. "con mi voz" / "usa mi voz" -> prefer recorded mic voice, then 'mi_voz', then most recent
+        if any(cue in plain_prompt for cue in _MY_VOICE_CUES):
+            recorded = [v for v in voices if v.source_kind == "recorded"]
+            if recorded:
+                return recorded[0]
+            by_slug = next((v for v in voices if v.slug == "mi_voz"), None)
+            return by_slug or voices[0]
+
+        return None

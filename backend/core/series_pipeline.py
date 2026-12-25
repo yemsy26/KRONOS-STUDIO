@@ -328,7 +328,7 @@ async def run_hybrid_series_pipeline(
                 },
             )
 
-            # ── Stage 2: Audio-First Spanish Narration (cross-chat persistent voice when presenter active) ──
+            # ── Stage 2: Audio-First Spanish Narration (named reusable voice or cross-chat presenter voice) ──
             orch._check_cancelled(gen_id)
             presenter_slug = (
                 saved_char.slug
@@ -340,15 +340,58 @@ async def run_hybrid_series_pipeline(
                 if (plan.wants_presenter and presenter_slug)
                 else chat_id
             )
-            speaker_id = (
-                saved_char.voice_speaker_id
-                if (saved_char is not None and saved_char.voice_speaker_id)
-                else (f"presenter_{presenter_slug}" if (plan.wants_presenter and presenter_slug) else "narrador")
+            explicit_named_voice = orch.series_bible.find_matching_voice(user_prompt)
+            linked_entity_voice = (
+                orch.series_bible.resolve_entity_linked_voice(saved_char)
+                if saved_char is not None
+                else None
             )
+            active_named_voice = explicit_named_voice or linked_entity_voice
+            named_voice_wav = (
+                orch.series_bible.resolve_path(active_named_voice.wav_path)
+                if active_named_voice is not None
+                else None
+            )
+            if named_voice_wav is None or not named_voice_wav.exists():
+                active_named_voice = None
+                named_voice_wav = None
+
+            if active_named_voice is not None:
+                speaker_id = f"voice_{active_named_voice.slug}"
+            elif (
+                saved_char is not None
+                and saved_char.voice_speaker_id
+                and not saved_char.voice_speaker_id.startswith("voice:")
+            ):
+                speaker_id = saved_char.voice_speaker_id
+            elif plan.wants_presenter and presenter_slug:
+                speaker_id = f"presenter_{presenter_slug}"
+            else:
+                speaker_id = "narrador"
+
+            if saved_char is not None and saved_char.voice_speaker_id.startswith("voice:"):
+                persisted_voice_speaker_id = saved_char.voice_speaker_id
+            elif (
+                saved_char is None
+                and explicit_named_voice is not None
+                and active_named_voice is explicit_named_voice
+            ):
+                persisted_voice_speaker_id = f"voice:{explicit_named_voice.slug}"
+            else:
+                persisted_voice_speaker_id = (
+                    saved_char.voice_speaker_id
+                    if (saved_char is not None and saved_char.voice_speaker_id)
+                    else (f"presenter_{presenter_slug}" if (plan.wants_presenter and presenter_slug) else "narrador")
+                )
 
             st_tts = await begin_stage(
                 "audio_tts",
-                f"Grabando narración Audio-First ({len(plan.beats)} bloques con F5-TTS)...",
+                (
+                    f"Grabando narración Audio-First con voz '{active_named_voice.name}' "
+                    f"({len(plan.beats)} bloques con F5-TTS)..."
+                    if active_named_voice is not None
+                    else f"Grabando narración Audio-First ({len(plan.beats)} bloques con F5-TTS)..."
+                ),
             )
             voice_desc = (
                 saved_char.voice_description
@@ -388,11 +431,19 @@ async def run_hybrid_series_pipeline(
                 cast=narrator_cast,
                 music_prompt=plan.music_prompt_en,
             )
-            voice_refs = orch.voice_bank.resolve_references_for_script(
-                chat_id=voice_scope_id,
-                script=audio_script,
-                allow_single_fallback=True,
-            )
+            if active_named_voice is not None and named_voice_wav is not None:
+                voice_refs = {
+                    speaker_id: {
+                        "ref_wav": str(named_voice_wav.resolve()),
+                        "ref_text": active_named_voice.ref_text,
+                    }
+                }
+            else:
+                voice_refs = orch.voice_bank.resolve_references_for_script(
+                    chat_id=voice_scope_id,
+                    script=audio_script,
+                    allow_single_fallback=True,
+                )
             tts_dir = series_tmp / "tts"
             tts_dir.mkdir(parents=True, exist_ok=True)
             synthesized: list[SynthesizedLine] = []
@@ -510,13 +561,20 @@ async def run_hybrid_series_pipeline(
             await end_stage(
                 st_tts,
                 "audio_tts",
-                f"Locución lista ({len(synthesized)}/{len(plan.beats)} bloques · ~{planned_total_s:.1f}s totales).",
+                (
+                    f"Locución lista con voz '{active_named_voice.name}' "
+                    f"({len(synthesized)}/{len(plan.beats)} bloques · ~{planned_total_s:.1f}s totales)."
+                    if active_named_voice is not None
+                    else f"Locución lista ({len(synthesized)}/{len(plan.beats)} bloques · ~{planned_total_s:.1f}s totales)."
+                ),
                 status="completed" if synthesized else "skipped",
                 details={
                     "synthesized_lines": len(synthesized),
                     "beat_durations_s": beat_durations,
                     "voice_scope_id": voice_scope_id,
                     "voice_reused": bool(voice_refs),
+                    "voice_name": active_named_voice.name if active_named_voice is not None else None,
+                    "voice_slug": active_named_voice.slug if active_named_voice is not None else None,
                 },
             )
 
@@ -823,7 +881,7 @@ async def run_hybrid_series_pipeline(
                                     )
                                     else None
                                 ),
-                                voice_speaker_id=speaker_id,
+                                voice_speaker_id=persisted_voice_speaker_id,
                                 voice_description=voice_desc,
                                 gender=plan.narrator_gender,
                                 chat_id=chat_id,
@@ -897,7 +955,7 @@ async def run_hybrid_series_pipeline(
                             else None
                         ),
                         source_loop_path=persist_new_loop,
-                        voice_speaker_id=speaker_id,
+                        voice_speaker_id=persisted_voice_speaker_id,
                         voice_description=voice_desc,
                         gender=plan.narrator_gender,
                         chat_id=chat_id,
@@ -1405,6 +1463,8 @@ async def run_hybrid_series_pipeline(
                 "presenter_loop_reused": presenter_loop_reused,
                 "presenter_lipsynced": presenter_lipsynced,
                 "presenter_avatar_engine": presenter_avatar_engine or None,
+                "voice_name": active_named_voice.name if active_named_voice is not None else None,
+                "voice_slug": active_named_voice.slug if active_named_voice is not None else None,
                 "set_name": saved_set_entity.name if saved_set_entity else "",
                 "audio_has_dialogue": bool(aligned_lines),
                 "audio_has_sfx": sfx_path is not None,
@@ -1444,11 +1504,16 @@ async def run_hybrid_series_pipeline(
                 if recorded_ep.episode_number >= 2
                 else ""
             )
+            voice_note = (
+                f" Voz '{active_named_voice.name}'."
+                if active_named_voice is not None
+                else ""
+            )
             assistant_msg = orch.repo.add_message(
                 chat_id=chat_id,
                 role="assistant",
                 content=(
-                    f"{plan.assistant_reply_es}{ep_note}{presenter_note} "
+                    f"{plan.assistant_reply_es}{ep_note}{presenter_note}{voice_note} "
                     f"({len(plan.beats)} bloques · {final_dur_ms / 1000.0:.1f}s @ {final_fps} fps · {final_w}×{final_h})."
                 ),
             )
