@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title KRONOS STUDIO (V1)
+title KRONOS STUDIO
 cd /d "%~dp0"
 
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_kronos.ps1" -OpenBrowser %*

@@ -105,7 +105,7 @@ class Settings(BaseSettings):
     def require_kaggle_launcher(self):
         if self.kronos_kaggle:
             if os.getenv("CUDA_VISIBLE_DEVICES") != "-1" or self.comfyui_base_url != "http://127.0.0.1:18188":
-                raise ValueError("Usa INICIAR_KRONOS_T4.bat para aislar la GPU local y abrir el túnel.")
+                raise ValueError("Usa scripts/kaggle/launch.py para aislar la GPU local y abrir el túnel.")
             self.comfyui_auto_start = False
             self.comfyui_use_sage_attention = False
             self.default_brain_provider = "ollama"

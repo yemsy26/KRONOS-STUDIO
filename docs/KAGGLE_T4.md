@@ -1,6 +1,6 @@
 # KRONOS en dos T4
 
-Con el alias SSH `kaggle-gpu` conectado, abre `INICIAR_KRONOS_T4.bat`. La interfaz de este modo usa [el puerto 8091](http://127.0.0.1:8091). El acceso anterior en 8090 conserva la configuración local y puede usar la GPU del PC.
+Con el alias SSH `kaggle-gpu` conectado, ejecuta `.venv\Scripts\python.exe scripts\kaggle\launch.py`. La interfaz de este modo usa [el puerto 8091](http://127.0.0.1:8091). El acceso anterior en 8090 conserva la configuración local y puede usar la GPU del PC.
 
 El lanzador comprueba el servidor y prepara el entorno si falta. Requiere acceso a GitHub, PyPI y Hugging Face desde Kaggle. Al reiniciar la sesión se pueden perder tanto el entorno como los pesos. Si solo cambia el túnel, actualiza el alias y vuelve a abrir el lanzador. El instalador conserva las descargas parciales y verifica los pesos antes de usarlos.
 

@@ -51,7 +51,7 @@ def test_turn_requires_repeated_frontal_faces(monkeypatch):
 
 def test_remote_never_defaults_to_local_gpu(monkeypatch):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    with pytest.raises(ValueError, match="INICIAR_KRONOS_T4"):
+    with pytest.raises(ValueError, match="scripts/kaggle/launch.py"):
         Settings(kronos_kaggle=True)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
     settings = Settings(kronos_kaggle=True, comfyui_base_url="http://127.0.0.1:18188")
