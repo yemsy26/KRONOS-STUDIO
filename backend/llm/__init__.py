@@ -31,6 +31,10 @@ from backend.llm.base import (
     encode_image_for_vlm,
     strip_thinking_tags,
 )
+from backend.llm.challenge_director import (
+    ChallengeIntent,
+    detect_viral_challenge_request,
+)
 from backend.llm.chat_story_director import (
     ChatStoryIntent,
     CreativeFormatId,
@@ -58,6 +62,7 @@ __all__ = [
     "SINGLE_SUBJECT_NEGATIVE_GUARDS",
     "AutonomousRouteDecision",
     "BaseLLMClient",
+    "ChallengeIntent",
     "ChatMessageInput",
     "ChatStoryIntent",
     "CreativeFormatId",
@@ -88,6 +93,7 @@ __all__ = [
     "detect_llm_refusal",
     "detect_long_video_request",
     "detect_posture",
+    "detect_viral_challenge_request",
     "encode_image_for_vlm",
     "extract_json_object",
     "normalize_user_prompt",

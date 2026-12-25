@@ -919,7 +919,9 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                       onInsertPrompt(
                         s.latest.format_kind === "chat_story"
                           ? `Haz la parte ${s.nextNumber} de la historia de chat ${s.title} donde `
-                          : `Haz el episodio ${s.nextNumber} de la serie ${s.title} explicando `,
+                          : s.latest.format_kind === "viral_challenge"
+                            ? `Haz un nuevo reto viral más difícil (distinto a ${s.title}) sobre `
+                            : `Haz el episodio ${s.nextNumber} de la serie ${s.title} explicando `,
                       );
                       onClose();
                     }}
@@ -928,7 +930,9 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                     <Film className="h-3 w-3" />
                     {s.latest.format_kind === "chat_story"
                       ? `Preparar Parte ${s.nextNumber}`
-                      : `Preparar Episodio ${s.nextNumber}`}
+                      : s.latest.format_kind === "viral_challenge"
+                        ? "Nuevo Reto Más Difícil"
+                        : `Preparar Episodio ${s.nextNumber}`}
                   </button>
                 </div>
               ))}

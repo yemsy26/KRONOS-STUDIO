@@ -49,6 +49,7 @@ from backend.audio_engine.staging import (
 )
 from backend.audio_engine.timeline import DialogueTooLong, PreparedAudio, fit_dialogue, wan_frames
 from backend.config import Settings, get_settings
+from backend.core.challenge_pipeline import run_viral_challenge_pipeline
 from backend.core.chat_story_pipeline import run_chat_story_pipeline
 from backend.core.profiles import (
     VIDEO_I2V_CFG,
@@ -139,6 +140,7 @@ from backend.llm.base import (
     PromptTranslationError,
     VideoEngineId,
 )
+from backend.llm.challenge_director import detect_viral_challenge_request
 from backend.llm.chat_story_director import CreativeFormatId, detect_chat_story_request
 from backend.llm.lmstudio_client import LMStudioClient
 from backend.llm.ollama_client import OllamaClient
@@ -2416,6 +2418,30 @@ class KronosOrchestrator:
                     model_id=model_id,
                     brain_failover_chain=brain_failover_chain,
                     preferred_image_engine=image_engine,
+                    progress_callback=progress_callback,
+                )
+
+        if (
+            not input_is_video
+            and mask_asset_id is None
+            and not self.settings.kronos_kaggle
+            and (creative_format == "viral_challenge" or (auto_route and creative_format == "auto"))
+        ):
+            challenge_intent = detect_viral_challenge_request(
+                user_prompt,
+                force_format=creative_format,
+                has_input_media=(input_image_path is not None),
+                has_mask=False,
+            )
+            if challenge_intent.enabled:
+                return await run_viral_challenge_pipeline(
+                    self,
+                    chat=chat,
+                    user_prompt=user_prompt,
+                    challenge_intent=challenge_intent,
+                    provider=provider,
+                    model_id=model_id,
+                    brain_failover_chain=brain_failover_chain,
                     progress_callback=progress_callback,
                 )
 

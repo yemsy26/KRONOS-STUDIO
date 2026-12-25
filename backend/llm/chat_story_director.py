@@ -13,7 +13,7 @@ from backend.db.series_bible import SeriesEpisode, slugify_entity_name
 from backend.llm.base import BaseLLMClient, ChatMessageInput
 from backend.llm.series_director import strip_production_directives_for_script
 
-CreativeFormatId = Literal["auto", "image", "cine_video", "series_tutorial", "chat_story"]
+CreativeFormatId = Literal["auto", "image", "cine_video", "series_tutorial", "chat_story", "viral_challenge"]
 ChatStoryGenre = Literal["suspense", "horror", "comedy", "drama", "mystery"]
 ChatStoryLayout = Literal["viral_strip", "full_chat"]
 
@@ -278,7 +278,7 @@ def detect_chat_story_request(
 ) -> ChatStoryIntent:
     """Detect whether the user asked for a viral WhatsApp-style group chat story."""
     raw = (user_prompt or "").strip()
-    if force_format in ("image", "cine_video", "series_tutorial"):
+    if force_format in ("image", "cine_video", "series_tutorial", "viral_challenge"):
         return ChatStoryIntent(enabled=False)
 
     explicit = force_format == "chat_story"

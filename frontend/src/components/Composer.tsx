@@ -14,6 +14,7 @@ import {
   Send,
   SlidersHorizontal,
   Sparkles,
+  Trophy,
   Upload,
   X,
 } from "lucide-react";
@@ -85,6 +86,7 @@ const CREATIVE_FORMAT_OPTIONS: Array<{ id: CreativeFormatId; label: string }> = 
   { id: "cine_video", label: "Cine IA (Wan 2.2)" },
   { id: "series_tutorial", label: "Tutorial / Serie (Presentador 3D)" },
   { id: "chat_story", label: "Historia Chat (WhatsApp · Multi-voz)" },
+  { id: "viral_challenge", label: "Reto Viral (Reels / Facebook)" },
 ];
 
 interface ComposerProps {
@@ -529,16 +531,20 @@ export function Composer({
                     className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[11px] transition ${
                       creativeFormat === "chat_story"
                         ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
-                        : creativeFormat === "series_tutorial"
-                          ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
-                          : creativeFormat === "cine_video"
-                            ? "border-fuchsia-500/40 bg-fuchsia-500/10 text-fuchsia-200"
-                            : "border-slate-800 bg-[#090b10] text-slate-300"
+                        : creativeFormat === "viral_challenge"
+                          ? "border-orange-500/45 bg-orange-500/10 text-orange-200"
+                          : creativeFormat === "series_tutorial"
+                            ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                            : creativeFormat === "cine_video"
+                              ? "border-fuchsia-500/40 bg-fuchsia-500/10 text-fuchsia-200"
+                              : "border-slate-800 bg-[#090b10] text-slate-300"
                     }`}
                     title="Elige un formato de estudio específico o déjalo en Auto para que el sistema decida por tu texto"
                   >
                     {creativeFormat === "chat_story" ? (
                       <MessageSquare className="h-3 w-3 text-emerald-400" />
+                    ) : creativeFormat === "viral_challenge" ? (
+                      <Trophy className="h-3 w-3 text-orange-400" />
                     ) : (
                       <Layers className="h-3 w-3 text-slate-400" />
                     )}
@@ -566,6 +572,11 @@ export function Composer({
                   {creativeFormat === "chat_story" && (
                     <span className="hidden rounded-full border border-emerald-500/25 bg-emerald-500/[0.08] px-2 py-0.5 text-[10px] text-emerald-300 sm:inline">
                       0 VRAM · 1–16 min · Elenco Biblia
+                    </span>
+                  )}
+                  {creativeFormat === "viral_challenge" && (
+                    <span className="hidden rounded-full border border-orange-500/30 bg-orange-500/[0.08] px-2 py-0.5 text-[10px] text-orange-200 sm:inline">
+                      5..1 · Escenas IA 1080p · Copy Facebook
                     </span>
                   )}
                 </div>
@@ -1040,10 +1051,12 @@ export function Composer({
                   ? "Describe qué corregir, editar, transformar o animar en esta imagen... (Enter para ejecutar)"
                   : autoMode && creativeFormat === "chat_story"
                     ? "Ej: Historia de terror en grupo de WhatsApp de 10 minutos sobre una puerta oculta en la casa... (Enter para generar)"
-                    : autoMode && creativeFormat === "series_tutorial"
-                      ? "Ej: Explica cómo funciona un tema con presentador 3D y portada... (Enter para generar)"
-                      : autoMode
-                        ? "Escribe qué quieres crear (imagen, video, tutorial o historia de WhatsApp) o adjunta una foto... (Enter para generar)"
+                    : autoMode && creativeFormat === "viral_challenge"
+                      ? "Ej: Reto de 3 niveles (misterio detective, 3 puertas y mito o verdad) para Facebook Reels... (Enter para generar)"
+                      : autoMode && creativeFormat === "series_tutorial"
+                        ? "Ej: Explica cómo funciona un tema con presentador 3D y portada... (Enter para generar)"
+                        : autoMode
+                          ? "Escribe qué quieres crear (imagen, video, tutorial, historia WhatsApp o reto viral) o adjunta una foto... (Enter para generar)"
                         : "Describe la imagen a crear o arrastra/pega una foto para editar... (Enter para generar)"
             }
             className="max-h-36 min-h-[42px] flex-1 resize-none bg-transparent px-1.5 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none"

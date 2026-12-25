@@ -49,7 +49,8 @@ function readStoredCreativeFormat(): CreativeFormatId {
       val === "image" ||
       val === "cine_video" ||
       val === "series_tutorial" ||
-      val === "chat_story"
+      val === "chat_story" ||
+      val === "viral_challenge"
     ) {
       return val;
     }
@@ -662,6 +663,7 @@ export function App() {
         profile_id: autoMode ? "auto" : manualProfileId,
         modality:
           effectiveFormat === "chat_story" ||
+          effectiveFormat === "viral_challenge" ||
           effectiveFormat === "series_tutorial" ||
           effectiveFormat === "cine_video"
             ? "video"

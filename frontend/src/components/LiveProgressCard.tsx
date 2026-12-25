@@ -38,6 +38,14 @@ const CHAT_STORY_STAGE_ORDER: Array<{ id: string; label: string }> = [
   { id: "audio_mix", label: "Audio -14 LUFS" },
 ];
 
+const CHALLENGE_STAGE_ORDER: Array<{ id: string; label: string }> = [
+  { id: "challenge_plan", label: "Guion Reto" },
+  { id: "audio_tts", label: "Voz F5-TTS" },
+  { id: "challenge_visuals", label: "Escenas IA" },
+  { id: "challenge_render", label: "Montaje 5..1" },
+  { id: "audio_mix", label: "SFX -14 LUFS" },
+];
+
 interface LiveProgressCardProps {
   startedAtMs: number;
   events: PipelineProgressEvent[];
@@ -74,6 +82,12 @@ export function LiveProgressCard({
     });
   }
 
+  const hasChallengeStage = events.some(
+    (e) =>
+      e.stage === "challenge_plan" ||
+      e.stage === "challenge_visuals" ||
+      e.stage === "challenge_render",
+  );
   const hasChatStoryStage = events.some(
     (e) =>
       e.stage === "chat_story_plan" ||
@@ -90,7 +104,9 @@ export function LiveProgressCard({
     (e) => e.stage === "keyframe_plan" || e.stage === "keyframe_execute",
   );
   const stageOrder = [
-    ...(hasChatStoryStage
+    ...(hasChallengeStage
+      ? CHALLENGE_STAGE_ORDER
+      : hasChatStoryStage
       ? CHAT_STORY_STAGE_ORDER
       : hasSeriesStage
       ? SERIES_STAGE_ORDER

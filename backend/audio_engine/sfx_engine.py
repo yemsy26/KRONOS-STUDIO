@@ -267,3 +267,94 @@ def build_chat_story_sfx_track_wav(
         "duration_s": round(dur, 3),
         "event_count": len(message_events),
     }
+
+
+def build_challenge_sfx_track_wav(
+    *,
+    duration_s: float,
+    events: list[tuple[float, str]],
+    output_path: Path,
+) -> dict[str, Any]:
+    """Synthesize 0-VRAM TV game-show SFX for `Reto Viral Pro` (tick/tock countdown, riser, reveal ding, whoosh).
+
+    `events` holds `(start_s, kind)` where `kind` is:
+    - `'tick'`: crisp high woodblock clock tick on odd countdown numbers (5, 3, 1)
+    - `'tock'`: slightly deeper clock tock on even countdown numbers (4, 2)
+    - `'riser'`: 1.2s subtle rising tension shimmer before reveal
+    - `'ding'`: bright triumphant C5+E5+G5 TV-show reveal chime
+    - `'whoosh'`: crisp transition sweep between rounds
+    """
+    dur = max(1.0, float(duration_s))
+    n_samples = round(dur * SAMPLE_RATE)
+    pcm = array.array("h", bytearray(n_samples * 4))
+
+    def _add(idx: int, left: float, right: float) -> None:
+        if 0 <= idx < n_samples:
+            pos = idx * 2
+            pcm[pos] = max(-32767, min(32767, pcm[pos] + round(left * 32767)))
+            pcm[pos + 1] = max(-32767, min(32767, pcm[pos + 1] + round(right * 32767)))
+
+    for ev_idx, (start_s, kind) in enumerate(events):
+        base = round(max(0.0, start_s) * SAMPLE_RATE)
+        if kind in ("tick", "tock"):
+            n_len = round(0.065 * SAMPLE_RATE)
+            f0 = 1120.0 if kind == "tick" else 840.0
+            for i in range(n_len):
+                t = i / float(SAMPLE_RATE)
+                env = min(1.0, t / 0.002) * math.exp(-62.0 * t)
+                val = (
+                    0.75 * math.sin(2.0 * math.pi * f0 * t)
+                    + 0.25 * math.sin(2.0 * math.pi * (f0 * 2.15) * t)
+                ) * env * 0.26
+                _add(base + i, val, val)
+        elif kind == "riser":
+            n_len = round(1.15 * SAMPLE_RATE)
+            phase = 0.0
+            for i in range(n_len):
+                t = i / float(SAMPLE_RATE)
+                u = i / float(max(1, n_len - 1))
+                env = (u**2.1) * (1.0 if u < 0.94 else max(0.0, (1.0 - u) / 0.06))
+                freq = 280.0 + 540.0 * (u**1.6)
+                phase += 2.0 * math.pi * freq / float(SAMPLE_RATE)
+                val = (0.72 * math.sin(phase) + 0.28 * math.sin(phase * 1.5)) * env * 0.14
+                _add(base + i, val * 0.95, val * 1.05)
+        elif kind == "ding":
+            n_len = round(0.55 * SAMPLE_RATE)
+            for i in range(n_len):
+                t = i / float(SAMPLE_RATE)
+                env = min(1.0, t / 0.004) * math.exp(-6.5 * t)
+                # Bright major triad bell (C5 + E5 + G5 + C6 shimmer)
+                val = (
+                    0.46 * math.sin(2.0 * math.pi * 523.25 * t)
+                    + 0.28 * math.sin(2.0 * math.pi * 659.25 * t)
+                    + 0.18 * math.sin(2.0 * math.pi * 783.99 * t)
+                    + 0.08 * math.sin(2.0 * math.pi * 1046.5 * t)
+                ) * env * 0.28
+                _add(base + i, val * 0.97, val * 1.03)
+        elif kind == "whoosh":
+            rng = random.Random(303 + ev_idx * 19)
+            n_len = round(0.28 * SAMPLE_RATE)
+            lp = 0.0
+            for i in range(n_len):
+                u = i / float(max(1, n_len - 1))
+                env = math.sin(math.pi * u) ** 2
+                cutoff = 260.0 + 1300.0 * math.sin(math.pi * u)
+                alpha = min(0.85, (2.0 * math.pi * cutoff) / (2.0 * math.pi * cutoff + SAMPLE_RATE))
+                lp += alpha * (rng.uniform(-1.0, 1.0) - lp)
+                val = lp * env * 0.34
+                _add(base + i, val * (1.1 - 0.3 * u), val * (0.8 + 0.3 * u))
+
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(dest), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(pcm.tobytes())
+
+    return {
+        "created": dest.exists() and dest.stat().st_size > 44,
+        "output_path": dest,
+        "duration_s": round(dur, 3),
+        "event_count": len(events),
+    }

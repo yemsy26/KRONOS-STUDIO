@@ -2081,7 +2081,9 @@ def resolve_autonomous_route(
     default_provider: Literal["lmstudio", "ollama"] = "ollama",
     source_scene_prompt: str | None = None,
     known_entity_names: tuple[str, ...] = (),
-    creative_format: Literal["auto", "image", "cine_video", "series_tutorial", "chat_story"] = "auto",
+    creative_format: Literal[
+        "auto", "image", "cine_video", "series_tutorial", "chat_story", "viral_challenge"
+    ] = "auto",
 ) -> AutonomousRouteDecision:
     """Autonomously pick modality, LLM/VLM brain, and render engine with zero conflicts."""
     normalized, _ = normalize_user_prompt(user_prompt)
@@ -2092,6 +2094,7 @@ def resolve_autonomous_route(
         has_mask=has_mask,
     )
 
+    from backend.llm.challenge_director import detect_viral_challenge_request
     from backend.llm.chat_story_director import detect_chat_story_request
     from backend.llm.series_director import detect_series_or_educational_request
 
@@ -2105,10 +2108,22 @@ def resolve_autonomous_route(
             has_mask=has_mask,
         ).enabled
     )
+    wants_viral_challenge = (
+        not wants_chat_story
+        and not input_is_video
+        and not has_mask
+        and detect_viral_challenge_request(
+            normalized,
+            force_format=creative_format,
+            has_input_media=has_input_image,
+            has_mask=has_mask,
+        ).enabled
+    )
     series_ready = z_image_available or flux_available or sdxl_available
     wants_hybrid_series = (
         creative_format in ("auto", "series_tutorial")
         and not wants_chat_story
+        and not wants_viral_challenge
         and series_ready
         and not input_is_video
         and not has_mask
@@ -2126,6 +2141,7 @@ def resolve_autonomous_route(
     video_ready = wan14b_available or wan5b_available
     wants_video_by_text = (
         wants_chat_story
+        or wants_viral_challenge
         or wants_hybrid_series
         or (creative_format == "cine_video" and video_ready)
         or (
