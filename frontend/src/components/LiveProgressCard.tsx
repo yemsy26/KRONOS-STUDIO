@@ -21,6 +21,15 @@ const KEYFRAME_STAGE_ORDER: Array<{ id: string; label: string }> = [
   { id: "post_cleanup", label: "Liberar GPU" },
 ];
 
+const SERIES_STAGE_ORDER: Array<{ id: string; label: string }> = [
+  { id: "series_plan", label: "Guion episodio" },
+  { id: "audio_tts", label: "Voz F5-TTS" },
+  { id: "series_visuals", label: "Escenarios IA" },
+  { id: "series_compose", label: "Montaje 1080p" },
+  { id: "audio_mix", label: "Mezcla -14 LUFS" },
+  { id: "series_subtitles", label: "Subtítulos" },
+];
+
 interface LiveProgressCardProps {
   startedAtMs: number;
   events: PipelineProgressEvent[];
@@ -57,10 +66,22 @@ export function LiveProgressCard({
     });
   }
 
+  const hasSeriesStage = events.some(
+    (e) =>
+      e.stage === "series_plan" ||
+      e.stage === "series_visuals" ||
+      e.stage === "series_compose",
+  );
   const hasKeyframeStage = events.some(
     (e) => e.stage === "keyframe_plan" || e.stage === "keyframe_execute",
   );
-  const stageOrder = [...(hasKeyframeStage ? KEYFRAME_STAGE_ORDER : BASE_STAGE_ORDER)];
+  const stageOrder = [
+    ...(hasSeriesStage
+      ? SERIES_STAGE_ORDER
+      : hasKeyframeStage
+        ? KEYFRAME_STAGE_ORDER
+        : BASE_STAGE_ORDER),
+  ];
   if (stageState.has("export")) {
     if (stageState.size === 1) stageOrder.length = 0;
     stageOrder.push({ id: "export", label: "Exportar copias" });

@@ -1793,6 +1793,19 @@ VIDEO_INTENT_CUES: tuple[str, ...] = (
     "película corta",
     "pelicula corta",
     "secuencia de video",
+    "tutorial",
+    "video educativo",
+    "vídeo educativo",
+    "contenido educativo",
+    "video explicativo",
+    "vídeo explicativo",
+    "mini serie",
+    "miniserie",
+    "documental",
+    "paso a paso",
+    "datos curiosos",
+    "curiosidades sobre",
+    "curiosidades de",
     "escenas seguidas",
     "tomas seguidas",
     "videos seguidos",
@@ -2077,18 +2090,31 @@ def resolve_autonomous_route(
         has_mask=has_mask,
     )
 
+    from backend.llm.series_director import detect_series_or_educational_request
+
+    series_ready = z_image_available or flux_available or sdxl_available
+    wants_hybrid_series = (
+        series_ready
+        and not has_input_image
+        and not input_is_video
+        and not has_mask
+        and detect_series_or_educational_request(normalized).enabled
+    )
     video_ready = wan14b_available or wan5b_available
     wants_video_by_text = (
-        video_ready
-        and (
-            any(cue in low for cue in VIDEO_INTENT_CUES)
-            or re.search(r"\b\d+(?:[.,]\d+)?\s*(?:minutos?|mins?|segundos?|segs?|s)\b", low)
-            or (
-                re.search(r"\b(?:reels?|tik\s*tok|youtube shorts?|(?:un|para) shorts?)\b", low)
-                and not re.search(r"\b(?:imagen|foto|miniatura|logo|portada|poster|póster)\b", low)
+        wants_hybrid_series
+        or (
+            video_ready
+            and (
+                any(cue in low for cue in VIDEO_INTENT_CUES)
+                or re.search(r"\b\d+(?:[.,]\d+)?\s*(?:minutos?|mins?|segundos?|segs?|s)\b", low)
+                or (
+                    re.search(r"\b(?:reels?|tik\s*tok|youtube shorts?|(?:un|para) shorts?)\b", low)
+                    and not re.search(r"\b(?:imagen|foto|miniatura|logo|portada|poster|póster)\b", low)
+                )
             )
+            and not any(cue in low for cue in STATIC_IMAGE_INTENT_CUES)
         )
-        and not any(cue in low for cue in STATIC_IMAGE_INTENT_CUES)
     )
     if input_is_video:
         modality: Literal["image", "video"] = "video"

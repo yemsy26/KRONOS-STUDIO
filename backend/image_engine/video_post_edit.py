@@ -281,6 +281,14 @@ class SubtitleCue(BaseModel):
     text: str = Field(min_length=1, max_length=320)
 
 
+class WordCue(BaseModel):
+    """Single word-level timestamp for dynamic social-media karaoke subtitles."""
+
+    start_s: float = Field(ge=0.0)
+    end_s: float = Field(gt=0.0)
+    word: str = Field(min_length=1)
+
+
 def extract_quoted_texts(prompt: str) -> list[str]:
     """Return all non-empty quoted phrases from `prompt` in order."""
     out: list[str] = []
@@ -697,3 +705,231 @@ async def transcribe_video_subtitles_offline(
         end_s = max(start_s + 0.35, float(row.get("end_s", start_s + 1.5)))
         cues.append(SubtitleCue(start_s=round(start_s, 3), end_s=round(end_s, 3), text=txt))
     return cues
+
+
+def build_word_cues_from_segments(
+    segments: list[tuple[float, float, str]],
+) -> list[WordCue]:
+    """Derive proportional per-word timings from timed narration segments `(start_s, end_s, text)`."""
+    words_out: list[WordCue] = []
+    for start_s, end_s, text in segments:
+        tokens = [t.strip() for t in re.split(r"\s+", (text or "").strip()) if t.strip()]
+        if not tokens:
+            continue
+        seg_start = max(0.0, float(start_s))
+        seg_dur = max(0.3, float(end_s) - seg_start)
+        weights = [max(2, len(re.sub(r"[^\wáéíóúñÁÉÍÓÚÑ]", "", tok))) for tok in tokens]
+        total_w = float(sum(weights))
+        cursor = seg_start
+        for idx, (tok, w_len) in enumerate(zip(tokens, weights, strict=True)):
+            span = seg_dur * (w_len / total_w)
+            w_end = seg_start + seg_dur if idx == len(tokens) - 1 else min(seg_start + seg_dur, cursor + span)
+            w_end = max(cursor + 0.06, w_end)
+            words_out.append(WordCue(start_s=round(cursor, 3), end_s=round(w_end, 3), word=tok))
+            cursor = w_end
+    return words_out
+
+
+async def transcribe_word_timings_offline(
+    *,
+    video_path: Path,
+    runtime_python: Path,
+    language: str = "es",
+    timeout_sec: float = 60.0,
+) -> list[WordCue]:
+    """Extract word-level timestamps on CPU (0 MiB VRAM) via cached `faster-whisper-base`."""
+    if not video_path.exists() or not runtime_python.exists():
+        return []
+    script = (
+        "import json, sys; "
+        "from faster_whisper import WhisperModel; "
+        "m = WhisperModel('base', device='cpu', compute_type='int8', local_files_only=True); "
+        "segs, _ = m.transcribe(sys.argv[1], language=sys.argv[2], vad_filter=True, word_timestamps=True); "
+        "out = []; "
+        "for s in segs:\n"
+        "  for w in (s.words or []):\n"
+        "    txt = (w.word or '').strip()\n"
+        "    if txt: out.append({'start_s': round(float(w.start), 3), 'end_s': round(float(w.end), 3), 'word': txt})\n"
+        "print(json.dumps(out, ensure_ascii=False))"
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            str(runtime_python),
+            "-c",
+            script,
+            str(video_path.resolve()),
+            language,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_bytes, _stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+    except (OSError, TimeoutError):
+        return []
+    if proc.returncode != 0:
+        return []
+    try:
+        rows = json.loads(stdout_bytes.decode("utf-8", errors="ignore").strip() or "[]")
+    except ValueError:
+        return []
+    cues: list[WordCue] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        w_txt = str(row.get("word") or "").strip()
+        if not w_txt:
+            continue
+        st = max(0.0, float(row.get("start_s", 0.0)))
+        en = max(st + 0.05, float(row.get("end_s", st + 0.25)))
+        cues.append(WordCue(start_s=round(st, 3), end_s=round(en, 3), word=w_txt))
+    return cues
+
+
+def build_karaoke_ass_document(
+    word_cues: list[WordCue],
+    *,
+    width: int,
+    height: int,
+) -> str:
+    """Build modern Reels/TikTok/YouTube dynamic ASS subtitles highlighting the active spoken word."""
+    w = max(320, int(width))
+    h = max(240, int(height))
+    is_portrait = h > w
+    scale_ref = w if is_portrait else h
+    font_size = max(32, round(scale_ref * (0.062 if is_portrait else 0.056)))
+    outline = max(3, round(font_size * 0.085))
+    shadow = max(2, round(font_size * 0.055))
+    margin_v = max(48, round(h * (0.14 if is_portrait else 0.075)))
+    margin_lr = max(36, round(w * 0.07))
+    max_words_per_chunk = 3 if is_portrait else 5
+
+    chunks: list[list[WordCue]] = []
+    cur: list[WordCue] = []
+    for wc in word_cues:
+        if cur:
+            gap = wc.start_s - cur[-1].end_s
+            prev_ends_sent = cur[-1].word.endswith((".", "!", "?", ";", ":"))
+            if len(cur) >= max_words_per_chunk or gap > 0.45 or prev_ends_sent:
+                chunks.append(cur)
+                cur = []
+        cur.append(wc)
+    if cur:
+        chunks.append(cur)
+
+    lines = [
+        "[Script Info]",
+        "Title: KRONOS STUDIO Dynamic Subtitles",
+        "ScriptType: v4.00+",
+        f"PlayResX: {w}",
+        f"PlayResY: {h}",
+        "ScaledBorderAndShadow: yes",
+        "WrapStyle: 2",
+        "",
+        "[V4+ Styles]",
+        (
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+            "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+            "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"
+        ),
+        (
+            f"Style: Dynamic,Arial,{font_size},&H00FFFFFF,&H0000D4FF,&H000E0E0E,&H88000000,"
+            f"-1,0,0,0,100,100,0.6,0,1,{outline},{shadow},2,{margin_lr},{margin_lr},{margin_v},1"
+        ),
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+    for chunk in chunks:
+        for active_idx, active_word in enumerate(chunk):
+            st = active_word.start_s
+            if active_idx + 1 < len(chunk):
+                en = max(st + 0.05, chunk[active_idx + 1].start_s)
+            else:
+                en = max(st + 0.12, active_word.end_s + 0.08)
+            parts: list[str] = []
+            for j, item in enumerate(chunk):
+                safe = _escape_ass_text(item.word)
+                if j == active_idx:
+                    parts.append(f"{{\\c&H0024BFEE&\\fscx108\\fscy108}}{safe}{{\\r}}")
+                else:
+                    parts.append(safe)
+            lines.append(
+                f"Dialogue: 0,{_format_ass_time(st)},{_format_ass_time(en)},Dynamic,,0,0,0,,{' '.join(parts)}"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def burn_karaoke_subtitles_into_video(
+    *,
+    video_path: Path,
+    output_path: Path,
+    word_cues: list[WordCue],
+    width: int,
+    height: int,
+    crf: int = 16,
+    timeout_sec: float = 150.0,
+) -> dict[str, Any]:
+    """Burn dynamic word-by-word karaoke `.ass` captions while copying audio losslessly."""
+    src = Path(video_path)
+    dst = Path(output_path)
+    if not src.exists() or src.stat().st_size == 0:
+        raise FileNotFoundError(f"Video file missing or empty: {src}")
+    if not word_cues:
+        return {"burned": False, "word_count": 0, "reason": "no_word_cues"}
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_exe = find_ffmpeg_executable()
+    ass_text = build_karaoke_ass_document(word_cues, width=width, height=height)
+
+    with tempfile.TemporaryDirectory(dir=str(dst.parent)) as td:
+        td_path = Path(td)
+        ass_file = td_path / "dynamic_captions.ass"
+        ass_file.write_text(ass_text, encoding="utf-8")
+        cmd = [
+            ffmpeg_exe,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(src.resolve()),
+            "-vf",
+            "ass=dynamic_captions.ass",
+            "-c:v",
+            "libx264",
+            "-crf",
+            str(max(14, min(23, int(crf)))),
+            "-preset",
+            "fast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(dst.resolve()),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(td_path),
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            dst.unlink(missing_ok=True)
+            raise MediaEngineError("Tiempo agotado al incrustar subtítulos dinámicos.") from exc
+
+    if proc.returncode != 0 or not dst.exists() or dst.stat().st_size < 1024:
+        dst.unlink(missing_ok=True)
+        err = (proc.stderr or proc.stdout or "sin salida válida").strip()
+        raise MediaEngineError(f"ffmpeg falló al incrustar subtítulos dinámicos: {err}")
+
+    return {
+        "burned": True,
+        "word_count": len(word_cues),
+        "output_path": dst,
+        "size_bytes": dst.stat().st_size,
+    }

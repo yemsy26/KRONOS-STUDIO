@@ -56,6 +56,7 @@ from backend.core.profiles import (
     snap_video_dimension,
     snap_video_frames,
 )
+from backend.core.series_pipeline import run_hybrid_series_pipeline
 from backend.core.vram_manager import InsufficientMemoryError, VRAMManager
 from backend.db.repository import KronosRepository
 from backend.image_engine import publishing
@@ -158,6 +159,7 @@ from backend.llm.scene import (
     setting_warning,
     unconfirmed_scene,
 )
+from backend.llm.series_director import detect_series_or_educational_request
 from backend.llm.video_director import (
     detect_long_video_request,
     inspect_opening,
@@ -2215,6 +2217,33 @@ class KronosOrchestrator:
             is_continuation = True
 
         is_video = modality == "video"
+        if (
+            auto_route
+            and is_video
+            and input_asset is None
+            and mask_asset_id is None
+            and not self.settings.kronos_kaggle
+        ):
+            series_intent = detect_series_or_educational_request(
+                user_prompt,
+                has_input_media=False,
+                has_mask=False,
+            )
+            if series_intent.enabled:
+                return await run_hybrid_series_pipeline(
+                    self,
+                    chat=chat,
+                    user_prompt=user_prompt,
+                    series_intent=series_intent,
+                    provider=provider,
+                    model_id=model_id,
+                    brain_failover_chain=brain_failover_chain,
+                    preferred_image_engine=image_engine,
+                    video_engine=video_engine,
+                    quality_preset=quality_preset or "fast",
+                    progress_callback=progress_callback,
+                )
+
         if input_asset is None and not mask_asset_id:
             destinations = publishing.targets(user_prompt, video=is_video)
             if destinations and destinations[0] != "web":
