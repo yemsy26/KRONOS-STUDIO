@@ -161,6 +161,8 @@ _NAME_STOP_WORDS: frozenset[str] = frozenset(
         "en", "sobre", "para", "con", "de", "del", "que", "donde", "cuando",
         "explicando", "hablando", "enseñando", "ensenando", "mostrando", "haciendo",
         "usando", "dando", "contando", "presentando", "narrando", "creando",
+        "comparando", "analizando", "revisando", "resumiendo", "demostrando",
+        "detallando", "explorando", "versus", "vs",
         "y", "e", "o", "u", "un", "una", "el", "la", "los", "las", "al", "a",
         "por", "como", "este", "esta", "ese", "esa", "mi", "su", "tu",
         "paso", "tutorial", "video", "vídeo", "episodio", "capítulo", "capitulo",
@@ -642,7 +644,11 @@ async def plan_series_episode(
         "NEVER mention technical, audio, or formatting directives in `narration_es`, `title_es`, or `bullets_es` "
         "(NEVER say 'sin música', 'sin banda sonora', 'solo voz', 'sin subtítulos', 'sin Wan', '9:16', '16:9', or 'PiP').\n"
         "3. `title_es` MUST be a punchy short SPANISH header (2-5 words, max 38 chars) for that beat.\n"
-        "4. For `graphic_card` beats, pick the BEST visual `card_template` for that beat's content:\n"
+        "4. CRITICAL RULE FOR GRAPHICS/CODE/STATS/COMPARISONS: NEVER put code editors, Python scripts, "
+        "bar charts, graphs, labeled diagrams, or A-vs-B split-screens inside `illustrated_motion` "
+        "(diffusion image models garble text and code). Whenever a beat compares two concepts, shows a "
+        "statistic/percentage, shows a numbered workflow, or shows code/commands, you MUST set "
+        "`kind: \"graphic_card\"` and pick the best `card_template`:\n"
         "   - `comparison`: two-column A vs B / Myth vs Fact / Before vs After; set `card_data`: "
         '{"left_title":"...","left_items":["..."],"right_title":"...","right_items":["..."]}\n'
         "   - `steps`: connected 1->2->3->4 process timeline using `bullets_es` (2-4 crisp Spanish steps)\n"
@@ -766,6 +772,52 @@ async def plan_series_episode(
                     tpl_raw = "bullets"
                 raw_cd = item.get("card_data")
                 card_data: dict[str, Any] = dict(raw_cd) if isinstance(raw_cd, dict) else {}
+                vis_en = str(item.get("visual_prompt_en") or "").strip()
+
+                # Deterministic promotion: never send code editors, labeled diagrams, bar charts,
+                # or A-vs-B split-screens to diffusion image generation (prevents garbled AI text).
+                beat_signal = f" {title.lower()} {narration.lower()} {vis_en.lower()} {' '.join(b.lower() for b in bullets)} "
+                if kind_raw == "illustrated_motion":
+                    if any(
+                        k in beat_signal
+                        for k in (
+                            "code editor",
+                            "python script",
+                            "ejemplo en python",
+                            "ejemplo de código",
+                            "ejemplo de codigo",
+                            "código python",
+                            "codigo python",
+                            "terminal window",
+                            "command line",
+                            "code snippet",
+                        )
+                    ):
+                        kind_raw = "graphic_card"
+                        tpl_raw = "code"
+                    elif any(
+                        k in beat_signal
+                        for k in (
+                            "split screen",
+                            "split-screen",
+                            " vs ",
+                            " versus ",
+                            "comparación",
+                            "comparacion",
+                            "diferencia entre",
+                            "mito y realidad",
+                            "antes y después",
+                            "antes y despues",
+                        )
+                    ):
+                        kind_raw = "graphic_card"
+                        tpl_raw = "comparison"
+                    elif any(
+                        k in beat_signal
+                        for k in ("bar chart", "gráfico de barras", "grafico de barras", "estadística", "estadistica")
+                    ) or re.search(r"\b\d+\s*%", beat_signal):
+                        kind_raw = "graphic_card"
+                        tpl_raw = "stat"
 
                 if kind_raw == "graphic_card":
                     # Smart template inference when LLM left default "bullets" on comparison/step/code/stat content
@@ -779,11 +831,53 @@ async def plan_series_episode(
                             tpl_raw = "stat"
                         elif intent.format_kind == "tutorial" and len(bullets) >= 2:
                             tpl_raw = "steps"
+
+                    # Ensure promoted comparison / code / stat cards always have clean structured card_data
+                    if tpl_raw == "comparison" and not (
+                        card_data.get("left_title") and card_data.get("right_title")
+                    ):
+                        vs_pat = re.compile(
+                            r"\b([A-Za-zÁÉÍÓÚÜÑ0-9]+(?:\s+[A-Za-zÁÉÍÓÚÜÑ0-9]+){0,2}?)\s+"
+                            r"(?:vs\.?|versus)\s+([A-Za-zÁÉÍÓÚÜÑ0-9]+(?:\s+[A-Za-zÁÉÍÓÚÜÑ0-9]+){0,2})\b",
+                            re.IGNORECASE,
+                        )
+                        vs_m = vs_pat.search(title) or vs_pat.search(series_title) or vs_pat.search(narration)
+                        if vs_m:
+                            card_data.setdefault("left_title", vs_m.group(1).strip(" .,;:!?¡¿")[:24])
+                            card_data.setdefault("right_title", vs_m.group(2).strip(" .,;:!?¡¿")[:24])
+                        if not card_data.get("left_items") or not card_data.get("right_items"):
+                            clauses = [
+                                _trim_word_boundary(c, 42)
+                                for c in re.split(r"\s+(?:mientras(?:\s+que)?|pero|y\s+la|y\s+el)\s+|[,;.]", narration, flags=re.IGNORECASE)
+                                if len(c.strip()) >= 8
+                            ]
+                            if len(clauses) >= 2:
+                                card_data.setdefault("left_items", [clauses[0]])
+                                card_data.setdefault("right_items", [clauses[1]])
+                    elif tpl_raw == "code" and not card_data.get("code_lines"):
+                        if "python" in beat_signal and "ram" in beat_signal:
+                            card_data.setdefault("code_filename", "memoria_ram.py")
+                            card_data["code_lines"] = [
+                                "# Carga datos activos en RAM",
+                                "datos = [i * 2 for i in range(10000)]",
+                                "total = sum(datos)",
+                                'print("Acceso rapido:", total)',
+                            ]
+                        elif "python" in beat_signal:
+                            card_data.setdefault("code_filename", "ejemplo.py")
+                            card_data["code_lines"] = [
+                                "# Ejemplo practico en Python",
+                                "def procesar(datos):",
+                                "    return [x * 2 for x in datos]",
+                                'print(procesar([1, 2, 3]))',
+                            ]
+                        else:
+                            card_data.setdefault("code_filename", "ejemplo.txt")
+                            card_data["code_lines"] = bullets[:4] or ["# Ejemplo practico", title]
                     if not bullets and tpl_raw in ("bullets", "steps"):
                         parts = [p.strip() for p in re.split(r"[.;:]+", narration) if len(p.strip()) >= 6]
                         bullets = [_trim_word_boundary(p, 52) for p in parts[:3]] or [title]
 
-                vis_en = str(item.get("visual_prompt_en") or "").strip()
                 if kind_raw == "illustrated_motion" and vis_en:
                     # Strip any leaked PiP/corner-host/inset descriptions so B-roll stays 100% clean full-bleed photography
                     vis_en = re.sub(
@@ -908,6 +1002,13 @@ async def plan_series_episode(
             )
         )
         base_host = presenter_prompt_en or f"{host_gender_phrase} in {set_bg}"
+        # Strip open-tooth smiling cues so MuseTalk+GFPGAN always starts from calm closed lips
+        base_host = re.sub(
+            r"\b(?:warm[- ]smiling|broadly\s+smiling|smiling\s+widely|wide\s+smile|big\s+smile|grinning|smiling|showing\s+teeth)\b",
+            "calm friendly expression",
+            base_host,
+            flags=re.IGNORECASE,
+        )
         if "closed mouth" not in base_host.lower():
             lead = (
                 base_host.rstrip(".")

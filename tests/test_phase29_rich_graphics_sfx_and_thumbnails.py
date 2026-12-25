@@ -16,6 +16,7 @@ from backend.audio_engine.sfx_engine import build_editorial_sfx_track_wav
 from backend.audio_engine.tts_client import LocalTTSClient, SynthesizedLine
 from backend.config import Settings
 from backend.core.orchestrator import KronosOrchestrator
+from backend.core.series_pipeline import normalize_spanish_text_for_tts
 from backend.core.vram_manager import (
     GpuTelemetry,
     MemoryReleaseResult,
@@ -30,6 +31,7 @@ from backend.image_engine.motion_graphics import (
     render_graphic_card_clip,
     render_series_thumbnail,
 )
+from backend.image_engine.presenter_engine import _prepare_presenter_studio_frame
 from backend.image_engine.video_utils import probe_video_metadata
 from backend.llm.base import (
     BaseLLMClient,
@@ -41,6 +43,8 @@ from backend.llm.base import (
 )
 from backend.llm.series_director import (
     detect_series_or_educational_request,
+    extract_named_presenter,
+    plan_series_episode,
     strip_production_directives_for_script,
 )
 
@@ -441,3 +445,119 @@ async def test_end_to_end_fase3_episode_with_rich_cards_sfx_and_thumbnail(tmp_pa
     assert thumb_file.exists() and thumb_file.stat().st_size > 2000
     with Image.open(thumb_file) as im:
         assert im.size == (1280, 720)
+
+
+@pytest.mark.asyncio
+async def test_cross_aspect_presenter_framing_tts_normalization_and_deterministic_card_promotion(
+    tmp_path: Path,
+) -> None:
+    # 1. Portrait 9:16 ref -> 16:9 canvas must preserve top head pixels (never decapitate!)
+    portrait = tmp_path / "vertical_host.png"
+    img = Image.new("RGB", (768, 1344), (40, 50, 70))
+    # Paint a bright magenta marker in the forehead/eyes band (y = 220..360)
+    for y in range(220, 360):
+        for x in range(280, 488):
+            img.putpixel((x, y), (240, 40, 220))
+    img.save(portrait)
+    framed = _prepare_presenter_studio_frame(
+        portrait, width=1280, height=720, out_path=tmp_path / "framed_16x9.png"
+    )
+    with Image.open(framed) as out_im:
+        assert out_im.size == (1280, 720)
+        # Verify the forehead/eyes marker survived inside the upper-center of the 16:9 frame!
+        r, g, b = out_im.getpixel((640, 175))
+        assert r > 180 and b > 160 and g < 90
+
+    # 2. Presenter name extraction stops at 'comparando'
+    assert (
+        extract_named_presenter(
+            "Haz un tutorial para YouTube con el Profesor Kronos comparando RAM vs SSD"
+        )
+        == "Profesor Kronos"
+    )
+
+    # 3. Spanish TTS normalization converts 90% and 10x into spoken Spanish words
+    tts_txt = normalize_spanish_text_for_tts(
+        "¡Un estudio muestra que el 90% de los programas son 10× más rápidos!"
+    )
+    assert "noventa por ciento" in tts_txt
+    assert "diez veces" in tts_txt
+    assert "%" not in tts_txt and "¡" not in tts_txt
+
+    # 4. Deterministic promotion: even if LLM puts comparison/code/stat as illustrated_motion,
+    #    plan_series_episode promotes them to crisp 0-VRAM graphic_card templates!
+    class _MisclassifiedLLM(_FakePhase3LLM):
+        async def chat(self, **kwargs: Any) -> LLMResponse:
+            payload = {
+                "series_title_es": "RAM vs SSD",
+                "visual_style_en": "clean dark tech studio photography",
+                "presenter_prompt_en": "warm-smiling professor in studio",
+                "music_prompt_en": "subtle pulse",
+                "assistant_reply_es": "Listo.",
+                "reasoning_es": "Plan.",
+                "beats": [
+                    {
+                        "index": 1,
+                        "kind": "presenter_full",
+                        "title_es": "Intro",
+                        "narration_es": "Hoy comparamos memoria RAM y disco SSD.",
+                        "bullets_es": [],
+                        "visual_prompt_en": "Studio host",
+                        "camera_motion": "zoom_in",
+                    },
+                    {
+                        "index": 2,
+                        "kind": "illustrated_motion",
+                        "title_es": "RAM vs SSD",
+                        "narration_es": "La RAM guarda datos temporales mientras el SSD almacena archivos.",
+                        "bullets_es": [],
+                        "visual_prompt_en": "Split screen animation comparing RAM and SSD labels.",
+                        "camera_motion": "pan_right",
+                    },
+                    {
+                        "index": 3,
+                        "kind": "illustrated_motion",
+                        "title_es": "Ejemplo en Python",
+                        "narration_es": "Este código muestra cómo trabaja la memoria RAM.",
+                        "bullets_es": [],
+                        "visual_prompt_en": "Code editor window showing a small Python script.",
+                        "camera_motion": "drift",
+                    },
+                    {
+                        "index": 4,
+                        "kind": "presenter_full",
+                        "title_es": "Cierre",
+                        "narration_es": "Usa ambos bien en tu equipo.",
+                        "bullets_es": [],
+                        "visual_prompt_en": "Studio host closing",
+                        "camera_motion": "zoom_out",
+                    },
+                ],
+            }
+            return LLMResponse(
+                provider="ollama",
+                model="fake-p3",
+                content=json.dumps(payload, ensure_ascii=False),
+                duration_ms=10,
+                context_length=4096,
+            )
+
+    intent = detect_series_or_educational_request(
+        "Haz un tutorial para YouTube con el Profesor Kronos comparando RAM vs SSD y un ejemplo en Python"
+    )
+    plan = await plan_series_episode(
+        client=_MisclassifiedLLM(),
+        model_id="fake-p3",
+        user_prompt="Haz un tutorial para YouTube con el Profesor Kronos comparando RAM vs SSD y un ejemplo en Python",
+        intent=intent,
+    )
+    assert plan.beats[1].kind == "graphic_card"
+    assert plan.beats[1].card_template == "comparison"
+    assert plan.beats[1].card_data.get("left_title") == "RAM"
+    assert plan.beats[1].card_data.get("right_title") == "SSD"
+    assert plan.beats[2].kind == "graphic_card"
+    assert plan.beats[2].card_template == "code"
+    assert len(plan.beats[2].card_data.get("code_lines") or []) >= 3
+    assert "warm-smiling" not in plan.presenter_prompt_en.lower()
+    assert "closed mouth" in plan.presenter_prompt_en.lower()
+

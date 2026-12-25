@@ -161,6 +161,7 @@ def _draw_card_shell(
     series_title: str,
     card_title: str,
     title_alpha: float,
+    reserve_pip_right: bool = False,
 ) -> tuple[Image.Image, Image.Image, ImageDraw.ImageDraw, dict[str, int]]:
     """Draw shared frosted glass card container + header and return geometry metrics."""
     w, h = backdrop.size
@@ -171,12 +172,13 @@ def _draw_card_shell(
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    margin_x = round(w * (0.075 if is_portrait else 0.085))
+    margin_x = round(w * (0.075 if is_portrait else 0.055 if reserve_pip_right else 0.085))
+    right_margin = round(w * 0.285) if (reserve_pip_right and not is_portrait) else margin_x
     margin_top = round(h * (0.11 if is_portrait else 0.10))
     margin_bottom = round(h * (0.24 if is_portrait else 0.16))
 
     draw.rounded_rectangle(
-        [(margin_x, margin_top), (w - margin_x, h - margin_bottom)],
+        [(margin_x, margin_top), (w - right_margin, h - margin_bottom)],
         radius=max(18, round(scale_ref * 0.026)),
         fill=(14, 19, 32, 212),
         outline=(255, 255, 255, 42),
@@ -186,7 +188,7 @@ def _draw_card_shell(
     inner_pad = round(scale_ref * 0.050)
     x0 = margin_x + inner_pad
     y = margin_top + inner_pad
-    usable_w = (w - margin_x - inner_pad) - x0
+    usable_w = (w - right_margin - inner_pad) - x0
 
     f_kicker = _load_font(max(16, round(scale_ref * 0.022)), bold=True)
     f_title = _load_font(max(30, round(scale_ref * (0.050 if is_portrait else 0.054))), bold=True)
@@ -233,9 +235,14 @@ def _compose_bullets_frame(
     visible_items: int,
     title_alpha: float,
     latest_alpha: float,
+    reserve_pip_right: bool = False,
 ) -> Image.Image:
     frame, overlay, draw, m = _draw_card_shell(
-        backdrop, series_title=series_title, card_title=card_title, title_alpha=title_alpha
+        backdrop,
+        series_title=series_title,
+        card_title=card_title,
+        title_alpha=title_alpha,
+        reserve_pip_right=reserve_pip_right,
     )
     scale_ref = m["scale_ref"]
     is_portrait = bool(m["is_portrait"])
@@ -285,10 +292,15 @@ def _compose_comparison_frame(
     card_data: dict[str, Any],
     progress: float,
     title_alpha: float,
+    reserve_pip_right: bool = False,
 ) -> Image.Image:
     """Two-column side-by-side comparison card (A vs B / Before vs After / Myth vs Fact)."""
     frame, overlay, draw, m = _draw_card_shell(
-        backdrop, series_title=series_title, card_title=card_title, title_alpha=title_alpha
+        backdrop,
+        series_title=series_title,
+        card_title=card_title,
+        title_alpha=title_alpha,
+        reserve_pip_right=reserve_pip_right,
     )
     scale_ref = m["scale_ref"]
     is_portrait = bool(m["is_portrait"])
@@ -396,10 +408,15 @@ def _compose_steps_frame(
     visible_items: int,
     title_alpha: float,
     latest_alpha: float,
+    reserve_pip_right: bool = False,
 ) -> Image.Image:
     """Connected workflow timeline (1 -> 2 -> 3 -> 4) illuminating step-by-step."""
     frame, overlay, draw, m = _draw_card_shell(
-        backdrop, series_title=series_title, card_title=card_title, title_alpha=title_alpha
+        backdrop,
+        series_title=series_title,
+        card_title=card_title,
+        title_alpha=title_alpha,
+        reserve_pip_right=reserve_pip_right,
     )
     scale_ref = m["scale_ref"]
     is_portrait = bool(m["is_portrait"])
@@ -476,6 +493,14 @@ def _compose_steps_frame(
     return Image.alpha_composite(frame, overlay).convert("RGB")
 
 
+def _trim_words(text: str, max_chars: int) -> str:
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if len(clean) <= max_chars:
+        return clean
+    cut = clean[:max_chars].rsplit(" ", 1)[0].rstrip(",;:-")
+    return cut or clean[:max_chars]
+
+
 def _compose_stat_frame(
     *,
     backdrop: Image.Image,
@@ -485,10 +510,15 @@ def _compose_stat_frame(
     card_data: dict[str, Any],
     progress: float,
     title_alpha: float,
+    reserve_pip_right: bool = False,
 ) -> Image.Image:
     """Big animated hero KPI / statistic card with smooth visual progress bar."""
     frame, overlay, draw, m = _draw_card_shell(
-        backdrop, series_title=series_title, card_title=card_title, title_alpha=title_alpha
+        backdrop,
+        series_title=series_title,
+        card_title=card_title,
+        title_alpha=title_alpha,
+        reserve_pip_right=reserve_pip_right,
     )
     scale_ref = m["scale_ref"]
     is_portrait = bool(m["is_portrait"])
@@ -500,7 +530,10 @@ def _compose_stat_frame(
         joined = f"{card_title} {' '.join(bullets)}"
         m_num = re.search(r"\b\d+(?:[.,]\d+)?\s*(?:%|x|×|k|m|gb|ms|km/s|h|s)?", joined, re.IGNORECASE)
         stat_value = m_num.group(0).strip() if m_num else "100%"
-    stat_label = str(card_data.get("stat_label") or (bullets[0] if bullets else card_title)).strip()[:64]
+    stat_label = _trim_words(
+        str(card_data.get("stat_label") or (bullets[0] if bullets else card_title)),
+        76,
+    )
     raw_pct = card_data.get("stat_percent")
     try:
         target_pct = max(8.0, min(100.0, float(raw_pct))) if raw_pct is not None else 78.0
@@ -579,10 +612,15 @@ def _compose_code_frame(
     visible_lines: int,
     title_alpha: float,
     frame_idx: int,
+    reserve_pip_right: bool = False,
 ) -> Image.Image:
     """Dark IDE/terminal code tutorial card revealing lines progressively with syntax tinting."""
     frame, overlay, draw, m = _draw_card_shell(
-        backdrop, series_title=series_title, card_title=card_title, title_alpha=title_alpha
+        backdrop,
+        series_title=series_title,
+        card_title=card_title,
+        title_alpha=title_alpha,
+        reserve_pip_right=reserve_pip_right,
     )
     scale_ref = m["scale_ref"]
     is_portrait = bool(m["is_portrait"])
@@ -673,6 +711,7 @@ def render_graphic_card_clip(
     backdrop_image: Path | None = None,
     template: CardTemplate = "bullets",
     card_data: dict[str, Any] | None = None,
+    reserve_pip_right: bool = False,
     crf: int = 17,
     timeout_sec: float = 60.0,
 ) -> Path:
@@ -772,6 +811,7 @@ def render_graphic_card_clip(
                         card_data=data,
                         progress=progress,
                         title_alpha=t_alpha,
+                        reserve_pip_right=reserve_pip_right,
                     )
                 elif tpl == "steps":
                     img = _compose_steps_frame(
@@ -782,6 +822,7 @@ def render_graphic_card_clip(
                         visible_items=vis_count,
                         title_alpha=t_alpha,
                         latest_alpha=b_alpha,
+                        reserve_pip_right=reserve_pip_right,
                     )
                 elif tpl == "stat":
                     img = _compose_stat_frame(
@@ -792,6 +833,7 @@ def render_graphic_card_clip(
                         card_data=data,
                         progress=progress,
                         title_alpha=t_alpha,
+                        reserve_pip_right=reserve_pip_right,
                     )
                 elif tpl == "code":
                     img = _compose_code_frame(
@@ -803,6 +845,7 @@ def render_graphic_card_clip(
                         visible_lines=vis_count,
                         title_alpha=t_alpha,
                         frame_idx=fi,
+                        reserve_pip_right=reserve_pip_right,
                     )
                 else:
                     img = _compose_bullets_frame(
@@ -813,6 +856,7 @@ def render_graphic_card_clip(
                         visible_items=vis_count,
                         title_alpha=t_alpha,
                         latest_alpha=b_alpha,
+                        reserve_pip_right=reserve_pip_right,
                     )
                 last_bytes = img.tobytes()
                 last_key = key

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import re
 import secrets
 import shutil
 import time
@@ -75,6 +76,41 @@ from backend.llm.series_director import (
 
 if TYPE_CHECKING:
     from backend.core.orchestrator import KronosOrchestrator, OrchestrationResult
+
+
+_ES_UNITS = (
+    "cero", "uno", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve",
+    "diez", "once", "doce", "trece", "catorce", "quince", "dieciséis", "diecisiete",
+    "dieciocho", "diecinueve", "veinte", "veintiuno", "veintidós", "veintitrés",
+    "veinticuatro", "veinticinco", "veintiséis", "veintisiete", "veintiocho", "veintinueve",
+)
+_ES_TENS = {
+    30: "treinta", 40: "cuarenta", 50: "cincuenta", 60: "sesenta",
+    70: "setenta", 80: "ochenta", 90: "noventa",
+}
+
+
+def _int_to_spanish_words(n: int) -> str:
+    if 0 <= n < len(_ES_UNITS):
+        return _ES_UNITS[n]
+    if n == 100:
+        return "cien"
+    if 30 <= n < 100:
+        t, u = (n // 10) * 10, n % 10
+        return _ES_TENS[t] if u == 0 else f"{_ES_TENS[t]} y {_ES_UNITS[u]}"
+    return str(n)
+
+
+def normalize_spanish_text_for_tts(text: str) -> str:
+    """Spell out symbols/percentages/small integers so F5-TTS & Whisper ASR align with 0 drops."""
+    out = (text or "").strip()
+    out = re.sub(r"(\d+)\s*%", lambda m: f"{_int_to_spanish_words(int(m.group(1)))} por ciento", out)
+    out = re.sub(r"(\d+)\s*[×x](?=\s|$|[.,!?;:])", lambda m: f"{_int_to_spanish_words(int(m.group(1)))} veces", out, flags=re.IGNORECASE)
+    out = re.sub(r"\b(\d{1,3})\b", lambda m: _int_to_spanish_words(int(m.group(1))) if int(m.group(1)) <= 100 else m.group(1), out)
+    out = out.replace("→", " a ").replace("->", " a ").replace("€", " euros").replace("$", " dólares")
+    out = re.sub(r"[¡¿]", "", out)
+    out = re.sub(r"\s+", " ", out).strip()
+    return out
 
 
 async def run_hybrid_series_pipeline(
@@ -318,7 +354,7 @@ async def run_hybrid_series_pipeline(
             tts_lines_spec = [
                 DialogueLine(
                     speaker_id=speaker_id,
-                    text=beat.narration_es,
+                    text=normalize_spanish_text_for_tts(beat.narration_es),
                     start_s=float(idx_b * 5.0),
                     on_camera=bool(plan.wants_presenter),
                 )
@@ -346,52 +382,64 @@ async def run_hybrid_series_pipeline(
                         voice_references=voice_refs,
                     )
                 except RuntimeError:
-                    # Resilient per-beat synthesis fallback: never abort episode if one line hits ASR retry
+                    # 3-tier resilient per-beat synthesis fallback: NEVER leave a beat silent!
                     synthesized = []
                     for idx_b, line_spec in enumerate(tts_lines_spec):
                         single_dir = tts_dir / f"beat_{idx_b:02d}"
                         single_dir.mkdir(parents=True, exist_ok=True)
-                        retry_text = line_spec.text.replace(",", ".")
-                        single_script = AudioScript(
-                            foley_prompt=audio_script.foley_prompt,
-                            dialogue_lines=[
-                                DialogueLine(
-                                    speaker_id=line_spec.speaker_id,
-                                    text=retry_text,
-                                    start_s=line_spec.start_s,
-                                    on_camera=bool(plan.wants_presenter),
-                                )
-                            ],
-                            cast=narrator_cast,
-                            music_prompt=plan.music_prompt_en,
-                        )
-                        try:
-                            one = await orch.tts_client.synthesize_script(
-                                script=single_script,
-                                output_dir=single_dir,
-                                voice_references=voice_refs,
-                            )
-                            if one:
-                                synthesized.append(one[0].model_copy(update={"index": idx_b}))
-                                if not voice_refs and one[0].engine == "qwen3_tts_voicedesign":
-                                    prof = orch.voice_bank.register_voice(
-                                        chat_id=voice_scope_id,
-                                        speaker_id=one[0].speaker_id,
-                                        source_wav=one[0].wav_path,
-                                        ref_text=one[0].text,
-                                        voice_description=voice_desc,
-                                        duration_s=one[0].duration_s,
-                                        sample_rate=one[0].sample_rate,
-                                        overwrite=False,
+                        clean_txt = line_spec.text
+                        simple_txt = re.sub(r"[:;()\"']+", ",", clean_txt).replace(",", ".")
+                        attempts: list[tuple[str, dict[str, dict[str, str]]]] = [
+                            (clean_txt, voice_refs),
+                            (simple_txt, voice_refs),
+                        ]
+                        if voice_refs:
+                            # Final safety net: Qwen3-TTS VoiceDesign with same voice_description
+                            attempts.append((simple_txt, {}))
+                        for attempt_idx, (cand_txt, cand_refs) in enumerate(attempts):
+                            att_dir = single_dir / f"try_{attempt_idx}"
+                            att_dir.mkdir(parents=True, exist_ok=True)
+                            single_script = AudioScript(
+                                foley_prompt=audio_script.foley_prompt,
+                                dialogue_lines=[
+                                    DialogueLine(
+                                        speaker_id=line_spec.speaker_id,
+                                        text=cand_txt,
+                                        start_s=line_spec.start_s,
+                                        on_camera=bool(plan.wants_presenter),
                                     )
-                                    if prof is not None:
-                                        voice_refs = orch.voice_bank.resolve_references_for_script(
+                                ],
+                                cast=narrator_cast,
+                                music_prompt=plan.music_prompt_en,
+                            )
+                            try:
+                                one = await orch.tts_client.synthesize_script(
+                                    script=single_script,
+                                    output_dir=att_dir,
+                                    voice_references=cand_refs,
+                                )
+                                if one:
+                                    synthesized.append(one[0].model_copy(update={"index": idx_b}))
+                                    if not voice_refs and one[0].engine == "qwen3_tts_voicedesign":
+                                        prof = orch.voice_bank.register_voice(
                                             chat_id=voice_scope_id,
-                                            script=audio_script,
-                                            allow_single_fallback=True,
+                                            speaker_id=one[0].speaker_id,
+                                            source_wav=one[0].wav_path,
+                                            ref_text=one[0].text,
+                                            voice_description=voice_desc,
+                                            duration_s=one[0].duration_s,
+                                            sample_rate=one[0].sample_rate,
+                                            overwrite=False,
                                         )
-                        except RuntimeError:
-                            continue
+                                        if prof is not None:
+                                            voice_refs = orch.voice_bank.resolve_references_for_script(
+                                                chat_id=voice_scope_id,
+                                                script=audio_script,
+                                                allow_single_fallback=True,
+                                            )
+                                    break
+                            except RuntimeError:
+                                continue
                 if synthesized:
                     first_qwen = next(
                         (ln for ln in synthesized if ln.engine == "qwen3_tts_voicedesign"),
@@ -872,12 +920,15 @@ async def run_hybrid_series_pipeline(
                             target_duration_s=dur_b,
                         )
                     elif beat.kind == "graphic_card" or beat.index not in scene_images:
+                        fallback_bullet = beat.narration_es.strip()
+                        if len(fallback_bullet) > 64:
+                            fallback_bullet = fallback_bullet[:64].rsplit(" ", 1)[0].rstrip(",;:-")
                         await asyncio.to_thread(
                             render_graphic_card_clip,
                             output_path=base_target,
                             series_title=plan.series_title_es,
                             card_title=beat.title_es or f"Paso {beat.index}",
-                            bullets=beat.bullets_es or [beat.narration_es[:68]],
+                            bullets=beat.bullets_es or [fallback_bullet],
                             duration_s=dur_b,
                             width=target_w,
                             height=target_h,
@@ -885,6 +936,7 @@ async def run_hybrid_series_pipeline(
                             backdrop_image=first_backdrop,
                             template=beat.card_template,
                             card_data=beat.card_data,
+                            reserve_pip_right=bool(needs_pip and not is_portrait),
                         )
                     else:
                         ov_png: Path | None = None

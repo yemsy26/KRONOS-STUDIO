@@ -2,17 +2,90 @@
 
 from __future__ import annotations
 
+import math
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Literal
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
 from backend.image_engine.base import MediaEngineError
 from backend.image_engine.video_utils import find_ffmpeg_executable, probe_video_metadata
 
 PipCorner = Literal["bottom_right", "top_right", "bottom_left"]
+
+
+def _prepare_presenter_studio_frame(
+    portrait_path: Path,
+    *,
+    width: int,
+    height: int,
+    out_path: Path,
+) -> Path:
+    """Frame a presenter portrait safely for ANY target aspect ratio without ever slicing off the head.
+
+    - Vertical portrait -> Horizontal 16:9: composes a broadcast studio frame with a soft-blurred
+      matching studio background and the upper-head-anchored square/portrait subject seamlessly
+      feathered in the center (100% of forehead, eyes, mouth, and shoulders preserved for MuseTalk
+      AND centered cleanly for both full-screen and PiP crops).
+    - Same-orientation or Horizontal -> Vertical: uses an upper-third head-biased cover crop
+      (`y_bias = 0.16`) so the face/eyes are NEVER clipped at the top edge.
+    """
+    with Image.open(portrait_path) as raw:
+        src = raw.convert("RGB")
+        sw, sh = src.size
+
+    src_ar = sw / max(1.0, float(sh))
+    dst_ar = width / max(1.0, float(height))
+
+    if src_ar < 0.85 and dst_ar > 1.2:
+        # Cross-aspect Vertical -> Landscape: blurred matching studio backdrop + feathered upper-body center
+        bg_scale = max(width / max(1, sw), height / max(1, sh))
+        bg_w, bg_h = max(width, round(sw * bg_scale)), max(height, round(sh * bg_scale))
+        bg = src.resize((bg_w, bg_h), Image.Resampling.LANCZOS)
+        bg_left = (bg_w - width) // 2
+        bg_top = round((bg_h - height) * 0.25)
+        bg = bg.crop((bg_left, bg_top, bg_left + width, bg_top + height))
+        bg = bg.filter(ImageFilter.GaussianBlur(radius=max(24, width // 24)))
+        bg = ImageEnhance.Brightness(bg).enhance(0.68)
+
+        # Take an upper-torso/head-safe crop (square or 4:5) anchored near the top of the portrait
+        crop_w = sw
+        crop_h = min(sh, round(sw * 1.12))
+        crop_top = max(0, min(sh - crop_h, round(sh * 0.06)))
+        fg_crop = src.crop((0, crop_top, crop_w, crop_top + crop_h))
+
+        # Fit cleanly to full canvas height so the face is natural broadcast size (never zoomed 3x!)
+        fg_h = height
+        fg_w = min(width, max(2, round(fg_h * (crop_w / max(1.0, float(crop_h))))))
+        fg_resized = fg_crop.resize((fg_w, fg_h), Image.Resampling.LANCZOS).convert("RGBA")
+
+        # Smooth cosine feather on left/right edges while keeping blazer shoulders 100% solid sharp
+        mask = Image.new("L", (fg_w, fg_h), 255)
+        mdraw = ImageDraw.Draw(mask)
+        fade = max(14, round(fg_w * 0.13))
+        for fx in range(fade):
+            val = round(255 * (0.5 - 0.5 * math.cos(math.pi * fx / max(1, fade))))
+            mdraw.line([(fx, 0), (fx, fg_h)], fill=val)
+            mdraw.line([(fg_w - 1 - fx, 0), (fg_w - 1 - fx, fg_h)], fill=val)
+
+        canvas = bg.convert("RGBA")
+        px = (width - fg_w) // 2
+        canvas.paste(fg_resized, (px, 0), mask)
+        out = canvas.convert("RGB")
+    else:
+        # Same-orientation or Landscape -> Portrait: cover-resize with head-safe upper vertical bias
+        scale = max(width / max(1, sw), height / max(1, sh))
+        nw, nh = max(width, round(sw * scale)), max(height, round(sh * scale))
+        resized = src.resize((nw, nh), Image.Resampling.LANCZOS)
+        left = (nw - width) // 2
+        top = round((nh - height) * 0.16)
+        out = resized.crop((left, top, left + width, top + height))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out.save(out_path, "PNG")
+    return out_path
 
 
 def create_presenter_studio_loop(
@@ -42,49 +115,51 @@ def create_presenter_studio_loop(
     h = max(240, (int(height) // 2) * 2)
     dur = max(2.0, float(duration_s))
     total_frames = max(fps * 2, round(dur * fps))
-    over_w = max(w, ((round(w * 1.25)) // 2) * 2)
-    over_h = max(h, ((round(h * 1.25)) // 2) * 2)
+    over_w = max(w, ((round(w * 1.12)) // 2) * 2)
+    over_h = max(h, ((round(h * 1.12)) // 2) * 2)
 
     # Periodic subtle breathing & slight micro camera sway (zero seam on loop!)
     phase = f"(2*PI*on/{total_frames})"
-    z_expr = f"1.015+0.015*(0.5-0.5*cos({phase}))"
-    x_expr = f"iw/2-(iw/zoom/2)+sin({phase})*4"
-    y_expr = f"ih/2-(ih/zoom/2)+cos({phase})*3"
+    z_expr = f"1.012+0.012*(0.5-0.5*cos({phase}))"
+    x_expr = f"iw/2-(iw/zoom/2)+sin({phase})*3"
+    y_expr = f"ih/2-(ih/zoom/2)+cos({phase})*2"
 
     vf = (
-        f"scale={over_w}:{over_h}:force_original_aspect_ratio=increase:flags=lanczos,"
-        f"crop={over_w}:{over_h},"
         f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={total_frames}:s={w}x{h}:fps={fps},"
         f"setsar=1,format=yuv420p"
     )
-    cmd = [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-i",
-        str(src),
-        "-vf",
-        vf,
-        "-t",
-        f"{dur:.3f}",
-        "-r",
-        str(fps),
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        str(crf),
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        str(dest),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
+    with tempfile.TemporaryDirectory(dir=str(dest.parent)) as td:
+        framed_png = _prepare_presenter_studio_frame(
+            src, width=over_w, height=over_h, out_path=Path(td) / "framed_host.png"
+        )
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(framed_png),
+            "-vf",
+            vf,
+            "-t",
+            f"{dur:.3f}",
+            "-r",
+            str(fps),
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            str(crf),
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(dest),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
     if proc.returncode != 0 or not dest.exists() or dest.stat().st_size < 1024:
         raise MediaEngineError(
             f"create_presenter_studio_loop failed: {(proc.stderr or '').strip()[:300]}"
@@ -331,7 +406,7 @@ def compose_pip_overlay(
             f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,"
             f"crop={w}:{h},fps={fps},format=yuv420p[bg];"
             f"[1:v]scale={pip_w}:{pip_h}:force_original_aspect_ratio=increase:flags=lanczos,"
-            f"crop={pip_w}:{pip_h},fps={fps},format=rgba[fg_rgb];"
+            f"crop={pip_w}:{pip_h}:(iw-ow)/2:(ih-oh)*0.20,fps={fps},format=rgba[fg_rgb];"
             f"[2:v]format=gray[msk];"
             f"[fg_rgb][msk]alphamerge[fg_round];"
             f"[fg_round][3:v]overlay=0:0:format=auto[pip];"
