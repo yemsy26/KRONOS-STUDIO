@@ -24,7 +24,11 @@ from backend.core.vram_manager import (
 from backend.db.database import Database
 from backend.db.repository import KronosRepository
 from backend.image_engine.base import BaseMediaEngine, EngineHealthStatus, MediaExecutionResult
-from backend.llm.agent_guard import analyze_prompt_intent, normalize_user_prompt
+from backend.llm.agent_guard import (
+    analyze_prompt_intent,
+    audit_prompt_hallucinations,
+    normalize_user_prompt,
+)
 from backend.llm.base import (
     BaseLLMClient,
     ChatMessageInput,
@@ -134,9 +138,10 @@ class _ConfigurableBrainClient(BaseLLMClient):
         payload = {
             "scene_context": "SpongeBob wearing a Spider-Man red-and-blue webbed suit in a city alley.",
             "positive_prompt": (
-                "SpongeBob SquarePants wearing Spider-Man's tight red-and-blue webbed superhero bodysuit "
-                "with black spider chest emblem and expressive white lenses, standing heroically in a sunlit "
-                "brick alleyway, crisp 35mm cinematic lighting, sharp focus, rich fabric weave."
+                "Full-body photo of SpongeBob dressed in Spider-Man's tight crimson red and royal blue "
+                "webbed spandex bodysuit covering his rectangular torso, arms, and legs with raised black "
+                "web lines, bold black spider emblem on chest, red webbed gloves, red superhero boots, "
+                "and red webbed hood framing his cheerful yellow porous face, sunlit brick alleyway."
             ),
             "negative_prompt": "blurry, deformed hands, watermark, text",
             "edit_instruction": "",
@@ -164,9 +169,13 @@ def test_phonetic_superhero_and_character_typos_and_mashup_rule() -> None:
     assert len(notes) >= 3
 
     intent = analyze_prompt_intent(normalized, mode="t2i")
+    assert intent.is_costume_swap is True
     labels = {label for label, _ in intent.concept_hints}
     assert "SpongeBob" in labels
     assert "Spider-Man" in labels
+    # Wearer default outfit (brown shorts / red tie) must be stripped during costume swap
+    spongebob_traits = dict(intent.concept_hints)["SpongeBob"].lower()
+    assert "brown square shorts" not in spongebob_traits
     assert "bob esponja" in intent.required_entities
     assert "spider-man" in intent.required_entities
 
@@ -182,8 +191,28 @@ def test_phonetic_superhero_and_character_typos_and_mashup_rule() -> None:
         target_height=1024,
         intent=intent,
     )
-    assert "COSTUME SWAP / MASHUP RULE" in sys_prompt
-    assert "red-and-blue webbed suit" in sys_prompt
+    assert "MANDATORY COSTUME-SWAP / MASHUP BLUEPRINT" in sys_prompt
+    assert "SquarePants" in sys_prompt
+    assert "red webbed gloves" in sys_prompt
+
+    # Hallucination guard rejects weak single-clause suit description
+    weak_issues = audit_prompt_hallucinations(
+        positive_prompt="SpongeBob clad in a red-and-blue Spider-Man suit on a city street.",
+        intent=intent,
+        mode="t2i",
+    )
+    assert any("costume swap" in i for i in weak_issues)
+
+    strong_issues = audit_prompt_hallucinations(
+        positive_prompt=(
+            "Full-body shot of SpongeBob wearing Spider-Man's red-and-blue webbed spandex bodysuit "
+            "covering his torso, arms, and legs with a black spider emblem on his chest, red webbed "
+            "gloves, red superhero boots, and red webbed hood framing his cheerful yellow sponge face."
+        ),
+        intent=intent,
+        mode="t2i",
+    )
+    assert strong_issues == []
 
     # Extra common Spanish phonetic spellings
     assert "Iron Man" in normalize_user_prompt("un traje de airon man")[0]

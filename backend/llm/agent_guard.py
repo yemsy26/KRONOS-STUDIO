@@ -437,8 +437,9 @@ RECOGNIZABLE_CONCEPT_HINTS: tuple[tuple[tuple[str, ...], str, str], ...] = (
         ("spider-man", "spiderman", "hombre araña", "hombre arana"),
         "Spider-Man",
         (
-            "agile superhero in form-fitting red-and-blue webbed suit, expressive white eye lenses, "
-            "black spider emblem on chest"
+            "agile superhero in form-fitting crimson red and royal blue spandex bodysuit covered with "
+            "raised black spider-web lines, large black spider emblem centered on red chest, red webbed "
+            "gloves, red webbed boots, and red webbed hood/mask with expressive white eye lenses"
         ),
     ),
     (
@@ -765,6 +766,66 @@ ALIEN_OUTDOOR_DRIFT_TERMS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+COSTUME_SWAP_CUES: tuple[str, ...] = (
+    "con traje de",
+    "con el traje de",
+    "con un traje de",
+    "con disfraz de",
+    "disfrazado de",
+    "disfrazada de",
+    "vestido de",
+    "vestida de",
+    "vestido como",
+    "vestida como",
+    "con armadura de",
+    "con ropa de",
+    "con uniforme de",
+    "dressed as",
+    "dressed in",
+    "wearing a",
+    "costume of",
+    "suit of",
+)
+
+COSTUME_BODY_PART_CUES: tuple[str, ...] = (
+    "torso",
+    "chest",
+    "arms",
+    "sleeves",
+    "legs",
+    "gloves",
+    "boots",
+    "hood",
+    "cape",
+    "armor",
+    "bodysuit",
+    "spandex",
+    "emblem",
+    "logo",
+    "helmet",
+    "mask",
+    "webbed",
+    "web pattern",
+    "web lines",
+)
+
+_WEARER_BODY_ONLY_TRAITS: dict[str, str] = {
+    "SpongeBob": (
+        "cheerful square yellow porous sea-sponge face and rectangular head with large expressive "
+        "blue eyes, eyelashes, nose, and two buck teeth (ONLY his face/head shape — replace all "
+        "his default clothes completely with the requested costume)"
+    ),
+    "Hulk": (
+        "massive hyper-muscular green-skinned humanoid giant with broad shoulders, heavy furrowed brow, "
+        "and fierce expression (replace his default clothes completely with the requested costume)"
+    ),
+    "Goku": (
+        "spiky black-haired martial artist face and athletic build "
+        "(replace his default gi completely with the requested costume)"
+    ),
+}
+
+
 class PromptIntentSpec(BaseModel):
     """Deterministic pre-LLM intent specification to anchor small local models."""
 
@@ -776,6 +837,7 @@ class PromptIntentSpec(BaseModel):
     requested_effects: list[SceneEffectSpec] = Field(default_factory=list)
     concept_hints: list[tuple[str, str]] = Field(default_factory=list)
     wants_nude_or_undress: bool = False
+    is_costume_swap: bool = False
     has_mask: bool = False
 
 
@@ -1011,7 +1073,32 @@ def analyze_prompt_intent(
             required_entities.append(trigger)
 
     requested_effects = detect_scene_effects(normalized)
-    concept_hints = resolve_recognizable_concept_hints(normalized)
+    raw_concept_hints = resolve_recognizable_concept_hints(normalized)
+    swap_positions = [low.find(cue) for cue in COSTUME_SWAP_CUES if cue in low]
+    first_swap_pos = min(swap_positions) if swap_positions else -1
+    is_costume_swap = first_swap_pos >= 0 or (
+        len(raw_concept_hints) >= 2
+        and any(k in low for k in ("traje", "disfraz", "armadura", "superhéroe", "superheroe", "suit", "costume"))
+    )
+    concept_hints: list[tuple[str, str]] = []
+    if is_costume_swap and raw_concept_hints:
+        # Strip default clothing from the wearer (character named before the costume cue) so
+        # canonical default-outfit words never fight the requested costume swap in diffusion.
+        trigger_by_label = {label: triggers for triggers, label, _ in RECOGNIZABLE_CONCEPT_HINTS}
+        for idx_h, (label, traits) in enumerate(raw_concept_hints):
+            triggers = trigger_by_label.get(label, ())
+            hit_positions = [low.find(t) for t in triggers if t in low]
+            earliest = min(hit_positions) if hit_positions else -1
+            is_wearer = (
+                (first_swap_pos >= 0 and earliest >= 0 and earliest < first_swap_pos)
+                or (first_swap_pos < 0 and idx_h == 0)
+            )
+            if is_wearer and label in _WEARER_BODY_ONLY_TRAITS:
+                concept_hints.append((label, _WEARER_BODY_ONLY_TRAITS[label]))
+            else:
+                concept_hints.append((label, traits))
+    else:
+        concept_hints = raw_concept_hints
 
     # Single standing person (not lying/seated, not close-up/landscape) fits vertical 832x1216
     # much better than 1024x1024 on SDXL, preventing side-by-side duplicate people.
@@ -1032,6 +1119,7 @@ def analyze_prompt_intent(
         requested_effects=requested_effects,
         concept_hints=concept_hints,
         wants_nude_or_undress=wants_nude,
+        is_costume_swap=is_costume_swap,
         has_mask=has_mask,
     )
 
@@ -1153,6 +1241,16 @@ def audit_prompt_hallucinations(
             "User requested a concrete room/environment, but `positive_prompt` replaced it with a "
             "blank white studio background. Depict the exact real setting the user requested."
         )
+
+    # 7. Costume swap / mashup requires concrete body-part suit mapping (prevents default-outfit prior collapse)
+    if mode == "t2i" and intent.is_costume_swap:
+        garment_hits = sum(1 for cue in COSTUME_BODY_PART_CUES if cue in pos_low)
+        if garment_hits < 3:
+            issues.append(
+                "User requested a costume swap/mashup, but `positive_prompt` barely describes the suit. "
+                "Explicitly map the new costume across torso/chest (colors + emblem), arms/gloves, "
+                "legs/boots, and hood/mask so the diffusion model replaces the character's default clothes."
+            )
 
     return issues
 
