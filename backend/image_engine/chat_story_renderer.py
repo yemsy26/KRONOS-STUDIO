@@ -493,15 +493,15 @@ def _measure_and_draw_bubble(
     if is_right:
         _draw_double_check(ld, ts_x + ts_w + 8, ts_y + 3, scale=1.15)
 
-    # Optional floating WhatsApp reaction pill at bottom corner
+    # Optional floating WhatsApp reaction pill anchored cleanly at bottom-left (NEVER covers right timestamp/✓✓)
     if msg.reaction_emoji:
-        rx = (bx0 + 22) if is_right else (bx1 - 68)
-        ry = by1 - 12
-        ld.rounded_rectangle((rx, ry + 2, rx + 48, ry + 36), radius=16, fill=(100, 100, 100, 55))
-        ld.rounded_rectangle((rx, ry, rx + 48, ry + 34), radius=16, fill=(255, 255, 255, 250), outline=(224, 224, 224, 255), width=2)
+        rx = bx0 + 20
+        ry = by1 - 6
+        ld.rounded_rectangle((rx, ry + 2, rx + 50, ry + 36), radius=16, fill=(100, 100, 100, 55))
+        ld.rounded_rectangle((rx, ry, rx + 50, ry + 34), radius=16, fill=(255, 255, 255, 250), outline=(224, 224, 224, 255), width=2)
         if emoji_font is not None:
             try:
-                ld.text((rx + 10, ry + 5), msg.reaction_emoji[:2], font=emoji_font, embedded_color=True)
+                ld.text((rx + 10, ry + 4), msg.reaction_emoji[:2], font=emoji_font, embedded_color=True)
             except TypeError:
                 ld.text((rx + 12, ry + 4), msg.reaction_emoji[:2], font=time_font, fill=(17, 27, 33, 255))
 

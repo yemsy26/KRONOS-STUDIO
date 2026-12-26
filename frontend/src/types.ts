@@ -3,6 +3,7 @@ export type ModalityId = "image" | "video";
 export type CreativeFormatId =
   | "auto"
   | "image"
+  | "social_photo"
   | "cine_video"
   | "series_tutorial"
   | "chat_story"

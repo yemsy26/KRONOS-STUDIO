@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   Brain,
   Brush,
+  Camera,
   Cpu,
   Eye,
   Film,
@@ -83,6 +84,7 @@ const ASPECT_PRESETS: Array<{ label: string; width?: number; height?: number }> 
 const CREATIVE_FORMAT_OPTIONS: Array<{ id: CreativeFormatId; label: string }> = [
   { id: "auto", label: "Auto (elige solo)" },
   { id: "image", label: "Imagen / Edición" },
+  { id: "social_photo", label: "Foto Móvil (Avatar Redes · Identidad Fija)" },
   { id: "cine_video", label: "Cine IA (Wan 2.2)" },
   { id: "series_tutorial", label: "Tutorial / Serie (Presentador 3D)" },
   { id: "chat_story", label: "Historia Chat (WhatsApp · Multi-voz)" },
@@ -531,18 +533,22 @@ export function Composer({
                     className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[11px] transition ${
                       creativeFormat === "chat_story"
                         ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
-                        : creativeFormat === "viral_challenge"
-                          ? "border-orange-500/45 bg-orange-500/10 text-orange-200"
-                          : creativeFormat === "series_tutorial"
-                            ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
-                            : creativeFormat === "cine_video"
-                              ? "border-fuchsia-500/40 bg-fuchsia-500/10 text-fuchsia-200"
-                              : "border-slate-800 bg-[#090b10] text-slate-300"
+                        : creativeFormat === "social_photo"
+                          ? "border-sky-500/45 bg-sky-500/10 text-sky-200"
+                          : creativeFormat === "viral_challenge"
+                            ? "border-orange-500/45 bg-orange-500/10 text-orange-200"
+                            : creativeFormat === "series_tutorial"
+                              ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                              : creativeFormat === "cine_video"
+                                ? "border-fuchsia-500/40 bg-fuchsia-500/10 text-fuchsia-200"
+                                : "border-slate-800 bg-[#090b10] text-slate-300"
                     }`}
                     title="Elige un formato de estudio específico o déjalo en Auto para que el sistema decida por tu texto"
                   >
                     {creativeFormat === "chat_story" ? (
                       <MessageSquare className="h-3 w-3 text-emerald-400" />
+                    ) : creativeFormat === "social_photo" ? (
+                      <Camera className="h-3 w-3 text-sky-400" />
                     ) : creativeFormat === "viral_challenge" ? (
                       <Trophy className="h-3 w-3 text-orange-400" />
                     ) : (
@@ -569,6 +575,11 @@ export function Composer({
                       ))}
                     </select>
                   </div>
+                  {creativeFormat === "social_photo" && (
+                    <span className="hidden rounded-full border border-sky-500/30 bg-sky-500/[0.08] px-2 py-0.5 text-[10px] text-sky-200 sm:inline">
+                      4:5 / 9:16 · Cámara Móvil · Mismo Rostro en Biblia
+                    </span>
+                  )}
                   {creativeFormat === "chat_story" && (
                     <span className="hidden rounded-full border border-emerald-500/25 bg-emerald-500/[0.08] px-2 py-0.5 text-[10px] text-emerald-300 sm:inline">
                       0 VRAM · 1–16 min · Elenco Biblia

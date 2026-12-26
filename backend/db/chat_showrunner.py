@@ -334,6 +334,31 @@ def _pick_least_recent(
     return scored[0][3]
 
 
+def _filter_compatible_locations(phenomenon: str, locations_pool: list[str], blocked_value: str) -> list[str]:
+    """Keep house location semantically consistent with the chosen phenomenon (e.g. bathroom mirror -> bathroom)."""
+    low = _norm_token(phenomenon)
+    blocked_norm = _norm_token(blocked_value)
+    room_hints: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+        (("bano", "espejo"), ("bano", "espejo")),
+        (("closet", "cama", "cuarto"), ("cuarto", "closet")),
+        (("cocina",), ("cocina", "comedor")),
+        (("televisor", "sala", "comedor"), ("sala", "comedor")),
+        (("pasillo",), ("pasillo", "escaleras")),
+        (("ventana",), ("cuarto", "sala", "balcon")),
+        (("techo",), ("cuarto", "pasillo", "balcon")),
+    )
+    for phen_keys, loc_keys in room_hints:
+        if any(k in low for k in phen_keys):
+            matches = [
+                loc
+                for loc in locations_pool
+                if any(lk in _norm_token(loc) for lk in loc_keys) and _norm_token(loc) != blocked_norm
+            ]
+            if matches:
+                return matches
+    return locations_pool
+
+
 def compute_rotation_constraints(
     showrunner: ChatSeriesShowrunner,
     history: list[DailyEpisodeRecord],
@@ -384,11 +409,12 @@ def compute_rotation_constraints(
             blocked_value=blocked_phen,
         )
     )
+    compat_locs = _filter_compatible_locations(chosen_phen, showrunner.locations_pool, blocked_loc)
     chosen_loc = (
         forced_location.strip()
         if (forced_location and forced_location.strip())
         else _pick_least_recent(
-            showrunner.locations_pool,
+            compat_locs,
             history_values=loc_hist,
             blocked_value=blocked_loc,
         )
@@ -422,8 +448,9 @@ def compute_rotation_constraints(
         history_values=[*phen_hist, chosen_phen],
         blocked_value=chosen_phen,
     )
+    next_compat_locs = _filter_compatible_locations(next_phen, showrunner.locations_pool, chosen_loc)
     next_loc = _pick_least_recent(
-        showrunner.locations_pool,
+        next_compat_locs,
         history_values=[*loc_hist, chosen_loc],
         blocked_value=chosen_loc,
     )

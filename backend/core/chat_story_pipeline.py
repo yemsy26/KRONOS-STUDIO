@@ -38,6 +38,7 @@ from backend.audio_engine.voice_studio import (
     VOICE_CALIBRATION_SENTENCE_ES,
     prepare_voice_sample_wav,
     sanitize_spanish_dialogue_for_f5,
+    verify_tts_lines_intelligibility_offline,
 )
 from backend.core.series_pipeline import normalize_spanish_text_for_tts
 from backend.db.chat_showrunner import (
@@ -419,15 +420,15 @@ async def run_chat_story_pipeline(
 
                 if chosen_v is not None:
                     wav_p = orch.series_bible.resolve_path(chosen_v.wav_path)
-                    # Auto-upgrade old uncalibrated too-short auto-designed clips (<4.0s) that caused F5-TTS slurring,
-                    # while ALWAYS preserving user-recorded, user-uploaded, and already-calibrated voices intact!
+                    # Auto-upgrade old uncalibrated too-short (<4.0s) or too-long (>8.8s) auto-designed clips
+                    # that caused F5-TTS slurring, while ALWAYS preserving user-recorded/uploaded & calibrated clips!
                     already_calibrated = (
                         chosen_v.ref_text.strip() == VOICE_CALIBRATION_SENTENCE_ES.strip()
                     )
                     needs_recal = (
                         chosen_v.source_kind == "designed"
                         and not already_calibrated
-                        and chosen_v.duration_s < 4.0
+                        and (chosen_v.duration_s < 4.0 or chosen_v.duration_s > 8.8)
                     )
                     if wav_p is not None and wav_p.exists() and not needs_recal:
                         voice_refs[sid] = {
@@ -677,13 +678,114 @@ async def run_chat_story_pipeline(
                                     }
 
                     done_cnt = min(start_k + len(batch_specs), len(spoken_specs))
-                    pct = min(98.0, (done_cnt / max(1, len(spoken_specs))) * 100.0)
+                    pct = min(92.0, (done_cnt / max(1, len(spoken_specs))) * 92.0)
                     await emit(
                         "audio_tts",
                         "running",
                         f"Voces grabadas: {done_cnt}/{len(spoken_specs)} líneas...",
                         progress_pct=round(pct, 1),
                     )
+
+            # ── Audio Intelligibility QC Gate (0 VRAM offline faster-whisper) + 1-pass auto-retry ──
+            audio_qc_report: dict[str, Any] = {
+                "checked": False,
+                "checked_lines": 0,
+                "retried_lines": 0,
+                "avg_similarity": None,
+            }
+            if synth_by_msg_idx and orch.settings.comfyui_python.exists():
+                qc_items = [
+                    (orig_i, ln.wav_path, ln.text)
+                    for orig_i, ln in sorted(synth_by_msg_idx.items())
+                    if ln.wav_path.exists() and len(ln.text.split()) >= 3
+                ]
+                if qc_items:
+                    await emit(
+                        "audio_tts",
+                        "running",
+                        f"Verificando pronunciación clara de {len(qc_items)} líneas (Audio QC offline)...",
+                        progress_pct=94.0,
+                    )
+                    qc_res = await verify_tts_lines_intelligibility_offline(
+                        items=qc_items,
+                        runtime_python=orch.settings.comfyui_python,
+                        language="es",
+                        min_similarity=0.60,
+                    )
+                    if qc_res:
+                        failed_idxs = [i for i, r in qc_res.items() if not r.get("passed")][:8]
+                        retried_ok = 0
+                        if failed_idxs and orch.tts_client.detect_capabilities().get("available"):
+                            retry_dir = tts_dir / "qc_retry"
+                            retry_dir.mkdir(parents=True, exist_ok=True)
+                            retry_lines: list[DialogueLine] = []
+                            for rk, orig_i in enumerate(failed_idxs):
+                                prev_ln = synth_by_msg_idx[orig_i]
+                                # Simplify inner periods into soft commas so F5-TTS never swallows syllables
+                                calm_retry = prev_ln.text.replace(". ", ", ").strip()
+                                retry_lines.append(
+                                    DialogueLine(
+                                        speaker_id=prev_ln.speaker_id,
+                                        text=calm_retry,
+                                        start_s=float(rk * 3.0),
+                                        on_camera=False,
+                                    )
+                                )
+                            try:
+                                try:
+                                    retry_out = await orch.tts_client.synthesize_script(
+                                        script=AudioScript(
+                                            foley_prompt="",
+                                            cast=cast_specs,
+                                            dialogue_lines=retry_lines,
+                                            music_prompt="",
+                                        ),
+                                        output_dir=retry_dir,
+                                        voice_references=voice_refs,
+                                        fast_batch_mode=True,
+                                    )
+                                except TypeError:
+                                    retry_out = await orch.tts_client.synthesize_script(
+                                        script=AudioScript(
+                                            foley_prompt="",
+                                            cast=cast_specs,
+                                            dialogue_lines=retry_lines,
+                                            music_prompt="",
+                                        ),
+                                        output_dir=retry_dir,
+                                        voice_references=voice_refs,
+                                    )
+                                retry_qc_items = [
+                                    (failed_idxs[r_ln.index], r_ln.wav_path, r_ln.text)
+                                    for r_ln in retry_out
+                                    if 0 <= r_ln.index < len(failed_idxs) and r_ln.wav_path.exists()
+                                ]
+                                retry_qc = await verify_tts_lines_intelligibility_offline(
+                                    items=retry_qc_items,
+                                    runtime_python=orch.settings.comfyui_python,
+                                    language="es",
+                                    min_similarity=0.60,
+                                )
+                                for r_ln in retry_out:
+                                    if 0 <= r_ln.index < len(failed_idxs):
+                                        orig_i = failed_idxs[r_ln.index]
+                                        old_sim = float(qc_res.get(orig_i, {}).get("similarity", 0.0))
+                                        new_sim = float(retry_qc.get(orig_i, {}).get("similarity", old_sim + 0.05))
+                                        if new_sim >= old_sim and r_ln.wav_path.exists() and r_ln.duration_s > 0.25:
+                                            synth_by_msg_idx[orig_i] = r_ln
+                                            if orig_i in retry_qc:
+                                                qc_res[orig_i] = retry_qc[orig_i]
+                                            retried_ok += 1
+                            except RuntimeError as exc:
+                                logger.debug("Audio QC retry skipped safely: %s", exc)
+
+                        sims = [float(r.get("similarity", 1.0)) for r in qc_res.values()]
+                        audio_qc_report = {
+                            "checked": True,
+                            "checked_lines": len(qc_res),
+                            "retried_lines": retried_ok,
+                            "avg_similarity": round(sum(sims) / max(1, len(sims)), 3),
+                        }
 
             # Build exact timeline: every bubble starts right when its pop SFX plays, followed by speech + pause
             message_durations_s: list[float] = []
@@ -854,8 +956,11 @@ async def run_chat_story_pipeline(
                                         image_engine="z_image_turbo",
                                         checkpoint_name=orch.settings.z_image_turbo_unet,
                                         scene_context=p_msg.photo_prompt_en[:180],
-                                        positive_prompt=p_msg.photo_prompt_en,
-                                        negative_prompt="text, watermark, subtitle, logo, ui overlay, collage, blurry",
+                                        positive_prompt=f"{p_msg.photo_prompt_en}, strictly no text, no letters, no words anywhere in scene",
+                                        negative_prompt=(
+                                            "text, letters, typography, speech bubble, caption, words on mirror, "
+                                            "phone screen text, watermark, subtitle, logo, ui overlay, collage, blurry"
+                                        ),
                                         edit_instruction="",
                                         assistant_reply="",
                                         reasoning=f"Foto enviada en el chat por {p_msg.speaker}",
@@ -1112,6 +1217,8 @@ async def run_chat_story_pipeline(
                 "daily_episode": bool(showrunner_contract is not None),
                 "showrunner_slug": active_showrunner.slug if active_showrunner is not None else None,
                 "showrunner_contract": showrunner_contract,
+                "story_qc": plan.story_qc,
+                "audio_qc": audio_qc_report,
                 "story_title": plan.story_title_es,
                 "series_slug": recorded_ep.series_slug,
                 "episode_number": recorded_ep.episode_number,

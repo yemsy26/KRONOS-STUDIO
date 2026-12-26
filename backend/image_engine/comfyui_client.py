@@ -1100,8 +1100,14 @@ class ComfyUIClient(BaseMediaEngine):
             out_fps = min(60, base_fps * rife_multiplier_used)
             duration_ms_media = round((base_frames / base_fps) * 1000)
         else:
+            # Strip ComfyUI internal debug `prompt`/`workflow` tEXt chunks cleanly before saving final output
+            # (full prompt/workflow stays privately indexed inside SQLite `generations`, never leaked in PNGs).
             with Image.open(dest_path) as img:
                 width, height = img.size
+                if ext == ".png" and any(k in img.info for k in ("prompt", "workflow", "parameters")):
+                    clean_img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+                    clean_img.save(dest_path, format="PNG")
+                    media_bytes = dest_path.read_bytes()
 
         sha256 = hashlib.sha256(media_bytes).hexdigest()
         relative_path = f"outputs/{dest_path.name}"

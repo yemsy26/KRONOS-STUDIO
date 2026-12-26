@@ -2082,7 +2082,7 @@ def resolve_autonomous_route(
     source_scene_prompt: str | None = None,
     known_entity_names: tuple[str, ...] = (),
     creative_format: Literal[
-        "auto", "image", "cine_video", "series_tutorial", "chat_story", "viral_challenge"
+        "auto", "image", "social_photo", "cine_video", "series_tutorial", "chat_story", "viral_challenge"
     ] = "auto",
 ) -> AutonomousRouteDecision:
     """Autonomously pick modality, LLM/VLM brain, and render engine with zero conflicts."""
@@ -2094,12 +2094,24 @@ def resolve_autonomous_route(
         has_mask=has_mask,
     )
 
+    from backend.core.social_photo_pipeline import detect_social_photo_request
     from backend.llm.challenge_director import detect_viral_challenge_request
     from backend.llm.chat_story_director import detect_chat_story_request
     from backend.llm.series_director import detect_series_or_educational_request
 
-    wants_chat_story = (
+    wants_social_photo = (
         not input_is_video
+        and not has_mask
+        and detect_social_photo_request(
+            normalized,
+            force_format=creative_format,
+            has_mask=has_mask,
+            input_is_video=input_is_video,
+        ).enabled
+    )
+    wants_chat_story = (
+        not wants_social_photo
+        and not input_is_video
         and not has_mask
         and detect_chat_story_request(
             normalized,
@@ -2109,7 +2121,8 @@ def resolve_autonomous_route(
         ).enabled
     )
     wants_viral_challenge = (
-        not wants_chat_story
+        not wants_social_photo
+        and not wants_chat_story
         and not input_is_video
         and not has_mask
         and detect_viral_challenge_request(
@@ -2160,7 +2173,7 @@ def resolve_autonomous_route(
     )
     if input_is_video:
         modality: Literal["image", "video"] = "video"
-    elif has_mask or creative_format == "image":
+    elif has_mask or creative_format in ("image", "social_photo") or wants_social_photo:
         modality = "image"
     elif (explicit_video_requested and video_ready) or wants_video_by_text:
         modality = "video"

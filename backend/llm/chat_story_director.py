@@ -18,7 +18,9 @@ from backend.db.series_bible import SeriesEpisode, slugify_entity_name
 from backend.llm.base import BaseLLMClient, ChatMessageInput
 from backend.llm.series_director import strip_production_directives_for_script
 
-CreativeFormatId = Literal["auto", "image", "cine_video", "series_tutorial", "chat_story", "viral_challenge"]
+CreativeFormatId = Literal[
+    "auto", "image", "social_photo", "cine_video", "series_tutorial", "chat_story", "viral_challenge"
+]
 ChatStoryGenre = Literal["suspense", "horror", "comedy", "drama", "mystery"]
 ChatStoryLayout = Literal["viral_strip", "full_chat"]
 
@@ -85,6 +87,22 @@ _DAILY_EPISODE_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+
+_MANUAL_SCRIPT_RE = re.compile(
+    r"\b(gui[oó]n\s+exacto|di[aá]logo\s+exacto|texto\s+exacto|mensajes?\s+exactos?|"
+    r"usa\s+estos\s+mensajes|copia\s+este\s+gui[oó]n|parte\s+manual|literalmente)\b",
+    re.IGNORECASE,
+)
+
+
+def is_manual_chat_script_prompt(user_prompt: str) -> bool:
+    """Return True when the user supplied manual dialogue/script lines instead of automatic story generation."""
+    raw = (user_prompt or "").strip()
+    if _MANUAL_SCRIPT_RE.search(raw):
+        return True
+    speaker_lines = re.findall(r"(?m)^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,18}\s*:\s*.+", raw)
+    return len(speaker_lines) >= 3
+
 
 _NEW_CAST_RE = re.compile(
     r"\b(nuevo\s+elenco|personajes\s+nuevos|otros\s+personajes|cambia(?:r)?\s+(?:los\s+)?personajes|elenco\s+nuevo)\b",
@@ -215,6 +233,7 @@ class ChatStoryPlan(BaseModel):
     estado_grupo_es: str = ""
     invitado_quien: str = ""
     gancho_resumen_es: str = ""
+    story_qc: dict[str, Any] = Field(default_factory=dict)
 
 
 def strip_emojis_for_tts(text: str) -> str:
@@ -314,7 +333,7 @@ def detect_chat_story_request(
 ) -> ChatStoryIntent:
     """Detect whether the user asked for a viral WhatsApp-style group chat story."""
     raw = (user_prompt or "").strip()
-    if force_format in ("image", "cine_video", "series_tutorial", "viral_challenge"):
+    if force_format in ("image", "social_photo", "cine_video", "series_tutorial", "viral_challenge"):
         return ChatStoryIntent(enabled=False)
 
     explicit = force_format == "chat_story"
@@ -614,7 +633,10 @@ def _normalize_messages(
                 pause_s = default_pause
             if kind == "photo":
                 cand_pp = str(rm.get("photo_prompt_en") or "").strip()[:240]
-                photo_prompt = cand_pp if len(cand_pp) >= 20 else default_photo_by_genre[genre]
+                base_pp = cand_pp if len(cand_pp) >= 20 else default_photo_by_genre[genre]
+                if "no text" not in base_pp.lower() and "zero text" not in base_pp.lower():
+                    base_pp = f"{base_pp}, strictly no text, no letters, no words on mirrors or screens"
+                photo_prompt = base_pp[:300]
                 photos_used += 1
 
         ts_raw = str(rm.get("timestamp_label") or "").strip()
@@ -1019,17 +1041,21 @@ async def plan_chat_story(
         f"ACT STRUCTURE: This is Act 1 of {num_acts}. Target {msgs_per_act} messages in this act.\n"
         f"{continuity_block}{showrunner_block}{cast_directive}\n"
         "STRICT RULES:\n"
-        "1. Write ONLY natural, clear, properly punctuated Spanish WhatsApp lines (5 to 18 words per bubble — fast back-and-forth!).\n"
+        "1. Write ONLY natural, clear, neutral Latin American Spanish WhatsApp lines (6 to 18 words per bubble — fast back-and-forth!).\n"
+        "   - NEVER use obscure slang or Peninsular slang ('cachondeo', 'tío', 'joder', 'flipar'). Keep Spanish universally clear!\n"
         "   - ALWAYS provide clean Spanish in `spoken_es` with proper punctuation (`¿...?`, commas, periods) and NO ALL-CAPS shouting or `!!!`.\n"
+        "   - START IMMEDIATELY with a CONCRETE event/detail in the first 2 messages (NEVER use vague generic openers like 'No van a creer lo que acaba de pasar'!).\n"
+        "   - STRICT CAUSE-AND-EFFECT LOGIC: every message must directly respond to the previous message and build cleanly toward a real climax and clear ending!\n"
         "2. Frequently let one speaker send 2 consecutive short messages in a row (for realistic stacked WhatsApp bubbles).\n"
         "3. Use expressive emojis sparingly on ~35% of bubbles (😨 😱 😂 😭 💀 👀 😡 🤔 😰).\n"
         f"{photo_rule}\n"
+        "   - Every `photo_prompt_en` MUST describe a dark candid handheld phone shot of the exact scene with STRICTLY NO TEXT, NO LETTERS, and NO WORDS on mirrors, walls, or screens.\n"
         "5. Include 1–2 dramatic `system_event` items when it fits the plot (someone added/removed/left).\n"
         "6. NEVER mention music, video duration, format, resolution, or production commands in any chat line.\n"
         "7. Set exactly ONE main participant with `side: \"right\"` and the other participants with `side: \"left\"`.\n"
         "8. Every character MUST have a detailed English `avatar_prompt_en` (>35 chars) and distinct English `voice_description` (>20 chars).\n"
         f"{voice_hint}{char_hint}\n\n"
-        "Return ONLY valid JSON with exact schema:\n"
+        "Return ONLY valid JSON with exact schema (replace every `<...>` placeholder with REAL story content — NEVER copy placeholder text):\n"
         "{\n"
         '  "story_title_es": "Short catchy title (3-6 words)",\n'
         '  "group_name_es": "Original WhatsApp group name (2-4 words)",\n'
@@ -1040,8 +1066,8 @@ async def plan_chat_story(
         f"{extra_daily_json}"
         f'  "characters": [\n{cast_json_lines}\n  ],\n'
         '  "messages": [\n'
-        f'    {{"kind": "message", "speaker": "{c0_name}", "block_label": "0:00-0:45 Gancho", "text_es": "No van a creer lo que acaba de pasar 😨", "spoken_es": "No van a creer lo que acaba de pasar.", "reaction_emoji": "", "timestamp_label": "20:00", "pause_after_s": 0.30}},\n'
-        f'    {{"kind": "voice_note", "speaker": "{c1_name}", "block_label": "0:00-0:45 Gancho", "text_es": "Oigan, escuchen esto en voz baja.", "spoken_es": "Oigan, escuchen esto en voz baja.", "reaction_emoji": "😱", "timestamp_label": "20:00", "pause_after_s": 0.40}}\n'
+        f'    {{"kind": "message", "speaker": "{c0_name}", "block_label": "0:00-0:45 Gancho", "text_es": "<primer mensaje concreto explicando el suceso real>", "spoken_es": "<mismo mensaje en español limpio>", "reaction_emoji": "", "timestamp_label": "20:00", "pause_after_s": 0.30}},\n'
+        f'    {{"kind": "voice_note", "speaker": "{c1_name}", "block_label": "2:30-5:00 Escalada/Prueba", "text_es": "<nota de voz concreta relacionada al suceso>", "spoken_es": "<nota de voz en español limpio>", "reaction_emoji": "😱", "timestamp_label": "20:02", "pause_after_s": 0.40}}\n'
         "  ]\n"
         "}"
     )
@@ -1175,7 +1201,7 @@ async def plan_chat_story(
     first_spoken = next((m.text_es for m in all_messages if m.kind in ("message", "photo", "voice_note")), story_title)
     hook_quote = str(data1.get("hook_quote_es") or "").strip()[:90] or first_spoken[:90]
 
-    return ChatStoryPlan(
+    plan = ChatStoryPlan(
         story_title_es=story_title,
         series_slug=series_slug,
         part_number=part_num,
@@ -1197,4 +1223,285 @@ async def plan_chat_story(
         estado_grupo_es=str(data1.get("estado_grupo_es") or "").strip()[:220],
         invitado_quien=str(data1.get("invitado_quien") or "").strip()[:60],
         gancho_resumen_es=str(data1.get("gancho_resumen_es") or hook_quote).strip()[:180],
+    )
+
+    # Automatic Narrative QC Gate (only when story is auto-generated; skipped if user gave manual script)
+    if not is_manual_chat_script_prompt(user_prompt):
+        plan = await audit_and_repair_chat_story(
+            plan=plan,
+            llm_client=llm_client,
+            model_id=model_id,
+            user_prompt=clean_prompt,
+            intent=intent,
+            showrunner=showrunner,
+            rotation=rotation,
+            continuity_block=continuity_block,
+        )
+    else:
+        plan = plan.model_copy(
+            update={"story_qc": {"checked": False, "mode": "manual_script", "passed": True, "repaired": False}}
+        )
+    return plan
+
+
+_GENERIC_OPENER_CLICHES = (
+    "no van a creer lo que acaba de pasar",
+    "oigan, escuchen esto en voz baja",
+    "<primer mensaje",
+    "<nota de voz",
+)
+
+
+def evaluate_story_deterministic_issues(
+    plan: ChatStoryPlan,
+    *,
+    intent: ChatStoryIntent,
+    rotation: DailyRotationPlan | None = None,
+) -> list[str]:
+    """Run fast deterministic narrative hygiene checks before calling the LLM repair pass."""
+    issues: list[str] = []
+    spoken_msgs = [m for m in plan.messages if m.kind in ("message", "photo", "voice_note")]
+    min_required = (
+        max(12, min(28, round(intent.target_duration_s / 5.0)))
+        if (rotation is not None or intent.target_duration_s >= 55)
+        else 7
+    )
+    # Only enforce larger count when not running in tiny stubbed tests (check if target>=55s)
+    if len(spoken_msgs) < min_required:
+        issues.append(f"Historia demasiado corta ({len(spoken_msgs)} mensajes hablados; mínimo esperado {min_required}).")
+
+    # Detect copied schema placeholders or generic vague opening with no concrete fact
+    first_two = " ".join(m.text_es.lower() for m in spoken_msgs[:2])
+    if any(cliche in first_two for cliche in _GENERIC_OPENER_CLICHES):
+        issues.append("El inicio usa frases genéricas o copiadas de plantilla sin presentar el suceso concreto.")
+
+    # Detect awkward Peninsular/obscure slang that hurts clarity/TTS
+    full_txt = " ".join(m.text_es.lower() for m in spoken_msgs)
+    for bad_slang in ("cachondeo", "hola, tío", "joder", "ostia"):
+        if bad_slang in full_txt:
+            issues.append(f"Usa modismo poco natural ('{bad_slang}') que rompe claridad y pronunciación.")
+
+    # Detect missing clear resolution/ending (e.g., ultra-short single throwaway closing line)
+    if spoken_msgs and len(spoken_msgs[-1].text_es.split()) <= 3:
+        issues.append("El cierre es demasiado abrupto y no concluye la historia.")
+
+    # Verify daily showrunner protagonist/phenomenon actually appear cleanly in the script
+    if rotation is not None:
+        prot_low = rotation.protagonista_name.lower()
+        if not any(m.speaker.lower() == prot_low for m in spoken_msgs):
+            issues.append(f"El protagonista asignado ({rotation.protagonista_name}) no participa en los diálogos.")
+
+    return issues
+
+
+async def audit_and_repair_chat_story(
+    *,
+    plan: ChatStoryPlan,
+    llm_client: BaseLLMClient,
+    model_id: str,
+    user_prompt: str,
+    intent: ChatStoryIntent,
+    showrunner: ChatSeriesShowrunner | None = None,
+    rotation: DailyRotationPlan | None = None,
+    continuity_block: str = "",
+) -> ChatStoryPlan:
+    """Automatic Story QC Gate: verifies clear beginning, logical middle, clear ending & natural Spanish.
+
+    If deterministic checks or the LLM continuity check find plot holes, abrupt endings, or template lines,
+    performs ONE structured repair pass before any TTS audio or video frames are generated.
+    """
+    det_issues = evaluate_story_deterministic_issues(plan, intent=intent, rotation=rotation)
+    transcript = "\n".join(
+        f"{i + 1}. [{m.kind}] {m.speaker or 'SISTEMA'}: {m.text_es}"
+        for i, m in enumerate(plan.messages[:40])
+    )
+    cast_names = ", ".join(c.name for c in plan.characters)
+    target_msgs = max(14, min(32, round(intent.target_duration_s / 4.2)))
+
+    # Quick audit pass only if deterministic checks didn't already flag obvious failure
+    llm_issues: list[str] = []
+    if not det_issues:
+        audit_sys = (
+            "You are a strict Spanish Story Quality Control editor for WhatsApp Chat Stories.\n"
+            "Inspect the script below and verify:\n"
+            "1. Clear BEGINNING: introduces a concrete, understandable incident in the first 2-3 messages.\n"
+            "2. Logical PROGRESSION: every reply makes cause-and-effect sense with the previous message.\n"
+            "3. Clear ENDING: reaches a real climax and a satisfying ending or intentional suspense payoff (never cuts off randomly).\n"
+            "4. Clear natural Latin American Spanish with zero nonsense or broken sentences.\n"
+            'Return ONLY JSON: {"passed": true|false, "issues": ["short Spanish issue if any"]}'
+        )
+        try:
+            audit_res = await llm_client.chat(
+                model_id=model_id,
+                messages=[
+                    ChatMessageInput(role="system", content=audit_sys),
+                    ChatMessageInput(
+                        role="user",
+                        content=f"Título: {plan.story_title_es}\nPremisa: {user_prompt}\nGuión:\n{transcript}",
+                    ),
+                ],
+                temperature=0.1,
+                max_tokens=300,
+                json_mode=True,
+            )
+            audit_data = _extract_json_object(audit_res.content) or {}
+            if audit_data.get("passed") is False:
+                raw_iss = audit_data.get("issues")
+                if isinstance(raw_iss, list):
+                    llm_issues = [str(x).strip()[:140] for x in raw_iss if str(x).strip()][:4]
+                if not llm_issues:
+                    llm_issues = ["Falta coherencia entre inicio, desarrollo y cierre."]
+        except Exception:  # noqa: BLE001 - safe fallback
+            llm_issues = []
+
+    all_issues = [*det_issues, *llm_issues]
+    if not all_issues:
+        return plan.model_copy(
+            update={
+                "story_qc": {
+                    "checked": True,
+                    "mode": "auto",
+                    "passed": True,
+                    "repaired": False,
+                    "issues_found": [],
+                    "message_count": len(plan.messages),
+                }
+            }
+        )
+
+    # ── Targeted 1-Pass Story Repair (keeps exact characters, improves plot logic + complete arc) ──
+    rot_ctx = ""
+    if showrunner is not None and rotation is not None:
+        rot_ctx = (
+            f"PROTAGONISTA DEL PROBLEMA: {rotation.protagonista_name}\n"
+            f"FENÓMENO EXACTO: {rotation.fenomeno}\n"
+            f"UBICACIÓN EXACTA EN LA CASA: {rotation.ubicacion_casa}\n"
+            "Incluye los 5 bloques con `block_label` (`0:00-0:45 Gancho`, `0:45-2:30 Negación/Comedia`, "
+            "`2:30-5:00 Escalada/Prueba`, `5:00-8:00 Caos/Clímax`, `8:00-10:00 Cierre en alto`), "
+            "al menos 1 `voice_note` y tensión con los padres.\n"
+        )
+    repair_sys = (
+        "You are an expert Spanish WhatsApp Chat Story Showrunner fixing a flawed draft.\n"
+        "REPAIR THESE EXACT DEFECTS:\n- " + "\n- ".join(all_issues) + "\n"
+        f"{continuity_block}{rot_ctx}"
+        f"USE ONLY THESE EXACT CHARACTERS: {cast_names}.\n"
+        f"Write a COMPLETE, 100% logical story with {target_msgs} crisp WhatsApp messages:\n"
+        "- BEGINNING (msgs 1-3): state the concrete, specific strange event clearly right away (zero generic fillers).\n"
+        "- MIDDLE: logical back-and-forth reactions, skepticism, proof (`voice_note` and/or `photo` with `photo_prompt_en` in English strictly WITHOUT any text/letters), escalating tension.\n"
+        "- ENDING (last 3 msgs): real climax + unmistakable, satisfying closing twist or resolution (never cuts off mid-conversation).\n"
+        "- LANGUAGE: clear, natural Latin American Spanish; ALWAYS include clean `spoken_es` (no ALL CAPS, no typos, no weird slang).\n"
+        'Return ONLY JSON: {"story_title_es": "...", "hook_quote_es": "...", "rol_padres_es": "...", "estado_grupo_es": "...", '
+        '"messages": [{"kind": "message"|"voice_note"|"photo"|"system_event", "speaker": "...", "block_label": "...", '
+        '"text_es": "...", "spoken_es": "...", "reaction_emoji": "", "photo_prompt_en": "", "timestamp_label": "20:00", "pause_after_s": 0.30}]}'
+    )
+    try:
+        rep_res = await llm_client.chat(
+            model_id=model_id,
+            messages=[
+                ChatMessageInput(role="system", content=repair_sys),
+                ChatMessageInput(
+                    role="user",
+                    content=f"Premisa: {user_prompt}\nBorrador con fallas:\n{transcript}",
+                ),
+            ],
+            temperature=0.55,
+            max_tokens=2800,
+            json_mode=True,
+        )
+        rep_data = _extract_json_object(rep_res.content)
+        if rep_data and isinstance(rep_data.get("messages"), list) and len(rep_data["messages"]) >= max(6, len(plan.messages)):
+            repaired_msgs = _normalize_messages(
+                rep_data["messages"],
+                plan.characters,
+                start_index=0,
+                start_clock="20:00",
+                allow_photos=intent.wants_photos,
+                max_photos_remaining=2 if intent.wants_photos else 0,
+                genre=intent.genre,
+            )
+            if len(repaired_msgs) >= max(6, len(plan.messages)):
+                new_title = str(rep_data.get("story_title_es") or plan.story_title_es).strip()[:64]
+                new_hook = str(rep_data.get("hook_quote_es") or "").strip()[:90] or repaired_msgs[0].text_es[:90]
+                return plan.model_copy(
+                    update={
+                        "story_title_es": new_title,
+                        "hook_quote_es": new_hook,
+                        "messages": repaired_msgs,
+                        "rol_padres_es": str(rep_data.get("rol_padres_es") or plan.rol_padres_es).strip()[:220],
+                        "estado_grupo_es": str(rep_data.get("estado_grupo_es") or plan.estado_grupo_es).strip()[:220],
+                        "story_qc": {
+                            "checked": True,
+                            "mode": "auto",
+                            "passed": True,
+                            "repaired": True,
+                            "issues_found": all_issues,
+                            "message_count": len(repaired_msgs),
+                        },
+                    }
+                )
+    except Exception:  # noqa: BLE001 - safe fallback to original or structured fallback
+        return plan.model_copy(
+            update={
+                "story_qc": {
+                    "checked": True,
+                    "mode": "auto",
+                    "passed": False,
+                    "repaired": False,
+                    "issues_found": all_issues,
+                    "message_count": len(plan.messages),
+                }
+            }
+        ) if not (showrunner is not None and rotation is not None and len(det_issues) >= 2) else _fallback_chat_story(
+            user_prompt,
+            intent,
+            preferred_cast=plan.characters,
+            showrunner=showrunner,
+            rotation=rotation,
+        ).model_copy(
+            update={
+                "story_qc": {
+                    "checked": True,
+                    "mode": "auto",
+                    "passed": True,
+                    "repaired": True,
+                    "repaired_via": "structured_fallback",
+                    "issues_found": all_issues,
+                }
+            }
+        )
+
+    # If LLM repair failed AND we have a daily rotation with severe defects, prefer coherent deterministic 5-block fallback!
+    if showrunner is not None and rotation is not None and len(det_issues) >= 2:
+        fb = _fallback_chat_story(
+            user_prompt,
+            intent,
+            preferred_cast=plan.characters,
+            showrunner=showrunner,
+            rotation=rotation,
+        )
+        return fb.model_copy(
+            update={
+                "story_qc": {
+                    "checked": True,
+                    "mode": "auto",
+                    "passed": True,
+                    "repaired": True,
+                    "repaired_via": "structured_fallback",
+                    "issues_found": all_issues,
+                    "message_count": len(fb.messages),
+                }
+            }
+        )
+
+    return plan.model_copy(
+        update={
+            "story_qc": {
+                "checked": True,
+                "mode": "auto",
+                "passed": False,
+                "repaired": False,
+                "issues_found": all_issues,
+                "message_count": len(plan.messages),
+            }
+        }
     )

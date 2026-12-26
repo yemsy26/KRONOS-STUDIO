@@ -60,6 +60,10 @@ from backend.core.profiles import (
     snap_video_frames,
 )
 from backend.core.series_pipeline import run_hybrid_series_pipeline
+from backend.core.social_photo_pipeline import (
+    detect_social_photo_request,
+    run_social_photo_pipeline,
+)
 from backend.core.vram_manager import InsufficientMemoryError, VRAMManager
 from backend.db.chat_showrunner import ChatShowrunnerStore
 from backend.db.repository import KronosRepository
@@ -2390,6 +2394,33 @@ class KronosOrchestrator:
             is_continuation = True
 
         is_video = modality == "video"
+        if (
+            not input_is_video
+            and mask_asset_id is None
+            and not self.settings.kronos_kaggle
+            and (creative_format == "social_photo" or (auto_route and creative_format == "auto"))
+        ):
+            social_intent = detect_social_photo_request(
+                user_prompt,
+                force_format=creative_format,
+                has_mask=False,
+                input_is_video=False,
+            )
+            if social_intent.enabled:
+                return await run_social_photo_pipeline(
+                    self,
+                    chat=chat,
+                    user_prompt=user_prompt,
+                    social_intent=social_intent,
+                    provider=provider,
+                    model_id=model_id,
+                    brain_failover_chain=brain_failover_chain,
+                    input_asset=input_asset,
+                    input_image_path=input_image_path,
+                    quality_preset=quality_preset,
+                    progress_callback=progress_callback,
+                )
+
         if (
             not input_is_video
             and mask_asset_id is None

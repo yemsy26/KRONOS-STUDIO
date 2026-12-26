@@ -47,6 +47,7 @@ function readStoredCreativeFormat(): CreativeFormatId {
     if (
       val === "auto" ||
       val === "image" ||
+      val === "social_photo" ||
       val === "cine_video" ||
       val === "series_tutorial" ||
       val === "chat_story" ||
@@ -667,7 +668,7 @@ export function App() {
           effectiveFormat === "series_tutorial" ||
           effectiveFormat === "cine_video"
             ? "video"
-            : effectiveFormat === "image"
+            : effectiveFormat === "image" || effectiveFormat === "social_photo"
               ? "image"
               : effectiveModality,
         image_engine: imageEngine,

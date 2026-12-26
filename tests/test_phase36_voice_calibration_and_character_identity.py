@@ -64,7 +64,7 @@ def _write_test_wav(path: Path, duration_s: float = 5.5, freq: float = 340.0) ->
 def test_spanish_f5_phonetic_hygiene_and_calibration_sentence() -> None:
     assert "quiero" in VOICE_CALIBRATION_SENTENCE_ES.lower()
     assert "golpe" in VOICE_CALIBRATION_SENTENCE_ES.lower()
-    assert len(VOICE_CALIBRATION_SENTENCE_ES.split()) >= 22
+    assert 14 <= len(VOICE_CALIBRATION_SENTENCE_ES.split()) <= 20
 
     # Calms ALL CAPS shouting & strips '!!!' clipping triggers
     c1 = sanitize_spanish_dialogue_for_f5("CORRE YA!!! NO QUIERE ABRIR LA PUERTA!!!")

@@ -119,7 +119,7 @@ def detect_viral_challenge_request(
 ) -> ChallengeIntent:
     """Detect whether the user asked for a `Reto Viral Pro` video (Facebook Reels/TikTok/YouTube)."""
     raw = (user_prompt or "").strip()
-    if force_format in ("image", "cine_video", "series_tutorial", "chat_story"):
+    if force_format in ("image", "social_photo", "cine_video", "series_tutorial", "chat_story"):
         return ChallengeIntent(enabled=False)
 
     explicit = force_format == "viral_challenge"
