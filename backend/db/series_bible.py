@@ -91,6 +91,7 @@ class SeriesEntity(BaseModel):
     presenter_loop_path: str = ""
     voice_speaker_id: str = ""
     voice_description: str = ""
+    personality_es: str = ""
     gender: Literal["female", "male", "neutral"] = "neutral"
     chat_id: str | None = None
     created_at: str = ""
@@ -176,6 +177,7 @@ class SeriesBibleStore:
             presenter_loop_path=str(row["presenter_loop_path"] or ""),
             voice_speaker_id=str(row["voice_speaker_id"] or ""),
             voice_description=str(row["voice_description"] or ""),
+            personality_es=str(dict(row).get("personality_es") or ""),
             gender=gender,
             chat_id=row["chat_id"],
             created_at=str(row["created_at"] or ""),
@@ -222,6 +224,7 @@ class SeriesBibleStore:
         source_loop_path: Path | None = None,
         voice_speaker_id: str = "",
         voice_description: str = "",
+        personality_es: str = "",
         gender: Literal["female", "male", "neutral"] = "neutral",
         chat_id: str | None = None,
     ) -> SeriesEntity:
@@ -256,6 +259,11 @@ class SeriesBibleStore:
             or (f"presenter_{slug}" if kind == "character" else "")
         )
         final_voice_desc = (voice_description or (existing.voice_description if existing else "")).strip()
+        final_personality = (
+            personality_es.strip()
+            if personality_es is not None and personality_es.strip()
+            else (existing.personality_es if existing else "")
+        )
         final_gender = gender if gender != "neutral" else (existing.gender if existing else "neutral")
 
         with self.db.transaction() as conn:
@@ -265,7 +273,7 @@ class SeriesBibleStore:
                     UPDATE series_entities
                     SET name = ?, kind = ?, visual_prompt_en = ?, reference_image_path = ?,
                         presenter_loop_path = ?, voice_speaker_id = ?, voice_description = ?,
-                        gender = ?, chat_id = COALESCE(?, chat_id), updated_at = ?
+                        personality_es = ?, gender = ?, chat_id = COALESCE(?, chat_id), updated_at = ?
                     WHERE slug = ?;
                     """,
                     (
@@ -276,6 +284,7 @@ class SeriesBibleStore:
                         rel_loop,
                         final_voice_id,
                         final_voice_desc,
+                        final_personality,
                         final_gender,
                         chat_id,
                         now,
@@ -288,8 +297,8 @@ class SeriesBibleStore:
                     INSERT INTO series_entities (
                         id, name, slug, kind, visual_prompt_en, reference_image_path,
                         presenter_loop_path, voice_speaker_id, voice_description,
-                        gender, chat_id, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        personality_es, gender, chat_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         uuid.uuid4().hex,
@@ -301,6 +310,7 @@ class SeriesBibleStore:
                         rel_loop,
                         final_voice_id,
                         final_voice_desc,
+                        final_personality,
                         final_gender,
                         chat_id,
                         now,
@@ -310,6 +320,71 @@ class SeriesBibleStore:
         updated = self.get_by_slug(slug)
         assert updated is not None
         return updated
+
+    def update_entity_profile(
+        self,
+        slug: str,
+        *,
+        personality_es: str | None = None,
+        visual_prompt_en: str | None = None,
+        gender: Literal["female", "male", "neutral"] | None = None,
+        voice_slug: str | None = None,
+        update_voice: bool = False,
+        source_image_path: Path | None = None,
+    ) -> SeriesEntity | None:
+        """Edit an existing character's personality/role, gender, avatar photo, or linked voice."""
+        existing = self.get_by_slug(slug)
+        if existing is None:
+            return None
+        self.ensure_dirs()
+        rel_img = existing.reference_image_path
+        if source_image_path is not None and source_image_path.exists():
+            ext = source_image_path.suffix.lower() if source_image_path.suffix else ".png"
+            dest_img = self.assets_dir / f"{existing.slug}_ref{ext}"
+            if source_image_path.resolve() != dest_img.resolve():
+                shutil.copy2(source_image_path, dest_img)
+            rel_img = f"series_bible/{dest_img.name}"
+
+        next_personality = (
+            re.sub(r"\s+", " ", personality_es.strip())[:240]
+            if personality_es is not None
+            else existing.personality_es
+        )
+        next_prompt = (
+            visual_prompt_en.strip()[:300]
+            if visual_prompt_en is not None
+            else existing.visual_prompt_en
+        )
+        next_gender = gender if gender is not None else existing.gender
+        next_voice_id = existing.voice_speaker_id
+        if update_voice:
+            if voice_slug and voice_slug.strip():
+                voice = self.get_voice_by_slug(voice_slug)
+                if voice is None:
+                    raise ValueError(f"Voz '{voice_slug}' no encontrada en la Biblia de Serie.")
+                next_voice_id = f"voice:{voice.slug}"
+            else:
+                next_voice_id = f"chat_{existing.slug}"
+
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE series_entities
+                SET personality_es = ?, visual_prompt_en = ?, gender = ?,
+                    voice_speaker_id = ?, reference_image_path = ?, updated_at = ?
+                WHERE slug = ?;
+                """,
+                (
+                    next_personality,
+                    next_prompt,
+                    next_gender,
+                    next_voice_id,
+                    rel_img,
+                    utc_now_iso(),
+                    existing.slug,
+                ),
+            )
+        return self.get_by_slug(existing.slug)
 
     def delete_entity(self, slug: str) -> bool:
         existing = self.get_by_slug(slug)
@@ -852,6 +927,7 @@ class SeriesBibleStore:
                         source_loop_path=extracted_map.get(loop_rel),
                         voice_speaker_id=str(row.get("voice_speaker_id") or ""),
                         voice_description=str(row.get("voice_description") or ""),
+                        personality_es=str(row.get("personality_es") or ""),
                         gender=g,
                     )
                     imp_entities += 1

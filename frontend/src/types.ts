@@ -341,6 +341,7 @@ export interface SeriesEntityRecord {
   presenter_loop_path: string;
   voice_speaker_id: string;
   voice_description: string;
+  personality_es: string;
   gender: "female" | "male" | "neutral";
   chat_id: string | null;
   created_at: string;

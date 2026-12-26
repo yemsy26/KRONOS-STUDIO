@@ -27,6 +27,14 @@ class AssignEntityVoiceRequest(BaseModel):
     voice_slug: str | None = None
 
 
+class UpdateEntityProfileRequest(BaseModel):
+    personality_es: str | None = Field(default=None, max_length=240)
+    visual_prompt_en: str | None = Field(default=None, max_length=300)
+    gender: Literal["female", "male", "neutral"] | None = None
+    voice_slug: str | None = None
+    update_voice: bool = False
+
+
 class DesignVoiceRequest(BaseModel):
     name: str = Field(min_length=2, max_length=48)
     voice_description: str = Field(min_length=4, max_length=320)
@@ -94,6 +102,107 @@ async def assign_series_entity_voice(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="Personaje no encontrado en la Biblia de Serie.")
+    return {"entity": _serialize_entity(container, updated)}
+
+
+@router.post("/entities")
+async def create_series_entity(
+    container: ContainerDep,
+    name: Annotated[str, Form()],
+    personality_es: Annotated[str, Form()] = "",
+    visual_prompt_en: Annotated[str, Form()] = "",
+    gender: Annotated[Literal["female", "male", "neutral"], Form()] = "neutral",
+    voice_slug: Annotated[str, Form()] = "",
+    kind: Annotated[EntityKind, Form()] = "character",
+    avatar: Annotated[UploadFile | None, File()] = None,
+) -> dict[str, Any]:
+    """Create or customize a recurring channel character with fixed name, personality, voice, and optional avatar."""
+    clean_name = name.strip()
+    if len(clean_name) < 2:
+        raise HTTPException(status_code=422, detail="Escribe un nombre válido (mín. 2 caracteres).")
+
+    voice_speaker_id = ""
+    if voice_slug.strip():
+        voice = container.series_bible.get_voice_by_slug(voice_slug.strip())
+        if voice is None:
+            raise HTTPException(status_code=404, detail=f"Voz '{voice_slug}' no encontrada.")
+        voice_speaker_id = f"voice:{voice.slug}"
+    elif kind == "character":
+        voice_speaker_id = f"chat_{clean_name.lower().replace(' ', '_')[:32]}"
+
+    container.settings.ensure_data_dirs()
+    container.settings.temp_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=str(container.settings.temp_dir)) as td:
+        src_img: Path | None = None
+        if avatar is not None:
+            raw = await avatar.read()
+            if raw and len(raw) > 128:
+                if len(raw) > 15 * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="La imagen de perfil supera 15 MB.")
+                ext = Path(avatar.filename or "avatar.png").suffix.lower() or ".png"
+                if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+                    ext = ".png"
+                src_img = Path(td) / f"avatar{ext}"
+                src_img.write_bytes(raw)
+        created = container.series_bible.upsert_entity(
+            name=clean_name,
+            kind=kind,
+            visual_prompt_en=visual_prompt_en.strip(),
+            source_image_path=src_img,
+            voice_speaker_id=voice_speaker_id,
+            personality_es=personality_es.strip(),
+            gender=gender,
+        )
+    return {"entity": _serialize_entity(container, created)}
+
+
+@router.patch("/entities/{slug}")
+async def update_series_entity_profile(
+    slug: str,
+    payload: UpdateEntityProfileRequest,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    """Update a character's personality/role, visual description, gender, or linked voice."""
+    try:
+        updated = container.series_bible.update_entity_profile(
+            slug,
+            personality_es=payload.personality_es,
+            visual_prompt_en=payload.visual_prompt_en,
+            gender=payload.gender,
+            voice_slug=payload.voice_slug,
+            update_voice=payload.update_voice,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Personaje no encontrado en la Biblia de Serie.")
+    return {"entity": _serialize_entity(container, updated)}
+
+
+@router.post("/entities/{slug}/image")
+async def upload_series_entity_avatar(
+    slug: str,
+    container: ContainerDep,
+    file: Annotated[UploadFile, File()],
+) -> dict[str, Any]:
+    """Upload or replace a character's profile photo inside the Series Bible."""
+    if container.series_bible.get_by_slug(slug) is None:
+        raise HTTPException(status_code=404, detail="Personaje no encontrado en la Biblia de Serie.")
+    raw = await file.read()
+    if not raw or len(raw) < 128:
+        raise HTTPException(status_code=422, detail="Imagen vacía.")
+    if len(raw) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="La imagen supera 15 MB.")
+    container.settings.ensure_data_dirs()
+    container.settings.temp_dir.mkdir(parents=True, exist_ok=True)
+    ext = Path(file.filename or "avatar.png").suffix.lower() or ".png"
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        ext = ".png"
+    with tempfile.TemporaryDirectory(dir=str(container.settings.temp_dir)) as td:
+        p = Path(td) / f"avatar{ext}"
+        p.write_bytes(raw)
+        updated = container.series_bible.update_entity_profile(slug, source_image_path=p)
+    assert updated is not None
     return {"entity": _serialize_entity(container, updated)}
 
 

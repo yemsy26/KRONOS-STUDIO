@@ -481,9 +481,11 @@ async def test_chat_story_end_to_end_reuses_bible_voices_avatars_and_multi_act(t
     # Caja's avatar was reused from Biblia -> only Mike & Flora needed new avatars (2 calls, not 3)
     assert len(media.calls) == 2
     # Mike's exact Biblia voice WAV was passed to TTS with fast_batch_mode=True
+    # (first TTS call pre-calibrates uncalibrated speakers Caja & Flora; dialogue call receives Mike + calibrated refs)
     assert tts.fast_modes and all(tts.fast_modes)
-    assert tts.received_refs[0]["chat_mike"]["ref_text"] == v_mike.ref_text
-    assert Path(tts.received_refs[0]["chat_mike"]["ref_wav"]).name == f"{v_mike.slug}.wav"
+    dial_refs = next(r for r in tts.received_refs if "chat_mike" in r)
+    assert dial_refs["chat_mike"]["ref_text"] == v_mike.ref_text
+    assert Path(dial_refs["chat_mike"]["ref_wav"]).name == f"{v_mike.slug}.wav"
     # New character voices (Caja, Flora) were automatically persisted into Biblia -> Voces for Episode 2+!
     saved_voice_slugs = {v.slug for v in orch.series_bible.list_voices()}
     assert {"mike", "caja", "flora"}.issubset(saved_voice_slugs)

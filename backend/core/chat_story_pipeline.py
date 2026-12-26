@@ -34,7 +34,11 @@ from backend.audio_engine import (
     mix_audio_into_video,
 )
 from backend.audio_engine.sfx_engine import build_chat_story_sfx_track_wav
-from backend.audio_engine.voice_studio import prepare_voice_sample_wav
+from backend.audio_engine.voice_studio import (
+    VOICE_CALIBRATION_SENTENCE_ES,
+    prepare_voice_sample_wav,
+    sanitize_spanish_dialogue_for_f5,
+)
 from backend.core.series_pipeline import normalize_spanish_text_for_tts
 from backend.image_engine import (
     MediaGenerationCancelledError,
@@ -52,6 +56,7 @@ from backend.llm.chat_story_director import (
     WHATSAPP_NAME_PALETTE,
     ChatCharacterSpec,
     ChatStoryIntent,
+    default_voice_description,
     plan_chat_story,
 )
 
@@ -218,6 +223,11 @@ async def run_chat_story_pipeline(
                     if ent.voice_speaker_id.startswith("voice:")
                     else None
                 )
+                safe_vdesc = (
+                    ent.voice_description.strip()
+                    if len(ent.voice_description.strip()) >= 12
+                    else default_voice_description(ent.gender, idx_r)
+                )
                 recurring_cast.append(
                     ChatCharacterSpec(
                         name=ent.name,
@@ -225,8 +235,9 @@ async def run_chat_story_pipeline(
                         side="right" if idx_r == len(recurring_chat_entities) - 1 and len(recurring_chat_entities) >= 2 else "left",
                         name_color_hex=WHATSAPP_NAME_PALETTE[idx_r % len(WHATSAPP_NAME_PALETTE)],
                         gender=ent.gender,
+                        personality_es=ent.personality_es,
                         avatar_prompt_en=ent.visual_prompt_en,
-                        voice_description=ent.voice_description,
+                        voice_description=safe_vdesc,
                         linked_voice_slug=linked_slug,
                     )
                 )
@@ -303,14 +314,21 @@ async def run_chat_story_pipeline(
             reused_voices: dict[str, str] = {}
             saved_voice_slug_by_char: dict[str, str] = {}
 
-            for char in plan.characters:
+            for idx_c, char in enumerate(plan.characters):
                 sid = f"chat_{char.slug}"
+                safe_vdesc = (
+                    char.voice_description.strip()
+                    if len(char.voice_description.strip()) >= 12
+                    else default_voice_description(char.gender, idx_c)
+                )
+                if safe_vdesc != char.voice_description:
+                    char = char.model_copy(update={"voice_description": safe_vdesc})
                 speaker_ids[char.name] = sid
                 char_by_sid[sid] = char
                 cast_specs.append(
                     VoiceCharacter(
                         speaker_id=sid,
-                        voice_description=char.voice_description,
+                        voice_description=safe_vdesc,
                         language="Spanish",
                     )
                 )
@@ -326,7 +344,17 @@ async def run_chat_story_pipeline(
 
                 if chosen_v is not None:
                     wav_p = orch.series_bible.resolve_path(chosen_v.wav_path)
-                    if wav_p is not None and wav_p.exists():
+                    # Auto-upgrade old uncalibrated too-short auto-designed clips (<4.0s) that caused F5-TTS slurring,
+                    # while ALWAYS preserving user-recorded, user-uploaded, and already-calibrated voices intact!
+                    already_calibrated = (
+                        chosen_v.ref_text.strip() == VOICE_CALIBRATION_SENTENCE_ES.strip()
+                    )
+                    needs_recal = (
+                        chosen_v.source_kind == "designed"
+                        and not already_calibrated
+                        and chosen_v.duration_s < 4.0
+                    )
+                    if wav_p is not None and wav_p.exists() and not needs_recal:
                         voice_refs[sid] = {
                             "ref_wav": str(wav_p.resolve()),
                             "ref_text": chosen_v.ref_text,
@@ -350,14 +378,16 @@ async def run_chat_story_pipeline(
                     voice_refs[sid] = bank_refs[sid]
                     reused_voices[char.name] = f"cast:{char.name}"
 
-            # Build spoken dialogue lines for `message` and `photo` bubbles (caption read aloud)
+            # Build spoken dialogue lines for `message` and `photo` bubbles (clean Spanish phonetic hygiene)
             spoken_indices: list[int] = []
             spoken_specs: list[DialogueLine] = []
             for idx_m, msg in enumerate(plan.messages):
                 if msg.kind not in ("message", "photo"):
                     continue
                 sid = speaker_ids.get(msg.speaker) or next(iter(speaker_ids.values()))
-                clean_txt = normalize_spanish_text_for_tts(msg.spoken_es or msg.text_es)
+                clean_txt = sanitize_spanish_dialogue_for_f5(
+                    normalize_spanish_text_for_tts(msg.spoken_es or msg.text_es)
+                )
                 if not clean_txt:
                     continue
                 spoken_indices.append(idx_m)
@@ -373,6 +403,91 @@ async def run_chat_story_pipeline(
             tts_dir = work_dir / "tts"
             tts_dir.mkdir(parents=True, exist_ok=True)
             synth_by_msg_idx: dict[int, SynthesizedLine] = {}
+
+            # Pre-calibrate any brand-new character with ONE clean ~6.5s neutral studio sentence via Qwen3-TTS
+            # and save directly to `Biblia -> Voces`, so F5-TTS NEVER clones from a 1.8s shouted chat fragment!
+            uncalibrated_chars = [
+                c for c in plan.characters if speaker_ids.get(c.name) not in voice_refs
+            ]
+            if uncalibrated_chars and orch.tts_client.detect_capabilities().get("available"):
+                cal_dir = tts_dir / "calibration"
+                cal_dir.mkdir(parents=True, exist_ok=True)
+                cal_cast = [
+                    VoiceCharacter(
+                        speaker_id=speaker_ids[c.name],
+                        voice_description=(
+                            f"{char_by_sid[speaker_ids[c.name]].voice_description} Speak calmly at moderate studio volume, "
+                            "clear neutral Spanish diction, steady natural pace, no shouting."
+                        ),
+                        language="Spanish",
+                    )
+                    for c in uncalibrated_chars
+                ]
+                cal_lines = [
+                    DialogueLine(
+                        speaker_id=speaker_ids[c.name],
+                        text=VOICE_CALIBRATION_SENTENCE_ES,
+                        start_s=float(ci * 7.0),
+                        on_camera=False,
+                    )
+                    for ci, c in enumerate(uncalibrated_chars)
+                ]
+                try:
+                    try:
+                        cal_out = await orch.tts_client.synthesize_script(
+                            script=AudioScript(
+                                foley_prompt="",
+                                cast=cal_cast,
+                                dialogue_lines=cal_lines,
+                                music_prompt="",
+                            ),
+                            output_dir=cal_dir,
+                            voice_references={},
+                            fast_batch_mode=True,
+                        )
+                    except TypeError:
+                        cal_out = await orch.tts_client.synthesize_script(
+                            script=AudioScript(
+                                foley_prompt="",
+                                cast=cal_cast,
+                                dialogue_lines=cal_lines,
+                                music_prompt="",
+                            ),
+                            output_dir=cal_dir,
+                            voice_references={},
+                        )
+                    for cal_ln in cal_out:
+                        c_spec = char_by_sid.get(cal_ln.speaker_id)
+                        if c_spec is None or not cal_ln.wav_path.exists() or cal_ln.duration_s < 1.0:
+                            continue
+                        try:
+                            clean_ref = tts_dir / f"biblia_cal_{c_spec.slug}.wav"
+                            prep = await asyncio.to_thread(
+                                prepare_voice_sample_wav,
+                                input_audio_path=cal_ln.wav_path,
+                                output_wav_path=clean_ref,
+                            )
+                            saved_v = orch.series_bible.upsert_voice(
+                                name=c_spec.name,
+                                source_kind="designed",
+                                source_wav_path=clean_ref,
+                                ref_text=VOICE_CALIBRATION_SENTENCE_ES,
+                                voice_description=c_spec.voice_description,
+                                gender=c_spec.gender,
+                                duration_s=float(prep["duration_s"]),
+                                sample_rate=int(prep["sample_rate"]),
+                            )
+                            saved_p = orch.series_bible.resolve_path(saved_v.wav_path)
+                            if saved_p is not None and saved_p.exists():
+                                voice_refs[cal_ln.speaker_id] = {
+                                    "ref_wav": str(saved_p.resolve()),
+                                    "ref_text": saved_v.ref_text,
+                                }
+                                saved_voice_slug_by_char[c_spec.slug] = saved_v.slug
+                        except Exception as exc:  # noqa: BLE001 - safe fallback
+                            logger.debug("Calibration voice persist failed for '%s': %s", c_spec.name, exc)
+                except RuntimeError as exc:
+                    logger.debug("Pre-calibration batch skipped safely: %s", exc)
 
             if spoken_specs and orch.tts_client.detect_capabilities().get("available"):
                 # Large 45-line batches with `fast_batch_mode=True` keep F5-TTS loaded ONCE per ~3 min
@@ -633,6 +748,7 @@ async def run_chat_story_pipeline(
                                                 else f"chat_{char.slug}"
                                             ),
                                             voice_description=char.voice_description,
+                                            personality_es=char.personality_es,
                                             gender=char.gender,
                                             chat_id=chat_id,
                                         )

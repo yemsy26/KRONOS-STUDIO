@@ -226,20 +226,35 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
                 ref_wav, ref_txt = ref
                 try:
                     repair = bool(job.get("repair"))
-                    duration = spanish_duration(text, sf.info(str(ref_wav)).duration, repair)
+                    fast_batch = bool(job.get("fast_batch_mode"))
+                    ref_dur = float(sf.info(str(ref_wav)).duration)
+                    duration = spanish_duration(text, ref_dur, repair)
+                    if fast_batch and duration is None:
+                        # Guard short Spanish chat phrases (<8 words) or short refs (<4.5s) from rushed slurring
+                        toks = [w for w in text.split() if any(ch.isalpha() for ch in w)]
+                        letters = sum(sum(1 for ch in w if ch.isalpha()) for w in toks)
+                        if len(toks) <= 7 or ref_dur < 4.5:
+                            duration = round(ref_dur + max(1.35, len(toks) / 2.70, letters / 13.5), 3)
                     wav, sr, _spec = f5_model.infer(
                         ref_file=str(ref_wav),
                         ref_text=ref_txt,
                         gen_text=text,
                         file_wave=str(out_wav),
-                        nfe_step=32,
-                        cfg_strength=2.0,
+                        nfe_step=36 if fast_batch else 32,
+                        cfg_strength=1.85 if fast_batch else 2.0,
                         seed=_speaker_seed(f"{sid}_{item.get('repair_seed', item['index'])}" + ("_repair" if repair else "")),
                         fix_duration=duration,
                     )
                     wav = _trim_edge_silence(wav, int(sr))
-                    sf.write(str(out_wav), wav, int(sr))
-                    dur_s = round(len(wav) / float(sr), 3)
+                    # Soft peak-ceiling prevents clipping distortion on emphatic words
+                    import numpy as np
+
+                    arr_w = np.asarray(wav, dtype=np.float32)
+                    peak_w = float(np.max(np.abs(arr_w))) if arr_w.size else 0.0
+                    if peak_w > 0.88:
+                        arr_w = arr_w * (0.88 / peak_w)
+                    sf.write(str(out_wav), arr_w, int(sr))
+                    dur_s = round(len(arr_w) / float(sr), 3)
                     idx = int(item["index"])
                     results_by_idx[idx] = {
                         "index": idx,

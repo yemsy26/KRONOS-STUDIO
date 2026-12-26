@@ -31,6 +31,7 @@ from backend.audio_engine import (
     mix_audio_into_video,
 )
 from backend.audio_engine.sfx_engine import build_challenge_sfx_track_wav
+from backend.audio_engine.voice_studio import sanitize_spanish_dialogue_for_f5
 from backend.core.series_pipeline import normalize_spanish_text_for_tts
 from backend.image_engine import (
     MediaGenerationCancelledError,
@@ -269,7 +270,7 @@ async def run_viral_challenge_pipeline(
                 dialogue_specs.append(
                     DialogueLine(
                         speaker_id=speaker_id,
-                        text=normalize_spanish_text_for_tts(setup_txt),
+                        text=sanitize_spanish_dialogue_for_f5(normalize_spanish_text_for_tts(setup_txt)),
                         start_s=float(len(dialogue_specs) * 4.0),
                         on_camera=False,
                     )
@@ -278,7 +279,7 @@ async def run_viral_challenge_pipeline(
                 dialogue_specs.append(
                     DialogueLine(
                         speaker_id=speaker_id,
-                        text=normalize_spanish_text_for_tts(rev_txt),
+                        text=sanitize_spanish_dialogue_for_f5(normalize_spanish_text_for_tts(rev_txt)),
                         start_s=float(len(dialogue_specs) * 4.0),
                         on_camera=False,
                     )

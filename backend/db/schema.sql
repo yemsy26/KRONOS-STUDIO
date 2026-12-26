@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS series_entities (
     presenter_loop_path TEXT NOT NULL DEFAULT '',
     voice_speaker_id TEXT NOT NULL DEFAULT '',
     voice_description TEXT NOT NULL DEFAULT '',
+    personality_es TEXT NOT NULL DEFAULT '',
     gender TEXT NOT NULL DEFAULT 'neutral',
     chat_id TEXT,
     created_at TEXT NOT NULL,

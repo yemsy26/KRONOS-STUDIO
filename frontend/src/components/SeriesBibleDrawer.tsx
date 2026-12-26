@@ -1,10 +1,13 @@
 import {
   BookOpen,
+  Check,
   Download,
   Film,
   Image as ImageIcon,
   Loader2,
   Mic,
+  Pencil,
+  Plus,
   RotateCcw,
   Sparkles,
   Square,
@@ -60,6 +63,17 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
   const [voiceDesignDesc, setVoiceDesignDesc] = useState("");
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [submittingVoice, setSubmittingVoice] = useState(false);
+
+  // Character Creator & inline Personality editor state
+  const [showNewCharForm, setShowNewCharForm] = useState(false);
+  const [newCharName, setNewCharName] = useState("");
+  const [newCharGender, setNewCharGender] = useState<GenderOption>("neutral");
+  const [newCharPersonality, setNewCharPersonality] = useState("");
+  const [newCharVoiceSlug, setNewCharVoiceSlug] = useState("");
+  const [newCharAvatar, setNewCharAvatar] = useState<File | null>(null);
+  const [editingSlug, setEditingSlug] = useState<string | null>(null);
+  const [editPersonality, setEditPersonality] = useState("");
+  const [avatarBust, setAvatarBust] = useState<Record<string, number>>({});
 
   // Microphone recorder state
   const [recording, setRecording] = useState(false);
@@ -355,6 +369,81 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
     }
   };
 
+  const handleCreateCharacter = async () => {
+    const clean = newCharName.trim();
+    if (clean.length < 2) {
+      setNotice({ kind: "err", text: "Escribe un nombre para tu personaje (mín. 2 caracteres)." });
+      return;
+    }
+    setBusyKey("char:create");
+    setNotice(null);
+    try {
+      const created = await api.createSeriesEntity({
+        name: clean,
+        personality_es: newCharPersonality.trim(),
+        gender: newCharGender,
+        voice_slug: newCharVoiceSlug,
+        avatar: newCharAvatar,
+      });
+      setEntities((prev) => [created, ...prev.filter((e) => e.slug !== created.slug)]);
+      setAvatarBust((prev) => ({ ...prev, [created.slug]: Date.now() }));
+      setNewCharName("");
+      setNewCharPersonality("");
+      setNewCharVoiceSlug("");
+      setNewCharAvatar(null);
+      setShowNewCharForm(false);
+      setNotice({
+        kind: "ok",
+        text: `Personaje '${created.name}' guardado. Se usará con esta identidad en tus próximos videos.`,
+      });
+    } catch (err) {
+      setNotice({
+        kind: "err",
+        text: err instanceof Error ? err.message : "No se pudo crear el personaje.",
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSavePersonality = async (slug: string) => {
+    setBusyKey(`edit:${slug}`);
+    setNotice(null);
+    try {
+      const updated = await api.updateSeriesEntity(slug, {
+        personality_es: editPersonality.trim(),
+      });
+      setEntities((prev) => prev.map((e) => (e.slug === slug ? updated : e)));
+      setEditingSlug(null);
+      setNotice({ kind: "ok", text: `Identidad de '${updated.name}' actualizada.` });
+    } catch (err) {
+      setNotice({
+        kind: "err",
+        text: err instanceof Error ? err.message : "No se pudo actualizar la personalidad.",
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSwapEntityAvatar = async (slug: string, file: File) => {
+    setBusyKey(`avatar:${slug}`);
+    setNotice(null);
+    try {
+      const updated = await api.uploadSeriesEntityAvatar(slug, file);
+      setEntities((prev) => prev.map((e) => (e.slug === slug ? updated : e)));
+      setAvatarBust((prev) => ({ ...prev, [slug]: Date.now() }));
+      setNotice({ kind: "ok", text: `Foto de perfil de '${updated.name}' actualizada.` });
+    } catch (err) {
+      setNotice({
+        kind: "err",
+        text: err instanceof Error ? err.message : "No se pudo actualizar la foto.",
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleDeleteEntity = async (slug: string) => {
     setBusyKey(`ent:${slug}`);
     try {
@@ -524,34 +613,138 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
               Cargando Biblia de Serie...
             </div>
           ) : tab === "entities" ? (
-            entities.length === 0 ? (
-              <div className="rounded-xl border border-slate-800/80 bg-[#090b10] p-5 text-center text-xs text-slate-400">
-                <p className="font-medium text-slate-300">Sin personajes ni escenarios guardados</p>
-                <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
-                  Se guardan solos al crear un tutorial con presentador o escribiendo
-                  <span className="text-amber-300"> &ldquo;Guarda este personaje como Nombre&rdquo;</span>.
-                </p>
+            <div className="space-y-3">
+              {/* Collapsible Creator Form so user can define their own fixed cast */}
+              <div className="rounded-xl border border-slate-800/90 bg-[#10141d] p-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowNewCharForm((v) => !v)}
+                  className="flex w-full items-center justify-between px-1 py-0.5 text-xs font-medium text-amber-200 transition hover:text-amber-100"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Plus className="h-3.5 w-3.5" />
+                    Crear personaje propio (con rol y voz fija)
+                  </span>
+                  <span className="text-[10px] text-slate-400">{showNewCharForm ? "Cerrar" : "Abrir"}</span>
+                </button>
+
+                {showNewCharForm && (
+                  <div className="mt-2.5 space-y-2 border-t border-slate-800/80 pt-2.5">
+                    <div className="grid grid-cols-3 gap-2">
+                      <input
+                        type="text"
+                        value={newCharName}
+                        onChange={(e) => setNewCharName(e.target.value)}
+                        placeholder="Nombre (ej. Mateo)"
+                        maxLength={40}
+                        className="col-span-2 rounded-lg border border-slate-700/80 bg-[#090b10] px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-amber-500/60"
+                      />
+                      <select
+                        value={newCharGender}
+                        onChange={(e) => setNewCharGender(e.target.value as GenderOption)}
+                        className="rounded-lg border border-slate-700/80 bg-[#090b10] px-2 py-1.5 text-xs text-slate-200 outline-none focus:border-amber-500/60"
+                      >
+                        <option value="neutral">Neutral</option>
+                        <option value="male">Masculino</option>
+                        <option value="female">Femenino</option>
+                      </select>
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={newCharPersonality}
+                      onChange={(e) => setNewCharPersonality(e.target.value)}
+                      placeholder="Personalidad / rol fijo (ej. El bromista escéptico del grupo que nunca cree nada hasta ver pruebas)"
+                      maxLength={240}
+                      className="w-full resize-none rounded-lg border border-slate-700/80 bg-[#090b10] px-2.5 py-1.5 text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-amber-500/60"
+                    />
+                    <div className="grid grid-cols-2 gap-2">
+                      <select
+                        value={newCharVoiceSlug}
+                        onChange={(e) => setNewCharVoiceSlug(e.target.value)}
+                        className="rounded-lg border border-slate-700/80 bg-[#090b10] px-2 py-1.5 text-[11px] text-slate-200 outline-none focus:border-emerald-500/60"
+                      >
+                        <option value="">Voz automática (6.5s IA)</option>
+                        {voices.map((v) => (
+                          <option key={v.slug} value={v.slug}>
+                            Voz: {v.name}
+                          </option>
+                        ))}
+                      </select>
+                      <label className="flex cursor-pointer items-center justify-center gap-1 rounded-lg border border-dashed border-slate-700 bg-[#090b10] px-2 py-1.5 text-[11px] text-slate-300 transition hover:border-amber-500/50">
+                        <Upload className="h-3 w-3 shrink-0 text-amber-400" />
+                        <span className="truncate">{newCharAvatar ? newCharAvatar.name : "Foto (opcional)"}</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          className="hidden"
+                          onChange={(e) => setNewCharAvatar(e.target.files?.[0] ?? null)}
+                        />
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busyKey === "char:create"}
+                      onClick={() => void handleCreateCharacter()}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-100 ring-1 ring-amber-500/40 transition hover:bg-amber-500/30 disabled:opacity-45"
+                    >
+                      {busyKey === "char:create" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Check className="h-3.5 w-3.5" />
+                      )}
+                      Guardar personaje en la Biblia
+                    </button>
+                  </div>
+                )}
               </div>
-            ) : (
-              <div className="space-y-3">
-                {entities.map((ent) => {
+
+              {entities.length === 0 ? (
+                <div className="rounded-xl border border-slate-800/80 bg-[#090b10] p-5 text-center text-xs text-slate-400">
+                  <p className="font-medium text-slate-300">Sin personajes ni escenarios guardados</p>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
+                    Crea arriba tu elenco fijo o genera tu primera historia para guardarlos automáticamente.
+                  </p>
+                </div>
+              ) : (
+                entities.map((ent) => {
                   const isChar = ent.kind === "character";
+                  const isEditing = editingSlug === ent.slug;
+                  const imgSrc = ent.image_url
+                    ? `${ent.image_url}${avatarBust[ent.slug] ? `?t=${avatarBust[ent.slug]}` : ""}`
+                    : null;
                   return (
                     <div
                       key={ent.id}
                       className="flex gap-3 rounded-xl border border-slate-800/90 bg-[#10141d] p-3"
                     >
-                      <div className="h-16 w-16 shrink-0 overflow-hidden rounded-lg border border-slate-700/70 bg-slate-900">
-                        {ent.image_url ? (
-                          <img
-                            src={ent.image_url}
-                            alt={ent.name}
-                            className="h-full w-full object-cover object-top"
-                          />
-                        ) : (
-                          <div className="flex h-full w-full items-center justify-center text-slate-600">
-                            {isChar ? <User className="h-6 w-6" /> : <ImageIcon className="h-6 w-6" />}
-                          </div>
+                      <div className="flex shrink-0 flex-col items-center gap-1">
+                        <div className="h-16 w-16 overflow-hidden rounded-lg border border-slate-700/70 bg-slate-900">
+                          {imgSrc ? (
+                            <img
+                              src={imgSrc}
+                              alt={ent.name}
+                              className="h-full w-full object-cover object-top"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center text-slate-600">
+                              {isChar ? <User className="h-6 w-6" /> : <ImageIcon className="h-6 w-6" />}
+                            </div>
+                          )}
+                        </div>
+                        {isChar && (
+                          <label className="cursor-pointer text-[10px] text-slate-400 transition hover:text-amber-300">
+                            Cambiar foto
+                            <input
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp"
+                              className="hidden"
+                              onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                if (f) void handleSwapEntityAvatar(ent.slug, f);
+                                e.target.value = "";
+                              }}
+                            />
+                          </label>
                         )}
                       </div>
                       <div className="min-w-0 flex-1">
@@ -564,12 +757,44 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                                 : "bg-sky-500/15 text-sky-300"
                             }`}
                           >
-                            {isChar ? "Presentador" : "Escenario"}
+                            {isChar ? "Personaje" : "Escenario"}
                           </span>
                         </div>
-                        <p className="mt-1 line-clamp-2 text-[11px] text-slate-400">
-                          {ent.visual_prompt_en || "Referencia visual guardada"}
-                        </p>
+
+                        {isChar && isEditing ? (
+                          <div className="mt-1.5 space-y-1.5">
+                            <textarea
+                              rows={2}
+                              value={editPersonality}
+                              onChange={(e) => setEditPersonality(e.target.value)}
+                              placeholder="Personalidad / rol fijo (ej. El bromista escéptico...)"
+                              maxLength={240}
+                              className="w-full resize-none rounded-md border border-amber-500/50 bg-[#090b10] px-2 py-1 text-[11px] text-slate-100 outline-none"
+                            />
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={busyKey === `edit:${ent.slug}`}
+                                onClick={() => void handleSavePersonality(ent.slug)}
+                                className="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-2 py-0.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/30"
+                              >
+                                <Check className="h-3 w-3" />
+                                Guardar rol
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingSlug(null)}
+                                className="rounded px-2 py-0.5 text-[10px] text-slate-400 hover:text-slate-200"
+                              >
+                                Cancelar
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="mt-1 line-clamp-2 text-[11px] text-slate-400">
+                            {ent.personality_es || ent.visual_prompt_en || "Sin rol definido aún (pulsa Editar)"}
+                          </p>
+                        )}
 
                         {isChar && voices.length > 0 && (
                           <div className="mt-2 flex items-center gap-1.5">
@@ -597,7 +822,7 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                             onClick={() => {
                               onInsertPrompt(
                                 isChar
-                                  ? `Haz un tutorial con ${ent.name} explicando `
+                                  ? `Haz una historia con ${ent.name} sobre `
                                   : `Haz un video en el escenario ${ent.name} explicando `,
                               );
                               onClose();
@@ -607,6 +832,20 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                             <Sparkles className="h-3 w-3" />
                             Usar en chat
                           </button>
+                          {isChar && !isEditing && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingSlug(ent.slug);
+                                setEditPersonality(ent.personality_es || "");
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-[#090b10] px-2 py-1 text-[11px] text-slate-300 transition hover:border-amber-500/40 hover:text-amber-200"
+                              title="Editar personalidad / rol fijo"
+                            >
+                              <Pencil className="h-3 w-3" />
+                              Rol
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={busyKey === `ent:${ent.slug}`}
@@ -620,9 +859,9 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                       </div>
                     </div>
                   );
-                })}
-              </div>
-            )
+                })
+              )}
+            </div>
           ) : tab === "voices" ? (
             <div className="space-y-4">
               {/* Compact Voice Studio Creator */}

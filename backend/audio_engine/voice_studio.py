@@ -13,10 +13,48 @@ from typing import Any
 
 from backend.image_engine.video_utils import find_ffmpeg_executable
 
-DEFAULT_RECORDING_GUIDE_ES = (
-    "Hola, esta es mi voz oficial en Kronos Studio para narrar series, "
-    "tutoriales y episodios con total claridad."
+# Phonetically balanced ~6.5–7.5s Spanish calibration phrase covering tricky Spanish clusters
+# (`qu`, `cu`, `g/l/p`, `rr/r`, `ch`, `ll`, `c/z`) at calm neutral studio cadence for rock-solid F5-TTS cloning.
+VOICE_CALIBRATION_SENTENCE_ES = (
+    "Hola, hoy quiero contarles con total calma cuál fue el golpe raro que escuchamos "
+    "anoche cerca de la puerta, así que presten atención a cada detalle de esta historia."
 )
+DEFAULT_RECORDING_GUIDE_ES = VOICE_CALIBRATION_SENTENCE_ES
+
+
+def sanitize_spanish_dialogue_for_f5(text: str) -> str:
+    """Clean casual Spanish WhatsApp/chat text so F5-TTS articulates every word cleanly without clipping.
+
+    - Converts ALL-CAPS shouting ('CORRE YA') to natural case so F5-TTS never screams or spells letters.
+    - Replaces ellipsis ('...', '…') with gentle comma pauses and collapses '!!!'/'???'/'?!'.
+    - Converts harsh '!' to '.' so loud emphasis never distorts vocal folds.
+    - Restores missing opening '¿' on Spanish questions so pitch contour stays natural.
+    """
+    out = (text or "").strip()
+    if not out:
+        return ""
+    out = out.replace("…", ", ")
+    out = re.sub(r"\.{2,}", ", ", out)
+    out = re.sub(r"[?!]{2,}", "?", out)
+    out = re.sub(r"!{2,}", ".", out)
+    out = re.sub(r"\?{2,}", "?", out)
+    # Replace exclamation marks with calm periods so F5-TTS keeps smooth studio headroom
+    out = out.replace("¡", "").replace("!", ".")
+    # Downcase ALL-CAPS words (>=3 letters) so F5-TTS speaks naturally instead of shouting/spelling
+    def _calm_caps(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        return tok.lower() if tok.isupper() and len(tok) >= 3 else tok
+
+    out = re.sub(r"\b[A-ZÁÉÍÓÚÜÑ]{3,}\b", _calm_caps, out)
+    out = re.sub(r"\s*,\s*,+", ", ", out)
+    out = re.sub(r"\s*\.\s*\.+", ".", out)
+    out = re.sub(r"\s+", " ", out).strip(" ,")
+    if out and out[0].islower():
+        out = out[0].upper() + out[1:]
+    # Restore missing opening '¿' on single questions for authentic Spanish intonation
+    if out.endswith("?") and "¿" not in out:
+        out = f"¿{out}"
+    return out
 
 
 def probe_wav_info(wav_path: Path) -> tuple[float, int]:

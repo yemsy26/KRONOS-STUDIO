@@ -225,6 +225,62 @@ export const api = {
     );
     return data.entity;
   },
+  createSeriesEntity: async (payload: {
+    name: string;
+    personality_es?: string;
+    gender?: "female" | "male" | "neutral";
+    voice_slug?: string;
+    avatar?: File | null;
+  }): Promise<SeriesEntityRecord> => {
+    const form = new FormData();
+    form.append("name", payload.name);
+    form.append("personality_es", payload.personality_es ?? "");
+    form.append("gender", payload.gender ?? "neutral");
+    form.append("voice_slug", payload.voice_slug ?? "");
+    form.append("kind", "character");
+    if (payload.avatar) {
+      form.append("avatar", payload.avatar, payload.avatar.name);
+    }
+    const data = await requestJson<{ entity: SeriesEntityRecord }>("/api/series/entities", {
+      method: "POST",
+      body: form,
+    });
+    return data.entity;
+  },
+  updateSeriesEntity: async (
+    entitySlug: string,
+    payload: {
+      personality_es?: string;
+      gender?: "female" | "male" | "neutral";
+      voice_slug?: string | null;
+      update_voice?: boolean;
+    },
+  ): Promise<SeriesEntityRecord> => {
+    const data = await requestJson<{ entity: SeriesEntityRecord }>(
+      `/api/series/entities/${encodeURIComponent(entitySlug)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    );
+    return data.entity;
+  },
+  uploadSeriesEntityAvatar: async (
+    entitySlug: string,
+    file: File,
+  ): Promise<SeriesEntityRecord> => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    const data = await requestJson<{ entity: SeriesEntityRecord }>(
+      `/api/series/entities/${encodeURIComponent(entitySlug)}/image`,
+      {
+        method: "POST",
+        body: form,
+      },
+    );
+    return data.entity;
+  },
   listSeriesVoices: async (): Promise<{
     voices: SeriesVoiceRecord[];
     guide_text_es: string;

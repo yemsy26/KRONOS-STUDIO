@@ -156,6 +156,7 @@ class ChatCharacterSpec(BaseModel):
     side: Literal["left", "right"] = "left"
     name_color_hex: str = "#1D88B8"
     gender: Literal["female", "male", "neutral"] = "neutral"
+    personality_es: str = ""
     avatar_prompt_en: str = ""
     voice_description: str = ""
     linked_voice_slug: str | None = None
@@ -199,7 +200,8 @@ def strip_emojis_for_tts(text: str) -> str:
     return clean
 
 
-def _default_voice_desc(gender: Literal["female", "male", "neutral"], idx: int) -> str:
+def default_voice_description(gender: Literal["female", "male", "neutral"], idx: int) -> str:
+    """Return a clean >=12-char Latin American Spanish voice prompt for Qwen3-TTS calibration."""
     female_tones = (
         "Expressive young adult Latin American Spanish female voice, natural lively conversational tone, crisp studio mic.",
         "Warm articulate adult Latin American Spanish female voice, reactive storytelling cadence, clean studio mic.",
@@ -213,6 +215,9 @@ def _default_voice_desc(gender: Literal["female", "male", "neutral"], idx: int) 
     if gender == "female":
         return female_tones[idx % len(female_tones)]
     return male_tones[idx % len(male_tones)]
+
+
+_default_voice_desc = default_voice_description
 
 
 def generate_unique_studio_cast(
@@ -241,6 +246,12 @@ def generate_unique_studio_cast(
     m_i = 0
     f_i = 0
     n_target = max(2, min(4, count))
+    default_roles = (
+        "Observador y algo nervioso; siempre nota primero los detalles raros y suele mandar las fotos clave.",
+        "Escéptico y bromista al principio; hace chistes para bajar la tensión hasta que también se asusta.",
+        "Líder racional y directo; hace las preguntas precisas, conecta las pistas y toma la decisión final.",
+        "Curioso e impulsivo; aporta datos inesperados o hipótesis arriesgadas en medio del chat.",
+    )
     for i in range(n_target):
         g = pattern[i % len(pattern)]
         if g == "female" and f_i < len(females):
@@ -261,6 +272,7 @@ def generate_unique_studio_cast(
                 side=side,
                 name_color_hex=WHATSAPP_NAME_PALETTE[i % len(WHATSAPP_NAME_PALETTE)],
                 gender=g,
+                personality_es=default_roles[i % len(default_roles)],
                 avatar_prompt_en=archetypes[i % len(archetypes)],
                 voice_description=_default_voice_desc(g, i),
                 linked_voice_slug=slug if slug in voice_by_slug else None,
@@ -437,7 +449,12 @@ def _normalize_characters(
         if slug in pref_by_slug:
             existing = pref_by_slug[slug]
             color = WHATSAPP_NAME_PALETTE[len(out) % len(WHATSAPP_NAME_PALETTE)]
-            out.append(existing.model_copy(update={"name_color_hex": color}))
+            safe_vdesc = (
+                existing.voice_description.strip()
+                if len(existing.voice_description.strip()) >= 12
+                else default_voice_description(existing.gender, len(out))
+            )
+            out.append(existing.model_copy(update={"name_color_hex": color, "voice_description": safe_vdesc}))
             used_avatar_prompts.append(existing.avatar_prompt_en)
             continue
 
@@ -459,6 +476,7 @@ def _normalize_characters(
 
         raw_vdesc = str(rc.get("voice_description") or "").strip()[:220]
         v_desc = raw_vdesc if len(raw_vdesc) >= 12 else _default_voice_desc(gender, len(out))
+        pers = re.sub(r"\s+", " ", str(rc.get("personality_es") or "").strip())[:220]
         linked = slug if slug in voice_by_slug else None
         out.append(
             ChatCharacterSpec(
@@ -467,6 +485,7 @@ def _normalize_characters(
                 side=side,
                 name_color_hex=color,
                 gender=gender,
+                personality_es=pers,
                 avatar_prompt_en=cand_avatar,
                 voice_description=v_desc,
                 linked_voice_slug=linked,
@@ -719,6 +738,7 @@ async def plan_chat_story(
                 "name": c.name,
                 "side": c.side,
                 "gender": c.gender,
+                "personality_es": c.personality_es,
                 "avatar_prompt_en": c.avatar_prompt_en,
                 "voice_description": c.voice_description,
             },
@@ -726,16 +746,22 @@ async def plan_chat_story(
         )
         for c in seed_cast
     )
+    personality_lines = "\n".join(
+        f"- {c.name} ({c.gender}): {c.personality_es or 'Participante habitual del grupo'}"
+        for c in seed_cast
+    )
     cast_directive = (
-        "RECURRING CHANNEL CAST (IMPORTANT FOR AUDIENCE CONSISTENCY):\n"
+        "RECURRING CHANNEL CAST (STRICT CONSISTENCY ACROSS EVERY EPISODE):\n"
         f"Unless the user explicitly named different people in their prompt, KEEP these exact recurring protagonists "
-        f"({', '.join(c.name for c in seed_cast)}) so viewers recognize the same recurring voices and profile icons!\n"
-        "You may add a temporary guest character if the user's story asks for one."
+        f"({', '.join(c.name for c in seed_cast)}) AND strictly reflect each character's fixed personality/role below:\n"
+        f"{personality_lines}\n"
+        "You may add a temporary guest character only if the user's story asks for one."
         if using_recurring
         else "ORIGINAL CAST FOR THIS CHANNEL:\n"
         f"Use the original character names provided below ({', '.join(c.name for c in seed_cast)}) — or the exact names "
-        "requested by the user if they explicitly named people in their prompt. NEVER reuse cliché third-party viral names.\n"
-        "Each character MUST have a COMPLETELY DIFFERENT, unique `avatar_prompt_en` (different animal/character/style and different background color) — NEVER copy '...' or repeat prompts!"
+        "requested by the user if they explicitly named people in their prompt. Respect their distinct roles:\n"
+        f"{personality_lines}\n"
+        "NEVER reuse cliché third-party viral names. Each character MUST have a COMPLETELY DIFFERENT `avatar_prompt_en` — NEVER copy '...'!"
     )
 
     photo_rule = (
@@ -773,7 +799,8 @@ async def plan_chat_story(
         f"ACT STRUCTURE: This is Act 1 of {num_acts}. Target {msgs_per_act} messages in this act.\n"
         f"{continuity_block}{cast_directive}\n"
         "STRICT RULES:\n"
-        "1. Write ONLY natural, punchy Spanish WhatsApp lines (5 to 18 words per bubble — fast back-and-forth!).\n"
+        "1. Write ONLY natural, clear, properly punctuated Spanish WhatsApp lines (5 to 18 words per bubble — fast back-and-forth!).\n"
+        "   - ALWAYS use proper Spanish punctuation (`¿...?`, commas, periods). NEVER use ALL CAPS shouting, `!!!`, `???`, or `...` ellipsis!\n"
         "2. Frequently let one speaker send 2 consecutive short messages in a row (for realistic stacked WhatsApp bubbles).\n"
         "3. Use expressive emojis sparingly on ~35% of bubbles (😨 😱 😂 😭 💀 👀 😡 🤔 😰).\n"
         f"{photo_rule}\n"

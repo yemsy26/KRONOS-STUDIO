@@ -70,6 +70,15 @@ class Database:
         conn = self.connect()
         try:
             conn.executescript(schema_sql)
+            # Safe additive column migrations for existing local SQLite databases
+            ent_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(series_entities);").fetchall()
+            }
+            if "personality_es" not in ent_cols:
+                conn.execute(
+                    "ALTER TABLE series_entities ADD COLUMN personality_es TEXT NOT NULL DEFAULT '';"
+                )
             # executescript resets implicit transactions; re-assert pragmas for return diagnostics
             conn.execute("PRAGMA foreign_keys = ON;")
             conn.execute(
