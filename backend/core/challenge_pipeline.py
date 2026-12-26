@@ -32,6 +32,7 @@ from backend.audio_engine import (
 )
 from backend.audio_engine.sfx_engine import build_challenge_sfx_track_wav
 from backend.audio_engine.voice_studio import sanitize_spanish_dialogue_for_f5
+from backend.core.output_organizer import build_organized_output_path
 from backend.core.series_pipeline import normalize_spanish_text_for_tts
 from backend.image_engine import (
     MediaGenerationCancelledError,
@@ -566,7 +567,13 @@ async def run_viral_challenge_pipeline(
                     if m_res.get("generated") and cand_music.exists():
                         music_path = cand_music
 
-            final_out = orch.settings.outputs_dir / f"{gen_id}.mp4"
+            final_out, final_rel_path = build_organized_output_path(
+                data_dir=orch.settings.data_path,
+                category="retos_virales",
+                title_or_prompt=plan.title_es or user_prompt,
+                gen_id=gen_id,
+                ext=".mp4",
+            )
             shutil.copy2(stitched_mp4, final_out)
             if aligned_dialogue or foley_path is not None or music_path is not None:
                 await asyncio.to_thread(
@@ -598,8 +605,8 @@ async def run_viral_challenge_pipeline(
                 chat_id=chat_id,
                 asset_type="video",
                 role="output",
-                file_path=f"outputs/{final_out.name}",
-                original_filename=f"kronos_reto_{gen_id[:8]}.mp4",
+                file_path=final_rel_path,
+                original_filename=final_out.name,
                 mime_type="video/mp4",
                 width=final_w,
                 height=final_h,
@@ -610,7 +617,14 @@ async def run_viral_challenge_pipeline(
 
             thumbnail_asset: dict[str, Any] | None = None
             with contextlib.suppress(Exception):
-                cand_thumb = orch.settings.outputs_dir / f"{gen_id}_cover.png"
+                cand_thumb, thumb_rel_path = build_organized_output_path(
+                    data_dir=orch.settings.data_path,
+                    category="retos_virales",
+                    title_or_prompt=plan.title_es or user_prompt,
+                    gen_id=gen_id,
+                    ext=".png",
+                    suffix="portada",
+                )
                 first_rnd = plan.rounds[0]
                 await asyncio.to_thread(
                     render_challenge_thumbnail,
@@ -628,8 +642,8 @@ async def run_viral_challenge_pipeline(
                         chat_id=chat_id,
                         asset_type="image",
                         role="reference",
-                        file_path=f"outputs/{cand_thumb.name}",
-                        original_filename=f"kronos_reto_portada_{gen_id[:8]}.png",
+                        file_path=thumb_rel_path,
+                        original_filename=cand_thumb.name,
                         mime_type="image/png",
                         width=t_w,
                         height=t_h,

@@ -31,6 +31,7 @@ from backend.audio_engine import (
     mix_audio_into_video,
 )
 from backend.audio_engine.tts_client import SynthesizedLine
+from backend.core.output_organizer import build_organized_output_path, to_relative_data_path
 from backend.db.series_bible import SeriesEntity, slugify_entity_name
 from backend.image_engine import (
     MediaGenerationCancelledError,
@@ -236,7 +237,13 @@ async def run_hybrid_series_pipeline(
         orch.settings.ensure_data_dirs()
         series_tmp = orch.settings.temp_dir / f"series_{gen_id[:10]}"
         series_tmp.mkdir(parents=True, exist_ok=True)
-        final_mp4 = orch.settings.outputs_dir / f"{gen_id}.mp4"
+        final_mp4, final_rel_path = build_organized_output_path(
+            data_dir=orch.settings.data_path,
+            category="series_tutoriales",
+            title_or_prompt=user_prompt,
+            gen_id=gen_id,
+            ext=".mp4",
+        )
         comfy_used = False
 
         try:
@@ -1044,9 +1051,17 @@ async def run_hybrid_series_pipeline(
 
             # ── Render Automatic Cover / Thumbnail PNG BEFORE Compose so it can ALSO open the MP4! ──
             thumb_path: Path | None = None
+            thumb_rel_path = ""
             if plan.wants_thumbnail or plan.wants_cover_intro:
                 with contextlib.suppress(Exception):
-                    cand_thumb = orch.settings.outputs_dir / f"{gen_id}_cover.png"
+                    cand_thumb, thumb_rel_path = build_organized_output_path(
+                        data_dir=orch.settings.data_path,
+                        category="series_tutoriales",
+                        title_or_prompt=plan.series_title_es or user_prompt,
+                        gen_id=gen_id,
+                        ext=".png",
+                        suffix="portada",
+                    )
                     kicker_map = {
                         "tutorial": "TUTORIAL",
                         "mini_series": "MINI SERIE",
@@ -1388,7 +1403,7 @@ async def run_hybrid_series_pipeline(
                 chat_id=chat_id,
                 role="output",
                 asset_type="video",
-                file_path=f"outputs/{final_mp4.name}",
+                file_path=final_rel_path,
                 original_filename=final_mp4.name,
                 mime_type="video/mp4",
                 width=final_w,
@@ -1409,7 +1424,7 @@ async def run_hybrid_series_pipeline(
                         chat_id=chat_id,
                         role="output",
                         asset_type="image",
-                        file_path=f"outputs/{thumb_path.name}",
+                        file_path=thumb_rel_path or to_relative_data_path(orch.settings.data_path, thumb_path),
                         original_filename=thumb_path.name,
                         mime_type="image/png",
                         width=tw_px,

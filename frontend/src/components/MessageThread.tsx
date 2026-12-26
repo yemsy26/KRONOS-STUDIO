@@ -7,10 +7,12 @@ import {
   Download,
   FastForward,
   Film,
+  FolderOpen,
   ImagePlus,
   Layers,
   Maximize2,
   Sparkles,
+  Trash2,
   Wand2,
   X,
 } from "lucide-react";
@@ -98,6 +100,8 @@ interface MessageThreadProps {
   onAnimateOutputImage: (asset: AssetRecord) => void;
   onContinueVideoScene: (asset: AssetRecord) => void;
   onStitchVideoScene: (asset: AssetRecord) => void;
+  onOpenAssetFolder: (asset: AssetRecord) => Promise<void>;
+  onDeleteAsset: (asset: AssetRecord) => Promise<void>;
   onReuseSeed: (seed: number) => void;
   onPickStarter: (prompt: string, profileId: string) => void;
 }
@@ -115,6 +119,8 @@ export function MessageThread({
   onAnimateOutputImage,
   onContinueVideoScene,
   onStitchVideoScene,
+  onOpenAssetFolder,
+  onDeleteAsset,
   onReuseSeed,
   onPickStarter,
 }: MessageThreadProps) {
@@ -235,7 +241,10 @@ export function MessageThread({
                 onAnimateOutputImage={onAnimateOutputImage}
                 onContinueVideoScene={onContinueVideoScene}
                 onStitchVideoScene={onStitchVideoScene}
+                onOpenAssetFolder={onOpenAssetFolder}
+                onDeleteAsset={onDeleteAsset}
                 onReuseSeed={onReuseSeed}
+                isGenerating={isGenerating}
               />
             ),
           )
@@ -288,7 +297,10 @@ function AssistantGenerationCard({
   onAnimateOutputImage,
   onContinueVideoScene,
   onStitchVideoScene,
+  onOpenAssetFolder,
+  onDeleteAsset,
   onReuseSeed,
+  isGenerating,
 }: {
   message: MessageRecord;
   videoAvailable: boolean;
@@ -298,10 +310,15 @@ function AssistantGenerationCard({
   onAnimateOutputImage: (asset: AssetRecord) => void;
   onContinueVideoScene: (asset: AssetRecord) => void;
   onStitchVideoScene: (asset: AssetRecord) => void;
+  onOpenAssetFolder: (asset: AssetRecord) => Promise<void>;
+  onDeleteAsset: (asset: AssetRecord) => Promise<void>;
   onReuseSeed: (seed: number) => void;
+  isGenerating: boolean;
 }) {
   const [showRecipe, setShowRecipe] = useState(true);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deletingAsset, setDeletingAsset] = useState(false);
   const gen: GenerationRecord | null = message.generation;
   const syncChecks = Array.isArray(gen?.params.sync_checks) ? gen.params.sync_checks : [];
   const voices = Array.isArray(gen?.params.voice_checks) ? gen.params.voice_checks : [];
@@ -596,17 +613,67 @@ function AssistantGenerationCard({
                   )}
                 </>
               )}
+              <button
+                type="button"
+                onClick={() => void onOpenAssetFolder(gen.output_asset!)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/25"
+                title={`Abrir en el Explorador de archivos (${gen.output_asset.file_path}) sin duplicar el archivo`}
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                Abrir carpeta
+              </button>
+              {!confirmDelete ? (
+                <button
+                  type="button"
+                  disabled={isGenerating || deletingAsset}
+                  onClick={() => setConfirmDelete(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-40"
+                  title="Eliminar este archivo del disco y liberar espacio"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Eliminar
+                </button>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-lg border border-rose-500/50 bg-rose-500/15 px-2 py-0.5 text-[11px] text-rose-100">
+                  ¿Borrar del disco?
+                  <button
+                    type="button"
+                    disabled={deletingAsset}
+                    onClick={async () => {
+                      setDeletingAsset(true);
+                      try {
+                        await onDeleteAsset(gen.output_asset!);
+                      } finally {
+                        setDeletingAsset(false);
+                        setConfirmDelete(false);
+                      }
+                    }}
+                    className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-500"
+                  >
+                    {deletingAsset ? "..." : "Sí"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(false)}
+                    className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700"
+                  >
+                    No
+                  </button>
+                </span>
+              )}
               <a
                 href={gen.output_asset.url}
                 download={
-                  isVideo
+                  gen.output_asset.original_filename ??
+                  (isVideo
                     ? `kronos_video_${gen.id.slice(0, 8)}.mp4`
-                    : `kronos_${gen.id.slice(0, 8)}.png`
+                    : `kronos_${gen.id.slice(0, 8)}.png`)
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-800/70 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:bg-slate-700"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-800/70 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition hover:bg-slate-700"
+                title="Descargar copia adicional al navegador"
               >
                 <Download className="h-3.5 w-3.5" />
-                Original {isVideo ? "MP4" : "PNG"}
+                Copiar {isVideo ? "MP4" : "PNG"}
               </a>
               {isVideo && thumbnailUrl && (
                 <>
@@ -644,6 +711,22 @@ function AssistantGenerationCard({
               </button>
             </div>
           </div>
+
+          {/* Exact organized local file path in PC (`data/outputs/YYYY-MM-DD/categoria/...`) */}
+          {gen.output_asset.file_path && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-[#090b10] px-2.5 py-1 text-[10px] text-slate-400">
+              <span className="truncate font-mono" title={gen.output_asset.file_path}>
+                {gen.output_asset.file_path}
+              </span>
+              <button
+                type="button"
+                onClick={() => void onOpenAssetFolder(gen.output_asset!)}
+                className="shrink-0 text-sky-300 hover:underline"
+              >
+                Ver en PC
+              </button>
+            </div>
+          )}
         </div>
       )}
 

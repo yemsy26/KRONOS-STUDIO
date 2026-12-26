@@ -791,6 +791,14 @@ export function App() {
             showNotice("info", "Estado de motores y modelos actualizado.");
           }}
           onOpenSeriesBible={() => setShowSeriesBible(true)}
+          onOpenOutputsFolder={async () => {
+            try {
+              const info = await api.openOutputsFolder();
+              showNotice("info", `Carpeta abierta en tu PC: ${info.folder}`);
+            } catch (err) {
+              showNotice("error", err instanceof Error ? err.message : "No se pudo abrir la carpeta.");
+            }
+          }}
         />
 
         {notice && (
@@ -852,6 +860,39 @@ export function App() {
             );
           }}
           onStitchVideoScene={(asset) => void handleStitchVideoScene(asset)}
+          onOpenAssetFolder={async (asset) => {
+            try {
+              const info = await api.openAssetFolder(asset.id);
+              showNotice("info", `Archivo abierto en tu PC: ${info.path}`);
+            } catch (err) {
+              showNotice(
+                "error",
+                err instanceof Error ? err.message : "No se pudo abrir la carpeta del archivo.",
+              );
+            }
+          }}
+          onDeleteAsset={async (asset) => {
+            try {
+              const res = await api.deleteAsset(asset.id);
+              if (attachedAsset?.id === asset.id) {
+                setAttachedAsset(null);
+                setMaskAsset(null);
+                setAnimateLocked(false);
+              }
+              if (activeChatId) {
+                await loadThread(activeChatId);
+              }
+              showNotice(
+                "info",
+                `Archivo eliminado del disco (${res.removed_files} elemento${res.removed_files === 1 ? "" : "s"} liberado${res.removed_files === 1 ? "" : "s"}).`,
+              );
+            } catch (err) {
+              showNotice(
+                "error",
+                err instanceof Error ? err.message : "No se pudo eliminar el archivo.",
+              );
+            }
+          }}
           onReuseSeed={(seed) => {
             setAutoMode(false);
             setParamsOverride((prev) => ({ ...prev, seed }));

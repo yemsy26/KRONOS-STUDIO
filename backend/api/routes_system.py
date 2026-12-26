@@ -9,6 +9,10 @@ from fastapi import APIRouter, HTTPException
 
 from backend.api.deps import ContainerDep
 from backend.core.env_doctor import run_environment_doctor
+from backend.core.output_organizer import (
+    open_path_in_file_manager,
+    reorganize_legacy_flat_outputs,
+)
 from backend.core.profiles import list_profiles, list_quality_presets, list_video_presets
 from backend.llm import LLMError
 
@@ -248,6 +252,25 @@ async def free_all_vram(container: ContainerDep) -> dict[str, Any]:
     async with container.vram.gpu_lock:
         result = await container.vram.release_all()
     return result
+
+
+@router.post("/outputs/open-folder")
+async def open_outputs_root_folder(container: ContainerDep) -> dict[str, Any]:
+    """Open the organized `data/outputs/` root folder directly in Windows File Explorer."""
+    container.settings.ensure_data_dirs()
+    return open_path_in_file_manager(
+        data_dir=container.settings.data_path,
+        target_path=container.settings.outputs_dir,
+        select_file=False,
+    )
+
+
+@router.post("/outputs/organize")
+async def organize_outputs_folder(container: ContainerDep) -> dict[str, Any]:
+    """Organize any legacy flat files in `data/outputs/` into `YYYY-MM-DD/<categoria>/` folders."""
+    container.settings.ensure_data_dirs()
+    result = reorganize_legacy_flat_outputs(container.db, container.settings.data_path)
+    return {**result, "outputs_dir": str(container.settings.outputs_dir.resolve())}
 
 
 @router.get("/doctor")

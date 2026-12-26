@@ -1110,7 +1110,10 @@ class ComfyUIClient(BaseMediaEngine):
                     media_bytes = dest_path.read_bytes()
 
         sha256 = hashlib.sha256(media_bytes).hexdigest()
-        relative_path = f"outputs/{dest_path.name}"
+        try:
+            relative_path = dest_path.resolve().relative_to(self.settings.data_path.resolve()).as_posix()
+        except ValueError:
+            relative_path = f"outputs/{dest_path.name}"
         duration_ms = int((time.perf_counter() - t0) * 1000)
 
         return MediaExecutionResult(

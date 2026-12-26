@@ -1,4 +1,4 @@
-import { BookOpen, Check, Cpu, HardDrive, Pencil, RefreshCw, Trash, X } from "lucide-react";
+import { BookOpen, Check, Cpu, FolderOpen, HardDrive, Pencil, RefreshCw, Trash, X } from "lucide-react";
 import { useState } from "react";
 import type { ChatSummary, SystemStatus, TelemetryPayload } from "../types";
 
@@ -12,6 +12,7 @@ interface StudioHeaderProps {
   onFreeVram: () => Promise<void>;
   onRefreshStatus: () => Promise<void>;
   onOpenSeriesBible: () => void;
+  onOpenOutputsFolder: () => Promise<void>;
 }
 
 export function StudioHeader({
@@ -24,6 +25,7 @@ export function StudioHeader({
   onFreeVram,
   onRefreshStatus,
   onOpenSeriesBible,
+  onOpenOutputsFolder,
 }: StudioHeaderProps) {
   const [editingTitle, setEditingTitle] = useState(false);
   const [draft, setDraft] = useState("");
@@ -172,6 +174,15 @@ export function StudioHeader({
 
         {/* Controls */}
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void onOpenOutputsFolder()}
+            className="flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-800/70 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition hover:border-sky-500/50 hover:bg-sky-500/10 hover:text-sky-200"
+            title="Abrir la carpeta local de videos e imágenes organizados por fecha y tipo"
+          >
+            <FolderOpen className="h-3.5 w-3.5 text-sky-400" />
+            Salidas
+          </button>
           <button
             type="button"
             onClick={onOpenSeriesBible}

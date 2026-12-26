@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
 
+from backend.core.output_organizer import move_file_into_organized_folder
 from backend.db.series_bible import SeriesEntity, slugify_entity_name
 from backend.image_engine import (
     MediaGenerationCancelledError,
@@ -494,25 +495,37 @@ async def run_social_photo_pipeline(
                 details={"engine": exec_res.engine_name, "seed": plan.params.seed},
             )
 
+            # Organize output cleanly into `data/outputs/<YYYY-MM-DD>/fotos_movil/`
+            organized_title = (
+                (matched_entity.name if matched_entity is not None else social_intent.requested_avatar_name)
+                or user_prompt
+            )
+            final_img_path, final_rel_path = move_file_into_organized_folder(
+                src_path=exec_res.output_path,
+                data_dir=orch.settings.data_path,
+                category="fotos_movil",
+                title_or_prompt=organized_title,
+                gen_id=gen_id,
+            )
             # Register output asset in SQLite
-            sha = exec_res.sha256 or hashlib.sha256(exec_res.output_path.read_bytes()).hexdigest()
+            sha = exec_res.sha256 or hashlib.sha256(final_img_path.read_bytes()).hexdigest()
             output_asset = orch.repo.create_asset(
                 chat_id=chat_id,
                 asset_type="image",
                 role="output",
-                file_path=f"outputs/{exec_res.output_path.name}",
-                original_filename=f"foto_movil_{gen_id[:8]}.png",
+                file_path=final_rel_path,
+                original_filename=final_img_path.name,
                 mime_type="image/png",
                 width=exec_res.width,
                 height=exec_res.height,
-                size_bytes=exec_res.output_path.stat().st_size,
+                size_bytes=final_img_path.stat().st_size,
                 sha256=sha,
             )
 
             # Auto-persist brand-new named avatar (or unnamed first social avatar) in Biblia -> Elenco
             # so subsequent prompts ("ahora Sofía en el gimnasio") lock onto this exact face & body!
             saved_avatar_name = matched_entity.name if matched_entity is not None else ""
-            if not has_identity_ref and exec_res.output_path.exists():
+            if not has_identity_ref and final_img_path.exists():
                 avatar_name = (
                     social_intent.requested_avatar_name
                     or f"Avatar Social {len(saved_chars) + 1}"
@@ -521,7 +534,7 @@ async def run_social_photo_pipeline(
                     name=avatar_name,
                     kind="character",
                     visual_prompt_en=plan.scene_context or pos_clean[:220],
-                    source_image_path=exec_res.output_path,
+                    source_image_path=final_img_path,
                     voice_speaker_id="social_avatar",
                     personality_es="Avatar fotográfico consistente para redes sociales (Foto Móvil).",
                     gender="neutral",

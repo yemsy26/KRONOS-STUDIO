@@ -51,6 +51,10 @@ from backend.audio_engine.timeline import DialogueTooLong, PreparedAudio, fit_di
 from backend.config import Settings, get_settings
 from backend.core.challenge_pipeline import run_viral_challenge_pipeline
 from backend.core.chat_story_pipeline import run_chat_story_pipeline
+from backend.core.output_organizer import (
+    build_organized_output_path,
+    move_file_into_organized_folder,
+)
 from backend.core.profiles import (
     VIDEO_I2V_CFG,
     VIDEO_I2V_SHIFT,
@@ -1317,7 +1321,13 @@ class KronosOrchestrator:
             self._active_generation_id = gen_id
             self.repo.update_generation(gen_id, status="running")
             self.settings.ensure_data_dirs()
-            work_mp4 = self.settings.outputs_dir / f"{gen_id}.mp4"
+            work_mp4, work_rel_path = build_organized_output_path(
+                data_dir=self.settings.data_path,
+                category="videos_cine",
+                title_or_prompt=user_prompt or "post_edicion",
+                gen_id=gen_id,
+                ext=".mp4",
+            )
             post_tmp = self.settings.temp_dir / f"postedit_{gen_id[:10]}"
             post_tmp.mkdir(parents=True, exist_ok=True)
             try:
@@ -1702,7 +1712,7 @@ class KronosOrchestrator:
                     chat_id=chat_id,
                     role="output",
                     asset_type="video",
-                    file_path=f"outputs/{work_mp4.name}",
+                    file_path=work_rel_path,
                     original_filename=work_mp4.name,
                     mime_type="video/mp4",
                     width=cur_w,
@@ -3827,7 +3837,13 @@ class KronosOrchestrator:
                             f"Ensamblando {len(shot_paths)} tomas en un único MP4 continuo con acabado cinematográfico...",
                         )
                         self.settings.ensure_data_dirs()
-                        final_mp4 = self.settings.outputs_dir / f"{gen_id}.mp4"
+                        final_mp4, final_rel_path = build_organized_output_path(
+                            data_dir=self.settings.data_path,
+                            category="videos_cine",
+                            title_or_prompt=user_prompt or "secuencia_cine",
+                            gen_id=gen_id,
+                            ext=".mp4",
+                        )
                         stitch_info = await asyncio.to_thread(
                             stitch_video_clips,
                             shot_paths,
@@ -3921,7 +3937,7 @@ class KronosOrchestrator:
                         chat_id=chat_id,
                         role="output",
                         asset_type="video",
-                        file_path=f"outputs/{final_mp4.name}",
+                        file_path=final_rel_path,
                         original_filename=final_mp4.name,
                         mime_type="video/mp4",
                         width=out_w,
@@ -4613,6 +4629,17 @@ class KronosOrchestrator:
                         with exec_result.output_path.open("rb") as stream:
                             exec_result.sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
 
+                if exec_result.output_path.exists():
+                    org_path, org_rel = move_file_into_organized_folder(
+                        src_path=exec_result.output_path,
+                        data_dir=self.settings.data_path,
+                        category="videos_cine" if is_video else "imagenes",
+                        title_or_prompt=user_prompt or plan.scene_context or "creacion",
+                        gen_id=gen_id,
+                    )
+                    exec_result.output_path = org_path
+                    exec_result.relative_path = org_rel
+
                 output_asset = self.repo.create_asset(
                     chat_id=chat_id,
                     role="output",
@@ -4943,7 +4970,13 @@ class KronosOrchestrator:
 
         self.settings.ensure_data_dirs()
         stitched_id = uuid.uuid4().hex
-        dest_path = self.settings.outputs_dir / f"stitched_{stitched_id[:12]}.mp4"
+        dest_path, dest_rel_path = build_organized_output_path(
+            data_dir=self.settings.data_path,
+            category="videos_cine",
+            title_or_prompt="secuencia_unida",
+            gen_id=stitched_id,
+            ext=".mp4",
+        )
         t0 = time.perf_counter()
         info = await asyncio.to_thread(
             stitch_video_clips,
@@ -4959,7 +4992,7 @@ class KronosOrchestrator:
             chat_id=chat_id,
             role="output",
             asset_type="video",
-            file_path=f"outputs/{dest_path.name}",
+            file_path=dest_rel_path,
             original_filename=dest_path.name,
             mime_type="video/mp4",
             width=info.get("width") or target.get("width"),

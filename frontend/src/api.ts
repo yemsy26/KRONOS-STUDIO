@@ -378,6 +378,30 @@ export const api = {
       `/api/series/showrunner/episodes/${encodeURIComponent(episodeId)}`,
       { method: "DELETE" },
     ),
+  openAssetFolder: (
+    assetId: string,
+  ): Promise<{ opened: boolean; path: string; folder: string; relative_path: string }> =>
+    requestJson<{ opened: boolean; path: string; folder: string; relative_path: string }>(
+      `/api/assets/${encodeURIComponent(assetId)}/open-folder`,
+      { method: "POST" },
+    ),
+  deleteAsset: (
+    assetId: string,
+  ): Promise<{ deleted: boolean; asset_id: string; removed_files: number }> =>
+    requestJson<{ deleted: boolean; asset_id: string; removed_files: number }>(
+      `/api/assets/${encodeURIComponent(assetId)}`,
+      { method: "DELETE" },
+    ),
+  openOutputsFolder: (): Promise<{ opened: boolean; path: string; folder: string }> =>
+    requestJson<{ opened: boolean; path: string; folder: string }>(
+      "/api/system/outputs/open-folder",
+      { method: "POST" },
+    ),
+  organizeOutputsFolder: (): Promise<{ moved: number; skipped: number; missing: number; outputs_dir: string }> =>
+    requestJson<{ moved: number; skipped: number; missing: number; outputs_dir: string }>(
+      "/api/system/outputs/organize",
+      { method: "POST" },
+    ),
 };
 
 export function formatDuration(ms: number | null | undefined): string {

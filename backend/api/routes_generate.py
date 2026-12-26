@@ -12,6 +12,10 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from backend.api.deps import ContainerDep
+from backend.core.output_organizer import (
+    cleanup_empty_output_parents,
+    open_path_in_file_manager,
+)
 from backend.core.profiles import PROFILES
 from backend.image_engine.publishing import Profile, export_only, export_path, prepare_export
 from backend.llm import AUTO_PROFILE_ID, CreativeFormatId, ImageEngineId, ModalityId, VideoEngineId
@@ -104,6 +108,96 @@ async def get_asset_file(
         filename=str(asset.get("original_filename") or target.name),
         headers={"Cache-Control": "public, max-age=31536000, immutable"},
     )
+
+
+@router.post("/api/assets/{asset_id}/open-folder")
+async def open_asset_in_folder(
+    asset_id: str,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    """Open Windows Explorer / OS file manager directly highlighting this generated file on PC."""
+    asset = container.repo.get_asset(asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="Archivo no encontrado.")
+
+    base_resolved = container.settings.data_path.resolve()
+    target = (base_resolved / str(asset["file_path"])).resolve()
+    try:
+        info = open_path_in_file_manager(
+            data_dir=base_resolved,
+            target_path=target,
+            select_file=True,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {**info, "relative_path": str(asset["file_path"])}
+
+
+@router.delete("/api/assets/{asset_id}")
+async def delete_asset_file(
+    asset_id: str,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    """Permanently delete a generated video/image (and its companion cover/exports) from disk & SQLite."""
+    asset = container.repo.get_asset(asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="Archivo no encontrado.")
+    if container.jobs.active_job is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Espera a que termine la generación activa antes de borrar archivos.",
+        )
+
+    base_resolved = container.settings.data_path.resolve()
+    outputs_root = container.settings.outputs_dir.resolve()
+    removed_files = 0
+
+    def _safe_unlink(rel_path: str) -> bool:
+        if not rel_path:
+            return False
+        cand = (base_resolved / rel_path).resolve()
+        if base_resolved not in cand.parents or not cand.is_file():
+            return False
+        cand.unlink(missing_ok=True)
+        cleanup_empty_output_parents(cand, outputs_root)
+        return True
+
+    # Delete companion cover thumbnail if this asset was a generation's main output
+    origin_gen = container.repo.get_asset_origin_generation(asset_id)
+    thumb_id = None
+    if origin_gen:
+        params = origin_gen.get("params") or {}
+        raw_tid = params.get("thumbnail_asset_id")
+        if isinstance(raw_tid, str) and raw_tid.strip() and raw_tid != asset_id:
+            thumb_id = raw_tid.strip()
+            thumb_asset = container.repo.get_asset(thumb_id)
+            if thumb_asset and _safe_unlink(str(thumb_asset.get("file_path") or "")):
+                removed_files += 1
+            container.repo.delete_asset(thumb_id)
+            new_params = {k: v for k, v in params.items() if k not in ("thumbnail_asset_id", "thumbnail_url")}
+            container.repo.update_generation(str(origin_gen["id"]), params=new_params)
+
+    # Delete cached social exports (`data/exports/{asset_id}_*`)
+    exports_dir = (base_resolved / "exports").resolve()
+    if exports_dir.is_dir():
+        for exp_file in exports_dir.glob(f"{asset_id}_*"):
+            if exp_file.is_file():
+                exp_file.unlink(missing_ok=True)
+                removed_files += 1
+
+    # Delete primary file from disk + asset DB row
+    if _safe_unlink(str(asset.get("file_path") or "")):
+        removed_files += 1
+    container.repo.delete_asset(asset_id)
+
+    return {
+        "deleted": True,
+        "asset_id": asset_id,
+        "removed_files": removed_files,
+        "removed_thumbnail_id": thumb_id,
+    }
 
 
 @router.post("/api/chats/{chat_id}/assets/{asset_id}/exports/{profile}")

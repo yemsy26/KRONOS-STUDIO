@@ -183,6 +183,15 @@ class KronosRepository:
             row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
         return dict(row) if row else None
 
+    def delete_asset(self, asset_id: str) -> dict[str, Any] | None:
+        """Delete an asset record from SQLite (FK ON DELETE SET NULL decouples generations/messages)."""
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+            if not row:
+                return None
+            conn.execute("DELETE FROM assets WHERE id = ?", (asset_id,))
+        return dict(row)
+
     def list_chat_assets(self, chat_id: str) -> list[dict[str, Any]]:
         with self.db.read_connection() as conn:
             return [dict(row) for row in conn.execute("SELECT * FROM assets WHERE chat_id = ?", (chat_id,))]

@@ -40,6 +40,7 @@ from backend.audio_engine.voice_studio import (
     sanitize_spanish_dialogue_for_f5,
     verify_tts_lines_intelligibility_offline,
 )
+from backend.core.output_organizer import build_organized_output_path
 from backend.core.series_pipeline import normalize_spanish_text_for_tts
 from backend.db.chat_showrunner import (
     ChatSeriesShowrunner,
@@ -1063,7 +1064,13 @@ async def run_chat_story_pipeline(
                     if m_res.get("generated") and cand_music.exists():
                         music_path = cand_music
 
-            final_out = orch.settings.outputs_dir / f"{gen_id}.mp4"
+            final_out, final_rel_path = build_organized_output_path(
+                data_dir=orch.settings.data_path,
+                category="historias_chat",
+                title_or_prompt=plan.story_title_es or user_prompt,
+                gen_id=gen_id,
+                ext=".mp4",
+            )
             shutil.copy2(silent_mp4, final_out)
             if aligned_dialogue or foley_path is not None or music_path is not None:
                 await asyncio.to_thread(
@@ -1099,8 +1106,8 @@ async def run_chat_story_pipeline(
                 chat_id=chat_id,
                 asset_type="video",
                 role="output",
-                file_path=f"outputs/{final_out.name}",
-                original_filename=f"kronos_chat_{gen_id[:8]}.mp4",
+                file_path=final_rel_path,
+                original_filename=final_out.name,
                 mime_type="video/mp4",
                 width=final_w,
                 height=final_h,
@@ -1112,7 +1119,14 @@ async def run_chat_story_pipeline(
             # ── Render Automatic Cover / Thumbnail PNG (0 VRAM) & Register in Season Memory (`series_episodes`) ──
             thumbnail_asset: dict[str, Any] | None = None
             with contextlib.suppress(Exception):
-                cand_thumb = orch.settings.outputs_dir / f"{gen_id}_cover.png"
+                cand_thumb, thumb_rel_path = build_organized_output_path(
+                    data_dir=orch.settings.data_path,
+                    category="historias_chat",
+                    title_or_prompt=plan.story_title_es or user_prompt,
+                    gen_id=gen_id,
+                    ext=".png",
+                    suffix="portada",
+                )
                 lead_char = plan.characters[0]
                 hero_photo = next((p for p in photo_paths.values() if p is not None and p.exists()), None)
                 await asyncio.to_thread(
@@ -1134,8 +1148,8 @@ async def run_chat_story_pipeline(
                         chat_id=chat_id,
                         asset_type="image",
                         role="reference",
-                        file_path=f"outputs/{cand_thumb.name}",
-                        original_filename=f"kronos_chat_portada_{gen_id[:8]}.png",
+                        file_path=thumb_rel_path,
+                        original_filename=cand_thumb.name,
                         mime_type="image/png",
                         width=t_w,
                         height=t_h,
