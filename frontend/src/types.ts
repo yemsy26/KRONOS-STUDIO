@@ -386,3 +386,97 @@ export interface SeriesEpisodeRecord {
   chat_id: string | null;
   created_at: string;
 }
+
+export interface DailyShowrunnerCastMember {
+  slug: string;
+  name: string;
+  full_name: string;
+  side: "left" | "right";
+  gender: "female" | "male" | "neutral";
+  personality_es: string;
+  writing_style_es: string;
+}
+
+export interface DailyShowrunnerConfig {
+  id: string;
+  slug: string;
+  title: string;
+  platform: string;
+  tone: string;
+  min_duration_s: number;
+  max_duration_s: number;
+  aspect_ratio: "9:16" | "16:9";
+  cast: DailyShowrunnerCastMember[];
+  active: boolean;
+}
+
+export interface DailyEpisodeLogRecord {
+  id: string;
+  showrunner_slug: string;
+  dia: string;
+  episodio_num: number;
+  protagonista_problema: string;
+  fenomeno: string;
+  ubicacion_casa: string;
+  hubo_invitado: boolean;
+  invitado_tipo: string;
+  invitado_quien: string;
+  gancho_resumen: string;
+  firma_tematica_hash: string;
+  rol_padres_es: string;
+  estado_grupo_es: string;
+  resumen_ejecutivo_es: string;
+  created_at: string;
+}
+
+export interface DailyRotationPreview {
+  showrunner_slug: string;
+  dia: string;
+  episodio_num: number;
+  protagonista_slug: string;
+  protagonista_name: string;
+  fenomeno: string;
+  ubicacion_casa: string;
+  include_guest: boolean;
+  guest_type: string;
+  guest_description_es: string;
+  blocked_protagonist: string;
+  blocked_phenomenon: string;
+  blocked_location: string;
+  blocked_guest_type: string;
+  next_suggested_rotation: Record<string, string>;
+}
+
+export interface DailyShowrunnerState {
+  seeded: boolean;
+  showrunner: DailyShowrunnerConfig;
+  history: DailyEpisodeLogRecord[];
+  history_json: Array<Record<string, unknown>>;
+  next_rotation: DailyRotationPreview;
+  daily_prompt_es: string;
+}
+
+export interface ShowrunnerContractPayload {
+  metadata: {
+    serie: string;
+    dia_o_fecha: string;
+    episodio_num: number;
+    protagonista_problema: string;
+    fenomeno: string;
+    ubicacion_casa: string;
+    hubo_invitado: { activo: boolean; tipo: string; quien: string };
+    gancho_resumen: string;
+    firma_tematica_hash: string;
+  };
+  guion_bloques: Array<{
+    rango: string;
+    bloque: string;
+    titulo: string;
+    mensajes: string[];
+  }>;
+  registro_actualizado: {
+    nuevo_episodio: Record<string, unknown>;
+    proxima_rotacion_sugerida: Record<string, string>;
+  };
+  resumen_ejecutivo_es: string;
+}

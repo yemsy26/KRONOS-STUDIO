@@ -5,6 +5,7 @@ import type {
   ChatSummary,
   ChatThread,
   CreativeFormatId,
+  DailyShowrunnerState,
   DetailerCapabilities,
   ExportRecord,
   GenerationParamsOverride,
@@ -359,6 +360,22 @@ export const api = {
   deleteSeriesEpisodes: (seriesSlug: string) =>
     requestJson<{ deleted: boolean; series_slug: string; removed_count: number }>(
       `/api/series/episodes/${encodeURIComponent(seriesSlug)}`,
+      { method: "DELETE" },
+    ),
+  getDailyShowrunner: (slug?: string): Promise<DailyShowrunnerState> => {
+    const q = slug ? `?slug=${encodeURIComponent(slug)}` : "";
+    return requestJson<DailyShowrunnerState>(`/api/series/showrunner${q}`);
+  },
+  seedDefaultShowrunner: (overwriteCast = false): Promise<DailyShowrunnerState> =>
+    requestJson<DailyShowrunnerState>(
+      `/api/series/showrunner/seed-default?overwrite_cast=${overwriteCast ? "true" : "false"}`,
+      { method: "POST" },
+    ),
+  deleteDailyEpisode: (
+    episodeId: string,
+  ): Promise<{ deleted: boolean; id: string; state: DailyShowrunnerState }> =>
+    requestJson<{ deleted: boolean; id: string; state: DailyShowrunnerState }>(
+      `/api/series/showrunner/episodes/${encodeURIComponent(episodeId)}`,
       { method: "DELETE" },
     ),
 };

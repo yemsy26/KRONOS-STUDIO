@@ -40,6 +40,14 @@ from backend.audio_engine.voice_studio import (
     sanitize_spanish_dialogue_for_f5,
 )
 from backend.core.series_pipeline import normalize_spanish_text_for_tts
+from backend.db.chat_showrunner import (
+    ChatSeriesShowrunner,
+    DailyEpisodeRecord,
+    DailyRotationPlan,
+    build_daily_output_contract,
+    compute_rotation_constraints,
+    compute_thematic_hash,
+)
 from backend.image_engine import (
     MediaGenerationCancelledError,
     PipelineProgressEvent,
@@ -57,6 +65,7 @@ from backend.llm.chat_story_director import (
     ChatCharacterSpec,
     ChatStoryIntent,
     default_voice_description,
+    group_messages_into_five_blocks,
     plan_chat_story,
 )
 
@@ -208,39 +217,101 @@ async def run_chat_story_pipeline(
                     update={"aspect_ratio": prior_episodes[-1].aspect_ratio}
                 )
 
-            # Build recurring Chat Story cast from saved Biblia characters created for Chat Stories
-            # (keeps the exact same protagonists, avatars, and voices across episodes for channel identity!)
-            recurring_chat_entities = [
-                e
-                for e in saved_entities
-                if e.voice_speaker_id.startswith(("chat_", "voice:"))
-                and not e.presenter_loop_path
-            ][:3]
-            recurring_cast: list[ChatCharacterSpec] = []
-            for idx_r, ent in enumerate(recurring_chat_entities):
-                linked_slug = (
-                    ent.voice_speaker_id.removeprefix("voice:").strip()
-                    if ent.voice_speaker_id.startswith("voice:")
-                    else None
-                )
-                safe_vdesc = (
-                    ent.voice_description.strip()
-                    if len(ent.voice_description.strip()) >= 12
-                    else default_voice_description(ent.gender, idx_r)
-                )
-                recurring_cast.append(
-                    ChatCharacterSpec(
-                        name=ent.name,
-                        slug=ent.slug,
-                        side="right" if idx_r == len(recurring_chat_entities) - 1 and len(recurring_chat_entities) >= 2 else "left",
-                        name_color_hex=WHATSAPP_NAME_PALETTE[idx_r % len(WHATSAPP_NAME_PALETTE)],
-                        gender=ent.gender,
-                        personality_es=ent.personality_es,
-                        avatar_prompt_en=ent.visual_prompt_en,
-                        voice_description=safe_vdesc,
-                        linked_voice_slug=linked_slug,
+            # ── Daily Series Showrunner (Anti-Repetition Engine) when triggered ──
+            active_showrunner: ChatSeriesShowrunner | None = None
+            daily_rotation: DailyRotationPlan | None = None
+            if chat_intent.is_daily_episode:
+                active_showrunner = orch.chat_showrunner.get_active_showrunner()
+                if active_showrunner is None:
+                    active_showrunner = orch.chat_showrunner.seed_default_teen_horror_series(
+                        orch.series_bible,
+                        overwrite_cast_entities=False,
                     )
-                )
+                    saved_entities = orch.series_bible.list_entities(kind="character")
+                    char_names = tuple(e.name for e in saved_entities)
+                daily_history = orch.chat_showrunner.list_episodes(active_showrunner.slug)
+                daily_rotation = compute_rotation_constraints(active_showrunner, daily_history)
+                if not chat_intent.explicit_aspect_requested:
+                    effective_intent = effective_intent.model_copy(
+                        update={"aspect_ratio": active_showrunner.aspect_ratio}
+                    )
+
+            # Build recurring Chat Story cast:
+            # - If Daily Showrunner is active, use its fixed cast synced with user edits from Biblia -> Personajes
+            # - Otherwise reuse saved Chat Story characters from Biblia for channel identity
+            ent_by_slug_stage1 = {e.slug: e for e in saved_entities}
+            recurring_cast: list[ChatCharacterSpec] = []
+            if active_showrunner is not None and active_showrunner.cast:
+                for idx_r, member in enumerate(active_showrunner.cast):
+                    ent = ent_by_slug_stage1.get(member.slug)
+                    linked_slug = (
+                        ent.voice_speaker_id.removeprefix("voice:").strip()
+                        if (ent is not None and ent.voice_speaker_id.startswith("voice:"))
+                        else None
+                    )
+                    pers = (
+                        ent.personality_es.strip()
+                        if (ent is not None and ent.personality_es.strip())
+                        else member.personality_es
+                    )
+                    raw_vd = (
+                        ent.voice_description.strip()
+                        if (ent is not None and len(ent.voice_description.strip()) >= 12)
+                        else member.voice_description
+                    )
+                    safe_vdesc = (
+                        raw_vd
+                        if len(raw_vd.strip()) >= 12
+                        else default_voice_description(member.gender, idx_r)
+                    )
+                    recurring_cast.append(
+                        ChatCharacterSpec(
+                            name=ent.name if ent is not None else member.name,
+                            slug=member.slug,
+                            side=member.side,
+                            name_color_hex=WHATSAPP_NAME_PALETTE[idx_r % len(WHATSAPP_NAME_PALETTE)],
+                            gender=ent.gender if ent is not None else member.gender,
+                            personality_es=pers,
+                            avatar_prompt_en=(
+                                ent.visual_prompt_en
+                                if (ent is not None and ent.visual_prompt_en.strip())
+                                else member.avatar_prompt_en
+                            ),
+                            voice_description=safe_vdesc,
+                            linked_voice_slug=linked_slug,
+                        )
+                    )
+            else:
+                recurring_chat_entities = [
+                    e
+                    for e in saved_entities
+                    if e.voice_speaker_id.startswith(("chat_", "voice:"))
+                    and not e.presenter_loop_path
+                ][:3]
+                for idx_r, ent in enumerate(recurring_chat_entities):
+                    linked_slug = (
+                        ent.voice_speaker_id.removeprefix("voice:").strip()
+                        if ent.voice_speaker_id.startswith("voice:")
+                        else None
+                    )
+                    safe_vdesc = (
+                        ent.voice_description.strip()
+                        if len(ent.voice_description.strip()) >= 12
+                        else default_voice_description(ent.gender, idx_r)
+                    )
+                    recurring_cast.append(
+                        ChatCharacterSpec(
+                            name=ent.name,
+                            slug=ent.slug,
+                            side="right" if idx_r == len(recurring_chat_entities) - 1 and len(recurring_chat_entities) >= 2 else "left",
+                            name_color_hex=WHATSAPP_NAME_PALETTE[idx_r % len(WHATSAPP_NAME_PALETTE)],
+                            gender=ent.gender,
+                            personality_es=ent.personality_es,
+                            avatar_prompt_en=ent.visual_prompt_en,
+                            voice_description=safe_vdesc,
+                            linked_voice_slug=linked_slug,
+                        )
+                    )
 
             await orch.vram.prepare_for_llm(provider)
             llm_client = orch.get_llm_client(provider)
@@ -259,6 +330,8 @@ async def run_chat_story_pipeline(
                         available_voice_names=voice_names,
                         known_character_names=char_names,
                         prior_episodes=prior_episodes,
+                        showrunner=active_showrunner,
+                        rotation=daily_rotation,
                     )
                     provider, model_id = cand_prov, cand_model
                     llm_client = c_client
@@ -277,6 +350,8 @@ async def run_chat_story_pipeline(
                     available_voice_names=voice_names,
                     known_character_names=char_names,
                     prior_episodes=prior_episodes,
+                    showrunner=active_showrunner,
+                    rotation=daily_rotation,
                 )
 
             # Free LLM VRAM before TTS / avatars
@@ -378,11 +453,11 @@ async def run_chat_story_pipeline(
                     voice_refs[sid] = bank_refs[sid]
                     reused_voices[char.name] = f"cast:{char.name}"
 
-            # Build spoken dialogue lines for `message` and `photo` bubbles (clean Spanish phonetic hygiene)
+            # Build spoken dialogue lines for `message`, `photo`, and `voice_note` bubbles (clean Spanish phonetic hygiene)
             spoken_indices: list[int] = []
             spoken_specs: list[DialogueLine] = []
             for idx_m, msg in enumerate(plan.messages):
-                if msg.kind not in ("message", "photo"):
+                if msg.kind not in ("message", "photo", "voice_note"):
                     continue
                 sid = speaker_ids.get(msg.speaker) or next(iter(speaker_ids.values()))
                 clean_txt = sanitize_spanish_dialogue_for_f5(
@@ -629,10 +704,21 @@ async def run_chat_story_pipeline(
                     if ln is not None and ln.duration_s > 0.2:
                         speech_start = round(cursor_s + 0.14, 3)
                         aligned_dialogue.append(ln.model_copy(update={"start_s": speech_start}))
+                        if msg.kind == "voice_note":
+                            dur_sec_int = max(1, round(float(ln.duration_s)))
+                            plan.messages[idx_m] = msg.model_copy(
+                                update={"voice_duration_label": f"{dur_sec_int // 60}:{dur_sec_int % 60:02d}"}
+                            )
                         seg_dur = round(0.14 + float(ln.duration_s) + float(msg.pause_after_s), 3)
                     else:
                         words = max(3, len(msg.text_es.split()))
-                        seg_dur = round(max(1.4, words / 2.6 + float(msg.pause_after_s)), 3)
+                        est_s = max(1.4, words / 2.6)
+                        if msg.kind == "voice_note":
+                            dur_sec_int = max(2, round(est_s))
+                            plan.messages[idx_m] = msg.model_copy(
+                                update={"voice_duration_label": f"{dur_sec_int // 60}:{dur_sec_int % 60:02d}"}
+                            )
+                        seg_dur = round(est_s + float(msg.pause_after_s), 3)
                     message_durations_s.append(seg_dur)
                     cursor_s += seg_dur
 
@@ -972,6 +1058,48 @@ async def run_chat_story_pipeline(
                 chat_id=chat_id,
             )
 
+            # ── Daily Showrunner Anti-Repetition Persistence & 4-Part Output Contract ──
+            showrunner_contract: dict[str, Any] | None = None
+            if active_showrunner is not None and daily_rotation is not None:
+                five_blocks = group_messages_into_five_blocks(plan.messages)
+                gancho_es = plan.gancho_resumen_es or plan.hook_quote_es or plan.messages[0].text_es
+                thematic_hash = compute_thematic_hash(
+                    protagonist=daily_rotation.protagonista_slug,
+                    phenomenon=daily_rotation.fenomeno,
+                    location=daily_rotation.ubicacion_casa,
+                    hook_summary=gancho_es,
+                )
+                draft_ep = DailyEpisodeRecord(
+                    showrunner_slug=active_showrunner.slug,
+                    dia=daily_rotation.dia,
+                    episodio_num=daily_rotation.episodio_num,
+                    protagonista_problema=daily_rotation.protagonista_slug,
+                    fenomeno=daily_rotation.fenomeno,
+                    ubicacion_casa=daily_rotation.ubicacion_casa,
+                    hubo_invitado=daily_rotation.include_guest,
+                    invitado_tipo=daily_rotation.guest_type if daily_rotation.include_guest else "",
+                    invitado_quien=plan.invitado_quien if daily_rotation.include_guest else "",
+                    gancho_resumen=gancho_es,
+                    firma_tematica_hash=thematic_hash,
+                    rol_padres_es=plan.rol_padres_es or "Reglas nocturnas de padres y tensión por no despertarlos.",
+                    estado_grupo_es=plan.estado_grupo_es or "El grupo quedó en alerta con cierre en alto.",
+                    proxima_rotacion=daily_rotation.next_suggested_rotation,
+                    script_blocks=five_blocks,
+                    generation_id=gen_id,
+                    chat_id=chat_id,
+                )
+                showrunner_contract = build_daily_output_contract(
+                    showrunner=active_showrunner,
+                    rotation=daily_rotation,
+                    episode=draft_ep,
+                    blocks=five_blocks,
+                )
+                orch.chat_showrunner.record_episode(
+                    draft_ep.model_copy(
+                        update={"resumen_ejecutivo_es": showrunner_contract["resumen_ejecutivo_es"]}
+                    )
+                )
+
             final_params: dict[str, Any] = {
                 "width": final_w,
                 "height": final_h,
@@ -981,6 +1109,9 @@ async def run_chat_story_pipeline(
                 "modality": "video",
                 "creative_format": "chat_story",
                 "chat_story": True,
+                "daily_episode": bool(showrunner_contract is not None),
+                "showrunner_slug": active_showrunner.slug if active_showrunner is not None else None,
+                "showrunner_contract": showrunner_contract,
                 "story_title": plan.story_title_es,
                 "series_slug": recorded_ep.series_slug,
                 "episode_number": recorded_ep.episode_number,
@@ -990,6 +1121,7 @@ async def run_chat_story_pipeline(
                 "layout_mode": plan.layout_mode,
                 "characters": [c.name for c in plan.characters],
                 "message_count": len(plan.messages),
+                "voice_notes": sum(1 for m in plan.messages if m.kind == "voice_note"),
                 "in_chat_photos": len([p for p in photo_paths.values() if p is not None]),
                 "reused_voices": reused_voices,
                 "saved_cast_voices": saved_voice_slug_by_char,
@@ -1015,13 +1147,18 @@ async def run_chat_story_pipeline(
                 if recorded_ep.episode_number >= 2
                 else ""
             )
+            assistant_text = (
+                showrunner_contract["resumen_ejecutivo_es"]
+                if showrunner_contract is not None
+                else (
+                    f"{plan.assistant_reply_es}{part_note} Elenco guardado en Biblia: {cast_str} "
+                    f"({len(plan.messages)} mensajes · {final_dur_ms / 1000.0:.1f}s @ {final_fps} fps · {final_w}×{final_h})."
+                )
+            )
             assistant_msg = orch.repo.add_message(
                 chat_id=chat_id,
                 role="assistant",
-                content=(
-                    f"{plan.assistant_reply_es}{part_note} Elenco guardado en Biblia: {cast_str} "
-                    f"({len(plan.messages)} mensajes · {final_dur_ms / 1000.0:.1f}s @ {final_fps} fps · {final_w}×{final_h})."
-                ),
+                content=assistant_text,
             )
             total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
             orch.repo.update_generation(

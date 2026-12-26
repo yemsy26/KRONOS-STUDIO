@@ -160,3 +160,51 @@ CREATE TABLE IF NOT EXISTS series_voices (
 
 CREATE INDEX IF NOT EXISTS idx_series_voices_updated
     ON series_voices (updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS chat_series_showrunners (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    platform TEXT NOT NULL DEFAULT 'Facebook',
+    tone TEXT NOT NULL DEFAULT '',
+    min_duration_s INTEGER NOT NULL DEFAULT 300,
+    max_duration_s INTEGER NOT NULL DEFAULT 600,
+    aspect_ratio TEXT NOT NULL DEFAULT '9:16',
+    cast_json TEXT NOT NULL DEFAULT '[]',
+    guest_pool_json TEXT NOT NULL DEFAULT '[]',
+    phenomena_pool_json TEXT NOT NULL DEFAULT '[]',
+    locations_pool_json TEXT NOT NULL DEFAULT '[]',
+    rules_json TEXT NOT NULL DEFAULT '{}',
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_daily_episodes (
+    id TEXT PRIMARY KEY,
+    showrunner_slug TEXT NOT NULL,
+    dia TEXT NOT NULL,
+    episodio_num INTEGER NOT NULL DEFAULT 1,
+    protagonista_problema TEXT NOT NULL,
+    fenomeno TEXT NOT NULL,
+    ubicacion_casa TEXT NOT NULL,
+    hubo_invitado INTEGER NOT NULL DEFAULT 0,
+    invitado_tipo TEXT NOT NULL DEFAULT '',
+    invitado_quien TEXT NOT NULL DEFAULT '',
+    gancho_resumen TEXT NOT NULL DEFAULT '',
+    firma_tematica_hash TEXT NOT NULL DEFAULT '',
+    rol_padres_es TEXT NOT NULL DEFAULT '',
+    estado_grupo_es TEXT NOT NULL DEFAULT '',
+    resumen_ejecutivo_es TEXT NOT NULL DEFAULT '',
+    proxima_rotacion_json TEXT NOT NULL DEFAULT '{}',
+    script_blocks_json TEXT NOT NULL DEFAULT '[]',
+    generation_id TEXT NOT NULL DEFAULT '',
+    chat_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_daily_episodes_slug
+    ON chat_daily_episodes (showrunner_slug, episodio_num DESC);
+
+CREATE INDEX IF NOT EXISTS idx_chat_daily_episodes_dia
+    ON chat_daily_episodes (showrunner_slug, dia DESC);

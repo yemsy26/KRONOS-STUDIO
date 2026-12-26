@@ -18,6 +18,11 @@ from backend.audio_engine.voice_studio import (
     prepare_voice_sample_wav,
     transcribe_voice_sample_offline,
 )
+from backend.db.chat_showrunner import (
+    ChatSeriesShowrunner,
+    ShowrunnerCastMember,
+    ShowrunnerGuestArchetype,
+)
 from backend.db.series_bible import EntityKind, SeriesEntity, SeriesVoice, VoiceSourceKind
 
 router = APIRouter(prefix="/api/series", tags=["series"])
@@ -40,6 +45,20 @@ class DesignVoiceRequest(BaseModel):
     voice_description: str = Field(min_length=4, max_length=320)
     gender: Literal["female", "male", "neutral"] = "neutral"
     sample_text: str = Field(default=DEFAULT_RECORDING_GUIDE_ES, max_length=260)
+
+
+class UpsertShowrunnerRequest(BaseModel):
+    slug: str = Field(default="chat_terror_adolescente", max_length=64)
+    title: str = Field(min_length=2, max_length=120)
+    platform: str = Field(default="Facebook", max_length=48)
+    tone: str = Field(default="", max_length=280)
+    min_duration_s: int = Field(default=300, ge=60, le=960)
+    max_duration_s: int = Field(default=600, ge=60, le=960)
+    aspect_ratio: Literal["9:16", "16:9"] = "9:16"
+    cast: list[ShowrunnerCastMember] | None = None
+    guest_pool: list[ShowrunnerGuestArchetype] | None = None
+    phenomena_pool: list[str] | None = None
+    locations_pool: list[str] | None = None
 
 
 def _serialize_entity(container: ContainerDep, ent: SeriesEntity) -> dict[str, Any]:
@@ -453,3 +472,86 @@ async def import_series_bible_zip(
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     return counts
+
+
+# ── Daily Series Showrunner (Anti-Repetition Engine + 5-Block Contract) ──
+
+
+def _serialize_showrunner_state(container: ContainerDep, slug: str | None = None) -> dict[str, Any]:
+    existing = (
+        container.chat_showrunner.get_by_slug(slug)
+        if slug
+        else container.chat_showrunner.get_active_showrunner()
+    )
+    sr, history, rotation = container.chat_showrunner.get_rotation_preview(slug)
+    return {
+        "seeded": existing is not None,
+        "showrunner": sr.model_dump(),
+        "history": [ep.model_dump() for ep in history],
+        "history_json": [ep.to_compact_history_entry() for ep in history],
+        "next_rotation": rotation.model_dump(),
+        "daily_prompt_es": (
+            f"Genera el episodio de hoy de {sr.title} ({sr.min_duration_s // 60}-{sr.max_duration_s // 60} min) "
+            "respetando el historial anti-repetición, rotando roles, fenómeno y ubicación, manteniendo la voz de cada personaje."
+        ),
+    }
+
+
+@router.get("/showrunner")
+async def get_daily_showrunner_state(
+    container: ContainerDep,
+    slug: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Return active Daily Chat Series showrunner, episode history JSON, and next anti-repetition rotation."""
+    return _serialize_showrunner_state(container, slug)
+
+
+@router.post("/showrunner/seed-default")
+async def seed_default_showrunner(
+    container: ContainerDep,
+    overwrite_cast: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Seed 'Chat Terror Adolescente' and ensure Cami, Teo, and Luqui exist in Biblia -> Personajes."""
+    saved = container.chat_showrunner.seed_default_teen_horror_series(
+        container.series_bible,
+        overwrite_cast_entities=overwrite_cast,
+    )
+    return _serialize_showrunner_state(container, saved.slug)
+
+
+@router.put("/showrunner")
+async def update_daily_showrunner(
+    payload: UpsertShowrunnerRequest,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    """Create or update the active Daily Series Showrunner configuration."""
+    current, _, _ = container.chat_showrunner.get_rotation_preview(payload.slug)
+    updated = ChatSeriesShowrunner(
+        slug=payload.slug,
+        title=payload.title.strip(),
+        platform=payload.platform.strip() or "Facebook",
+        tone=payload.tone.strip() or current.tone,
+        min_duration_s=payload.min_duration_s,
+        max_duration_s=max(payload.min_duration_s, payload.max_duration_s),
+        aspect_ratio=payload.aspect_ratio,
+        cast=payload.cast if payload.cast is not None else current.cast,
+        guest_pool=payload.guest_pool if payload.guest_pool is not None else current.guest_pool,
+        phenomena_pool=payload.phenomena_pool if payload.phenomena_pool is not None else current.phenomena_pool,
+        locations_pool=payload.locations_pool if payload.locations_pool is not None else current.locations_pool,
+        rules=current.rules,
+        active=True,
+    )
+    saved = container.chat_showrunner.upsert_showrunner(updated)
+    return _serialize_showrunner_state(container, saved.slug)
+
+
+@router.delete("/showrunner/episodes/{episode_id}")
+async def delete_daily_showrunner_episode(
+    episode_id: str,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    """Remove an episode from the Daily Series anti-repetition log."""
+    deleted = container.chat_showrunner.delete_episode(episode_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Episodio diario no encontrado.")
+    return {"deleted": True, "id": episode_id, "state": _serialize_showrunner_state(container)}

@@ -313,13 +313,17 @@ def _measure_and_draw_bubble(
     pad_bot = 16
     max_bubble_w = int(strip_w - margin_x * 2 - avatar_size - gap_avatar - 24)
     is_photo = msg.kind == "photo"
+    is_voice = msg.kind == "voice_note"
     photo_w = min(max_bubble_w - 28, int(strip_w * 0.62)) if is_photo else 0
     photo_h = int(photo_w * 0.68) if is_photo else 0
+    voice_bar_h = 62 if is_voice else 0
+    voice_min_w = min(max_bubble_w - pad_x * 2, 430) if is_voice else 0
     max_text_w = max(240, (photo_w - 16) if is_photo else (max_bubble_w - pad_x * 2 - 20))
 
+    display_text = f"🎙️ {msg.text_es}" if is_voice and not msg.text_es.startswith("🎙") else msg.text_es
     lines = _wrap_mixed_text(
         probe,
-        msg.text_es,
+        display_text,
         max_width=max_text_w,
         text_font=text_font,
         emoji_font=emoji_font,
@@ -346,15 +350,18 @@ def _measure_and_draw_bubble(
     content_w = max(
         name_w + 40,
         photo_w,
+        voice_min_w,
         max_line_w,
         (last_line_w + meta_w + 16) if inline_ts else max(max_line_w, meta_w + 20),
     )
     bubble_w = min(max_bubble_w, max(260, content_w + (28 if is_photo else pad_x * 2)))
     photo_block_h = (photo_h + 14) if is_photo else 0
-    bubble_h = pad_top + name_h + 10 + photo_block_h + text_block_h + (0 if inline_ts else ts_h + 6) + pad_bot
+    voice_block_h = (voice_bar_h + 12) if is_voice else 0
+    reaction_extra_h = 20 if msg.reaction_emoji else 0
+    bubble_h = pad_top + name_h + 10 + photo_block_h + voice_block_h + text_block_h + (0 if inline_ts else ts_h + 6) + pad_bot
 
     if canvas is None:
-        return max(bubble_h, avatar_size if show_tail_and_avatar else bubble_h)
+        return max(bubble_h + reaction_extra_h, avatar_size if show_tail_and_avatar else (bubble_h + reaction_extra_h))
 
     y0 = y_top + y_offset_anim
     is_right = char.side == "right"
@@ -420,6 +427,53 @@ def _measure_and_draw_bubble(
             layer.alpha_composite(draw_photo, (inner_x, cur_y))
         cur_y += photo_h + 14
 
+    # Authentic WhatsApp voice-note player bar (`[AUDIO: ...]`) with play triangle, waveform & duration
+    if is_voice:
+        vn_x0 = bx0 + pad_x
+        vn_x1 = bx1 - pad_x
+        vn_cy = cur_y + voice_bar_h // 2
+        play_r = 22
+        play_cx = vn_x0 + play_r
+        accent_play = (18, 140, 126, 255) if is_right else (37, 211, 102, 255)
+        ld.ellipse(
+            (play_cx - play_r, vn_cy - play_r, play_cx + play_r, vn_cy + play_r),
+            fill=accent_play,
+        )
+        # Crisp white play triangle
+        ld.polygon(
+            [
+                (play_cx - 6, vn_cy - 10),
+                (play_cx - 6, vn_cy + 10),
+                (play_cx + 11, vn_cy),
+            ],
+            fill=(255, 255, 255, 255),
+        )
+        dur_lbl = (msg.voice_duration_label or "0:04").strip()
+        dur_bb = ld.textbbox((0, 0), dur_lbl, font=time_font)
+        dur_w = max(36, dur_bb[2] - dur_bb[0])
+        dur_h = max(18, dur_bb[3] - dur_bb[1])
+        ld.text((vn_x1 - dur_w, vn_cy - dur_h // 2 - dur_bb[1]), dur_lbl, font=time_font, fill=(84, 101, 111, 255))
+
+        # Waveform vertical bars + active scrubber dot
+        wf_x0 = play_cx + play_r + 16
+        wf_x1 = vn_x1 - dur_w - 16
+        wf_span = max(80, wf_x1 - wf_x0)
+        bar_step = 9
+        n_bars = max(10, wf_span // bar_step)
+        pattern = (0.35, 0.72, 0.95, 0.55, 0.85, 0.42, 0.98, 0.65, 0.48, 0.90, 0.60, 0.38, 0.82, 0.52)
+        active_bars = int(n_bars * 0.42)
+        for bi in range(n_bars):
+            bx_bar = wf_x0 + bi * bar_step
+            if bx_bar + 4 > wf_x1:
+                break
+            amp = pattern[(bi + msg.index * 3) % len(pattern)]
+            half_h = max(4, int(amp * 19))
+            bar_col = (83, 189, 235, 255) if bi <= active_bars else (164, 178, 186, 255)
+            ld.rounded_rectangle((bx_bar, vn_cy - half_h, bx_bar + 4, vn_cy + half_h), radius=2, fill=bar_col)
+        dot_x = wf_x0 + active_bars * bar_step
+        ld.ellipse((dot_x - 6, vn_cy - 6, dot_x + 6, vn_cy + 6), fill=(83, 189, 235, 255))
+        cur_y += voice_bar_h + 12
+
     # Message text lines + color emojis
     for ln in lines:
         _draw_mixed_line(
@@ -439,6 +493,18 @@ def _measure_and_draw_bubble(
     if is_right:
         _draw_double_check(ld, ts_x + ts_w + 8, ts_y + 3, scale=1.15)
 
+    # Optional floating WhatsApp reaction pill at bottom corner
+    if msg.reaction_emoji:
+        rx = (bx0 + 22) if is_right else (bx1 - 68)
+        ry = by1 - 12
+        ld.rounded_rectangle((rx, ry + 2, rx + 48, ry + 36), radius=16, fill=(100, 100, 100, 55))
+        ld.rounded_rectangle((rx, ry, rx + 48, ry + 34), radius=16, fill=(255, 255, 255, 250), outline=(224, 224, 224, 255), width=2)
+        if emoji_font is not None:
+            try:
+                ld.text((rx + 10, ry + 5), msg.reaction_emoji[:2], font=emoji_font, embedded_color=True)
+            except TypeError:
+                ld.text((rx + 12, ry + 4), msg.reaction_emoji[:2], font=time_font, fill=(17, 27, 33, 255))
+
     # Circular avatar
     if show_tail_and_avatar and avatar_img is not None:
         av_y = by0 + 4
@@ -451,7 +517,7 @@ def _measure_and_draw_bubble(
             layer.alpha_composite(avatar_img, (av_x, av_y))
 
     canvas.alpha_composite(layer)
-    return max(bubble_h, avatar_size if show_tail_and_avatar else bubble_h)
+    return max(bubble_h + reaction_extra_h, avatar_size if show_tail_and_avatar else (bubble_h + reaction_extra_h))
 
 
 def _draw_system_pill(

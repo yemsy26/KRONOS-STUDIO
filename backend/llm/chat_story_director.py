@@ -9,6 +9,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from backend.db.chat_showrunner import (
+    FIVE_BLOCK_TIMESTAMPS,
+    ChatSeriesShowrunner,
+    DailyRotationPlan,
+)
 from backend.db.series_bible import SeriesEpisode, slugify_entity_name
 from backend.llm.base import BaseLLMClient, ChatMessageInput
 from backend.llm.series_director import strip_production_directives_for_script
@@ -67,6 +72,16 @@ _CHAT_STORY_STRONG_RE = re.compile(
     r"video\s+(?:de|estilo)\s+(?:whatsapp|chat|mensajes)|"
     r"estilo\s+whatsapp|chat\s+grupal|mensajes\s+de\s+whatsapp|"
     r"chat\s+story|texting\s+story"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_DAILY_EPISODE_RE = re.compile(
+    r"\b("
+    r"episodio\s+de\s+hoy|cap[ií]tulo\s+de\s+hoy|video\s+de\s+hoy|"
+    r"episodio\s+diario|ejecuci[oó]n\s+diaria|serie\s+diaria|"
+    r"chat\s+terror\s+adolescente|respetando\s+el\s+historial|"
+    r"rotando\s+roles|contrato\s+de\s+salida"
     r")\b",
     re.IGNORECASE,
 )
@@ -144,6 +159,7 @@ class ChatStoryIntent(BaseModel):
     wants_photos: bool = True
     wants_new_cast: bool = False
     is_continuation: bool = False
+    is_daily_episode: bool = False
     requested_part_number: int | None = None
     reason: str = ""
 
@@ -163,16 +179,19 @@ class ChatCharacterSpec(BaseModel):
 
 
 class ChatMessageItem(BaseModel):
-    """One bubble, in-chat photo, or group system event in the chat timeline."""
+    """One bubble, voice note, in-chat photo, or group system event in the chat timeline."""
 
     index: int = 0
-    kind: Literal["message", "system_event", "photo"] = "message"
+    kind: Literal["message", "system_event", "photo", "voice_note"] = "message"
     speaker: str = ""
     text_es: str
     spoken_es: str = ""
     photo_prompt_en: str = ""
     timestamp_label: str = "20:00"
     pause_after_s: float = 0.35
+    block_label: str = ""
+    reaction_emoji: str = ""
+    voice_duration_label: str = "0:04"
 
 
 class ChatStoryPlan(BaseModel):
@@ -191,6 +210,11 @@ class ChatStoryPlan(BaseModel):
     music_prompt_en: str = ""
     assistant_reply_es: str = ""
     reasoning_es: str = ""
+    is_daily_episode: bool = False
+    rol_padres_es: str = ""
+    estado_grupo_es: str = ""
+    invitado_quien: str = ""
+    gancho_resumen_es: str = ""
 
 
 def strip_emojis_for_tts(text: str) -> str:
@@ -294,11 +318,12 @@ def detect_chat_story_request(
         return ChatStoryIntent(enabled=False)
 
     explicit = force_format == "chat_story"
-    matched = bool(_CHAT_STORY_STRONG_RE.search(raw))
+    is_daily = bool(_DAILY_EPISODE_RE.search(raw))
+    matched = bool(_CHAT_STORY_STRONG_RE.search(raw)) or is_daily
     if not explicit and (not matched or has_input_media or has_mask):
         return ChatStoryIntent(enabled=False)
 
-    if _HORROR_RE.search(raw):
+    if is_daily or _HORROR_RE.search(raw):
         genre: ChatStoryGenre = "horror"
     elif _COMEDY_RE.search(raw):
         genre = "comedy"
@@ -315,11 +340,11 @@ def detect_chat_story_request(
     aspect: Literal["9:16", "16:9"] = "16:9" if _LANDSCAPE_RE.search(raw) else "9:16"
     layout: ChatStoryLayout = "full_chat" if _FULL_CHAT_RE.search(raw) else "viral_strip"
 
-    target_s = 65
+    target_s = 360 if is_daily else 65
     m_min = _MINUTES_RE.search(raw)
     m_sec = _SECONDS_RE.search(raw)
     if m_min:
-        # Supports long 10–14+ minute viral stories (capped safely at 16 min = 960s)
+        # Supports long 5–16 minute viral stories (capped safely at 16 min = 960s)
         target_s = max(30, min(960, int(m_min.group(1)) * 60))
     elif m_sec:
         target_s = max(20, min(960, int(m_sec.group(1))))
@@ -351,9 +376,13 @@ def detect_chat_story_request(
                 requested_part = 2
 
     reason = (
-        f"Historia de Chat estilo WhatsApp ({genre}, {aspect}, ~{target_s}s)"
-        if explicit
-        else f"Historia de Chat detectada automáticamente ({genre}, {aspect}, ~{target_s}s)"
+        f"Episodio diario anti-repetición ({genre}, {aspect}, ~{target_s}s)"
+        if is_daily
+        else (
+            f"Historia de Chat estilo WhatsApp ({genre}, {aspect}, ~{target_s}s)"
+            if explicit
+            else f"Historia de Chat detectada automáticamente ({genre}, {aspect}, ~{target_s}s)"
+        )
     )
     return ChatStoryIntent(
         enabled=True,
@@ -366,6 +395,7 @@ def detect_chat_story_request(
         wants_photos=wants_photos,
         wants_new_cast=wants_new_cast,
         is_continuation=is_continuation,
+        is_daily_episode=is_daily,
         requested_part_number=requested_part,
         reason=reason,
     )
@@ -544,19 +574,25 @@ def _normalize_messages(
             continue
         raw_kind = str(rm.get("kind") or "message").strip().lower()
         if raw_kind in ("system_event", "system", "event"):
-            kind: Literal["message", "system_event", "photo"] = "system_event"
+            kind: Literal["message", "system_event", "photo", "voice_note"] = "system_event"
         elif raw_kind in ("photo", "image", "foto") and allow_photos and photos_used < max_photos_remaining:
             kind = "photo"
+        elif raw_kind in ("voice_note", "audio", "nota_de_voz", "voice"):
+            kind = "voice_note"
         else:
             kind = "message"
 
         text_es = re.sub(r"\s+", " ", str(rm.get("text_es") or rm.get("text") or "").strip())
         if kind == "photo" and not text_es:
             text_es = "Miren lo que acabo de fotografiar 😱" if genre in ("horror", "suspense") else "Miren esta foto 😂"
+        if kind == "voice_note" and not text_es:
+            text_es = "Oigan, escuchen esto en voz baja, no puedo hablar fuerte."
         if not text_es:
             continue
         text_es = text_es[:180]
         raw_spk = str(rm.get("speaker") or "").strip()
+        raw_block = re.sub(r"\s+", " ", str(rm.get("block_label") or "").strip())[:48]
+        raw_react = str(rm.get("reaction_emoji") or "").strip()[:4]
         photo_prompt = ""
         if kind == "system_event":
             speaker = ""
@@ -568,12 +604,14 @@ def _normalize_messages(
                 or char_by_slug.get(slugify_entity_name(raw_spk))
                 or default_speakers[(start_index + len(out)) % len(default_speakers)]
             )
-            spoken_es = strip_emojis_for_tts(text_es) or text_es
+            explicit_spoken = re.sub(r"\s+", " ", str(rm.get("spoken_es") or "").strip())[:200]
+            spoken_es = strip_emojis_for_tts(explicit_spoken or text_es) or text_es
             raw_pause = rm.get("pause_after_s")
+            default_pause = 0.65 if kind == "photo" else (0.48 if kind == "voice_note" else 0.32)
             try:
-                pause_s = max(0.18, min(1.25, float(raw_pause))) if raw_pause is not None else (0.65 if kind == "photo" else 0.32)
+                pause_s = max(0.18, min(1.25, float(raw_pause))) if raw_pause is not None else default_pause
             except (TypeError, ValueError):
-                pause_s = 0.65 if kind == "photo" else 0.32
+                pause_s = default_pause
             if kind == "photo":
                 cand_pp = str(rm.get("photo_prompt_en") or "").strip()[:240]
                 photo_prompt = cand_pp if len(cand_pp) >= 20 else default_photo_by_genre[genre]
@@ -592,9 +630,59 @@ def _normalize_messages(
                 photo_prompt_en=photo_prompt,
                 timestamp_label=ts_raw,
                 pause_after_s=pause_s,
+                block_label=raw_block,
+                reaction_emoji=raw_react,
             )
         )
     return out
+
+
+def group_messages_into_five_blocks(messages: list[ChatMessageItem]) -> list[dict[str, Any]]:
+    """Group chat messages cleanly into the exact 5 timestamped narrative blocks for the Output Contract."""
+    canonical = [f"{ts} {lbl}" for ts, lbl in FIVE_BLOCK_TIMESTAMPS]
+    buckets: dict[str, list[str]] = {label: [] for label in canonical}
+    total = max(1, len(messages))
+    # Proportional narrative cutoffs matching 0:45 / 2:30 / 5:00 / 8:00 / 10:00
+    cutoffs = (0.10, 0.30, 0.56, 0.84, 1.01)
+
+    for idx, msg in enumerate(messages):
+        chosen_bucket = ""
+        if msg.block_label:
+            low_b = msg.block_label.lower()
+            for c_lbl in canonical:
+                key_word = c_lbl.split(" ", 1)[1].split("/")[0].lower()
+                if key_word in low_b or c_lbl.split(" ", 1)[0] in low_b:
+                    chosen_bucket = c_lbl
+                    break
+        if not chosen_bucket:
+            frac = idx / float(total)
+            for bi, cut in enumerate(cutoffs):
+                if frac < cut:
+                    chosen_bucket = canonical[bi]
+                    break
+            else:
+                chosen_bucket = canonical[-1]
+
+        react = f" [Reacción: {msg.reaction_emoji}]" if msg.reaction_emoji else ""
+        if msg.kind == "system_event":
+            line = f"[SISTEMA] {msg.text_es}"
+        elif msg.kind == "voice_note":
+            line = f"{msg.speaker}: [AUDIO ({msg.voice_duration_label}): {msg.text_es}]{react}"
+        elif msg.kind == "photo":
+            line = f"{msg.speaker}: [FOTO: {msg.photo_prompt_en[:90]}] {msg.text_es}{react}"
+        else:
+            line = f"{msg.speaker}: {msg.text_es}{react}"
+        buckets[chosen_bucket].append(line)
+
+    return [
+        {
+            "rango": ts,
+            "bloque": lbl,
+            "titulo": f"{ts} {lbl}",
+            "mensajes": buckets[f"{ts} {lbl}"],
+        }
+        for ts, lbl in FIVE_BLOCK_TIMESTAMPS
+    ]
 
 
 def _fallback_chat_story(
@@ -604,6 +692,8 @@ def _fallback_chat_story(
     preferred_cast: list[ChatCharacterSpec] | None = None,
     available_voice_names: tuple[str, ...] = (),
     prior_episodes: list[SeriesEpisode] | None = None,
+    showrunner: ChatSeriesShowrunner | None = None,
+    rotation: DailyRotationPlan | None = None,
 ) -> ChatStoryPlan:
     clean_topic = strip_production_directives_for_script(user_prompt)[:90] or "algo inexplicable"
     chars = list(preferred_cast or []) or generate_unique_studio_cast(
@@ -612,10 +702,82 @@ def _fallback_chat_story(
     )
     c0, c1, c2 = chars[0].name, chars[1].name, chars[-1].name
     part_num = (
-        intent.requested_part_number
-        if intent.requested_part_number is not None
-        else ((max(e.episode_number for e in prior_episodes) + 1) if prior_episodes else 1)
+        rotation.episodio_num
+        if rotation is not None
+        else (
+            intent.requested_part_number
+            if intent.requested_part_number is not None
+            else ((max(e.episode_number for e in prior_episodes) + 1) if prior_episodes else 1)
+        )
     )
+
+    if showrunner is not None and rotation is not None:
+        prot = rotation.protagonista_name
+        others = [c.name for c in chars if c.name != prot]
+        s_skeptic = next((c.name for c in chars if c.slug == "cami"), others[0] if others else c0)
+        s_super = next((c.name for c in chars if c.slug == "luqui"), others[-1] if others else c2)
+        if s_skeptic == prot and others:
+            s_skeptic = others[0]
+        if s_super in (prot, s_skeptic) and len(others) >= 2:
+            s_super = others[-1]
+        guest_name = (
+            "Número Desconocido"
+            if rotation.guest_type == "numero_desconocido_intruso"
+            else ("Santi del Cole" if rotation.guest_type == "conocido_del_colegio" else "Primo Dani")
+        )
+        raw_lines = [
+            {"kind": "message", "speaker": prot, "block_label": "0:00-0:45 Gancho", "text_es": f"oigan xfa contesten ya, paso algo en {rotation.ubicacion_casa.lower()} 😨", "spoken_es": f"Oigan, por favor contesten ya, pasó algo en {rotation.ubicacion_casa.lower()}."},
+            {"kind": "message", "speaker": prot, "block_label": "0:00-0:45 Gancho", "text_es": f"juro q vi {rotation.fenomeno.lower()}", "spoken_es": f"Juro que vi {rotation.fenomeno.lower()}."},
+            {"kind": "message", "speaker": s_skeptic, "block_label": "0:45-2:30 Negación/Comedia", "text_es": "Son las dos de la mañana, si mis papás escuchan vibrar el celular me lo confiscan un mes 🙄", "reaction_emoji": "😂"},
+            {"kind": "message", "speaker": s_super, "block_label": "0:45-2:30 Negación/Comedia", "text_es": "NO TE MUEVAS, eso es clásico de portal doméstico, tráete sal de la cocina YA 💀", "spoken_es": "No te muevas, eso es clásico de portal doméstico, tráete sal de la cocina ya."},
+            {"kind": "message", "speaker": s_skeptic, "block_label": "0:45-2:30 Negación/Comedia", "text_es": "Si riega sal en el piso su mamá le va a dar un susto peor que cualquier fantasma."},
+            {"kind": "voice_note", "speaker": prot, "block_label": "2:30-5:00 Escalada/Prueba", "text_es": "Escuchen bajito, no puedo hablar fuerte porque mi papá duerme al lado y eso volvió a sonar.", "spoken_es": "Escuchen bajito, no puedo hablar fuerte porque mi papá duerme al lado y eso volvió a sonar.", "reaction_emoji": "😱"},
+            {
+                "kind": "photo" if intent.wants_photos else "message",
+                "speaker": prot,
+                "block_label": "2:30-5:00 Escalada/Prueba",
+                "text_es": f"Miren la foto q saque en {rotation.ubicacion_casa.lower()}, diganme q no estoy loco 😰",
+                "spoken_es": f"Miren la foto que saqué en {rotation.ubicacion_casa.lower()}, díganme que no estoy loco.",
+                "photo_prompt_en": f"candid dark handheld smartphone flash photo inside a Latin American house showing eerie subtle clue of {rotation.fenomeno} in {rotation.ubicacion_casa}, realistic low light phone grain, no text",
+            },
+            {"kind": "message", "speaker": s_super, "block_label": "5:00-8:00 Caos/Clímax", "text_es": "YA LO VI EN LA ESQUINA DE LA FOTO, CIERRA CON SEGURO PERO SIN HACER RUIDO 😱", "spoken_es": "Ya lo vi en la esquina de la foto, cierra con seguro pero sin hacer ruido."},
+            {"kind": "message", "speaker": s_skeptic, "block_label": "5:00-8:00 Caos/Clímax", "text_es": "Espera, eso no puede ser sombra del mueble, ¿quién más está despierto en tu casa?"},
+        ]
+        if rotation.include_guest:
+            raw_lines.extend([
+                {"kind": "system_event", "block_label": "5:00-8:00 Caos/Clímax", "text_es": f"{guest_name} se unió usando el enlace del grupo"},
+                {"kind": "message", "speaker": s_skeptic, "block_label": "5:00-8:00 Caos/Clímax", "text_es": f"¿Quién pasó el link del grupo a {guest_name}? Nadie abrió nada aquí 😰"},
+                {"kind": "system_event", "block_label": "8:00-10:00 Cierre en alto", "text_es": f"{guest_name} salió del grupo"},
+            ])
+        raw_lines.extend([
+            {"kind": "message", "speaker": prot, "block_label": "8:00-10:00 Cierre en alto", "text_es": "Mi mamá gritó desde el pasillo que apague la luz o mañana sin celular, pero la luz estaba apagada... 😨", "spoken_es": "Mi mamá gritó desde el pasillo que apague la luz o mañana sin celular, pero la luz estaba apagada.", "reaction_emoji": "💀"},
+            {"kind": "message", "speaker": s_super, "block_label": "8:00-10:00 Cierre en alto", "text_es": "Nadie duerme hoy, nos vemos mañana en el recreo con el cargador al cien."},
+        ])
+        messages = _normalize_messages(raw_lines, chars, allow_photos=intent.wants_photos, genre="horror")
+        return ChatStoryPlan(
+            story_title_es=f"Ep {rotation.episodio_num}: {rotation.fenomeno[:42]}",
+            series_slug=showrunner.slug,
+            part_number=rotation.episodio_num,
+            group_name_es="Los de Siempre 👻",
+            hook_quote_es=messages[0].text_es,
+            genre="horror",
+            aspect_ratio=intent.aspect_ratio,
+            layout_mode=intent.layout_mode,
+            characters=chars,
+            messages=messages,
+            music_prompt_en="",
+            assistant_reply_es=f"Episodio #{rotation.episodio_num} de {showrunner.title} listo con rotación anti-repetición.",
+            reasoning_es="Guión diario 5 bloques horror-comedy con notas de voz y prueba fotográfica.",
+            is_daily_episode=True,
+            rol_padres_es="Los padres duermen cerca y amenazan con quitar el celular si escuchan ruido nocturno.",
+            estado_grupo_es=(
+                f"Entró y salió {guest_name}; el grupo quedó en alerta hasta el día siguiente."
+                if rotation.include_guest
+                else "El grupo base quedó en alerta con el misterio sin resolver en la luz apagada."
+            ),
+            invitado_quien=guest_name if rotation.include_guest else "",
+            gancho_resumen_es=f"{prot} descubre {rotation.fenomeno.lower()} en {rotation.ubicacion_casa.lower()}.",
+        )
 
     if intent.genre == "comedy":
         raw_lines: list[dict[str, Any]] = [
@@ -688,26 +850,35 @@ async def plan_chat_story(
     available_voice_names: tuple[str, ...] = (),
     known_character_names: tuple[str, ...] = (),
     prior_episodes: list[SeriesEpisode] | None = None,
+    showrunner: ChatSeriesShowrunner | None = None,
+    rotation: DailyRotationPlan | None = None,
 ) -> ChatStoryPlan:
     """Plan a punchy viral Spanish WhatsApp group chat story (1 to 16 min via multi-act chaining).
 
-    - Reuses `recurring_cast` automatically for channel consistency unless user asks for a new cast
-      or names custom characters in the prompt.
-    - Supports `kind: "photo"` bubbles with realistic smartphone snapshots at peak story twists.
-    - Supports `prior_episodes` for seamless `Parte 2` / `Parte 3` story continuations.
+    - When `showrunner` + `rotation` are provided, enforces the Daily Series Showrunner contract:
+      5 timestamped blocks, anti-repetition locks, parent-house rules, optional rotating guest,
+      `voice_note` (`[AUDIO: ...]`) + `photo` bubbles, and screen-vs-TTS phonetic separation.
     """
     clean_prompt = strip_production_directives_for_script(user_prompt) or user_prompt.strip()
 
     # Estimate total messages: ~4.0s per punchy WhatsApp line (speech + beat pause)
     est_total_msgs = max(10, min(240, round(intent.target_duration_s / 4.0)))
     max_per_act = 22
-    num_acts = max(1, min(12, (est_total_msgs + max_per_act - 1) // max_per_act))
-    msgs_per_act = max(10, min(max_per_act, round(est_total_msgs / num_acts)))
+    if showrunner is not None and rotation is not None:
+        # Daily Showrunner uses exact 5 narrative blocks (scales smoothly from 1 min test to 10 min full ep)
+        num_acts = 5 if intent.target_duration_s >= 180 else max(1, min(5, (est_total_msgs + max_per_act - 1) // max_per_act))
+    else:
+        num_acts = max(1, min(12, (est_total_msgs + max_per_act - 1) // max_per_act))
+    msgs_per_act = max(8, min(max_per_act, round(est_total_msgs / num_acts)))
 
     part_num = (
-        intent.requested_part_number
-        if intent.requested_part_number is not None
-        else ((max(e.episode_number for e in prior_episodes) + 1) if prior_episodes else 1)
+        rotation.episodio_num
+        if rotation is not None
+        else (
+            intent.requested_part_number
+            if intent.requested_part_number is not None
+            else ((max(e.episode_number for e in prior_episodes) + 1) if prior_episodes else 1)
+        )
     )
     continuity_block = ""
     if prior_episodes:
@@ -790,17 +961,66 @@ async def plan_chat_story(
         "mystery": "Intriguing detective-style group clues leading to an unexpected revelation.",
     }[intent.genre]
 
+    showrunner_block = ""
+    if showrunner is not None and rotation is not None:
+        guest_dir = (
+            f"INCLUDE ROTATING GUEST TODAY: type=`{rotation.guest_type}` ({rotation.guest_description_es}). "
+            "Introduce them via a WhatsApp `system_event` (added/joined) and optionally have them leave or stay ominously. "
+            'Fill `"invitado_quien"` with their short name/label.'
+            if rotation.include_guest
+            else 'NO EXTERNAL GUEST TODAY: stick strictly to the core cast and set `"invitado_quien": ""`.'
+        )
+        blocked_str = ", ".join(
+            x
+            for x in (
+                f"protagonist={rotation.blocked_protagonist}" if rotation.blocked_protagonist else "",
+                f"phenomenon={rotation.blocked_phenomenon}" if rotation.blocked_phenomenon else "",
+                f"location={rotation.blocked_location}" if rotation.blocked_location else "",
+            )
+            if x
+        ) or "none (Episode #1)"
+        prev_hooks = "; ".join(rotation.used_hooks[-6:]) or "none"
+        showrunner_block = (
+            f"\nDAILY SHOWRUNNER SERIES CONTRACT ('{showrunner.title}' — {showrunner.platform}):\n"
+            f"- TONE: {showrunner.tone}\n"
+            f"- EPISODE #{rotation.episodio_num} ({rotation.dia})\n"
+            f"- MANDATORY TODAY'S ROTATION:\n"
+            f"  * Protagonist experiencing the problem: {rotation.protagonista_name}\n"
+            f"  * Paranormal phenomenon: {rotation.fenomeno}\n"
+            f"  * House location: {rotation.ubicacion_casa}\n"
+            f"  * {guest_dir}\n"
+            f"- BLOCKED FROM YESTERDAY (FORBIDDEN TODAY): {blocked_str}\n"
+            f"- PREVIOUS HOOKS NEVER TO REPEAT: {prev_hooks}\n"
+            f"- PARENTS RULE: All characters live with their parents! Naturally weave parent rules/curfew/fear of waking mom or dad into the comedy & tension.\n"
+            "- 5 MANDATORY NARRATIVE BLOCKS (set `block_label` on every message):\n"
+            "  * `0:00-0:45 Gancho`\n"
+            "  * `0:45-2:30 Negación/Comedia`\n"
+            "  * `2:30-5:00 Escalada/Prueba`\n"
+            "  * `5:00-8:00 Caos/Clímax`\n"
+            "  * `8:00-10:00 Cierre en alto`\n"
+            '- VOICE NOTES & REACTIONS: Include at least 1 `"kind": "voice_note"` bubble (whispered/nervous audio) and optional `"reaction_emoji"` ("😂", "😱", "💀") on funniest/scariest lines.\n'
+            '- SCREEN TEXT vs CLEAN VOICE (`spoken_es`): In `text_es`, preserve each character\'s authentic WhatsApp style (e.g. Teo short bursts/typos, Luqui dramatic CAPS, Cami neat sarcasm). ALWAYS also write `"spoken_es"` in clean, properly punctuated natural Spanish (no ALL CAPS, no typos, no `!!!`) so text-to-speech pronounces every word clearly!\n'
+        )
+
     c0_name = seed_cast[0].name
     c1_name = seed_cast[1].name
+    extra_daily_json = (
+        '  "rol_padres_es": "1 sentence explaining how parents influenced the episode",\n'
+        '  "estado_grupo_es": "1 sentence describing group status/guest & final twist",\n'
+        '  "invitado_quien": "Short name of guest if included today, else empty string",\n'
+        '  "gancho_resumen_es": "1 crisp sentence summarizing today\'s unique hook",\n'
+        if (showrunner is not None and rotation is not None)
+        else ""
+    )
     sys_act1 = (
         "You are an original viral Spanish WhatsApp Chat Story scriptwriter.\n"
         "Follow the user's exact story idea, plot twists, and tone faithfully in natural spoken Spanish.\n"
         f"GENRE: {intent.genre} — {genre_rules}\n"
         f"ACT STRUCTURE: This is Act 1 of {num_acts}. Target {msgs_per_act} messages in this act.\n"
-        f"{continuity_block}{cast_directive}\n"
+        f"{continuity_block}{showrunner_block}{cast_directive}\n"
         "STRICT RULES:\n"
         "1. Write ONLY natural, clear, properly punctuated Spanish WhatsApp lines (5 to 18 words per bubble — fast back-and-forth!).\n"
-        "   - ALWAYS use proper Spanish punctuation (`¿...?`, commas, periods). NEVER use ALL CAPS shouting, `!!!`, `???`, or `...` ellipsis!\n"
+        "   - ALWAYS provide clean Spanish in `spoken_es` with proper punctuation (`¿...?`, commas, periods) and NO ALL-CAPS shouting or `!!!`.\n"
         "2. Frequently let one speaker send 2 consecutive short messages in a row (for realistic stacked WhatsApp bubbles).\n"
         "3. Use expressive emojis sparingly on ~35% of bubbles (😨 😱 😂 😭 💀 👀 😡 🤔 😰).\n"
         f"{photo_rule}\n"
@@ -817,10 +1037,11 @@ async def plan_chat_story(
         '  "music_prompt_en": "",\n'
         '  "assistant_reply_es": "1 short enthusiastic Spanish sentence summarizing the story",\n'
         '  "reasoning_es": "1 short Spanish sentence on cast & pacing",\n'
+        f"{extra_daily_json}"
         f'  "characters": [\n{cast_json_lines}\n  ],\n'
         '  "messages": [\n'
-        f'    {{"kind": "message", "speaker": "{c0_name}", "text_es": "No van a creer lo que acaba de pasar 😨", "timestamp_label": "20:00", "pause_after_s": 0.30}},\n'
-        f'    {{"kind": "message", "speaker": "{c1_name}", "text_es": "¿Qué pasó ahora? Cuenta rápido", "timestamp_label": "20:00", "pause_after_s": 0.25}}\n'
+        f'    {{"kind": "message", "speaker": "{c0_name}", "block_label": "0:00-0:45 Gancho", "text_es": "No van a creer lo que acaba de pasar 😨", "spoken_es": "No van a creer lo que acaba de pasar.", "reaction_emoji": "", "timestamp_label": "20:00", "pause_after_s": 0.30}},\n'
+        f'    {{"kind": "voice_note", "speaker": "{c1_name}", "block_label": "0:00-0:45 Gancho", "text_es": "Oigan, escuchen esto en voz baja.", "spoken_es": "Oigan, escuchen esto en voz baja.", "reaction_emoji": "😱", "timestamp_label": "20:00", "pause_after_s": 0.40}}\n'
         "  ]\n"
         "}"
     )
@@ -847,6 +1068,8 @@ async def plan_chat_story(
             preferred_cast=seed_cast,
             available_voice_names=available_voice_names,
             prior_episodes=prior_episodes,
+            showrunner=showrunner,
+            rotation=rotation,
         )
 
     characters = _normalize_characters(
@@ -877,17 +1100,22 @@ async def plan_chat_story(
         cast_names = ", ".join(c.name for c in characters)
         can_photo_this_act = intent.wants_photos and photos_so_far < max_total_photos
         photo_act_hint = (
-            'You may include at most 1 `"kind": "photo"` bubble with `"photo_prompt_en"` if a major visual reveal happens.'
+            'You may include at most 1 `"kind": "photo"` bubble with `"photo_prompt_en"` if a major visual reveal happens, plus `"kind": "voice_note"` for whispered audios.'
             if can_photo_this_act
-            else 'Use only `"message"` and `"system_event"`.'
+            else 'Use `"message"`, `"voice_note"`, and `"system_event"`.'
         )
+        block_act_hint = ""
+        if showrunner is not None and rotation is not None and act_num <= len(FIVE_BLOCK_TIMESTAMPS):
+            b_ts, b_lbl = FIVE_BLOCK_TIMESTAMPS[act_num - 1]
+            block_act_hint = f'THIS ACT IS BLOCK "{b_ts} {b_lbl}". Set `"block_label": "{b_ts} {b_lbl}"` on every message.\n'
         sys_cont = (
             f"Continue the SAME Spanish WhatsApp Chat Story seamlessly.\n"
-            f"ACT {act_num} OF {num_acts}. "
+            f"ACT {act_num} OF {num_acts}. {block_act_hint}"
             f"{'Bring the story to a memorable twist and final punchline/cliffhanger.' if is_final else 'Develop new twists, escalating tension/humor, and keep viewers deeply hooked without repeating earlier lines.'}\n"
             f"Target {msgs_per_act} NEW messages. Use ONLY these exact character names: {cast_names}.\n"
             f"Continue timestamps naturally from {last_clock}. {photo_act_hint}\n"
-            'Return ONLY valid JSON: {"messages": [{"kind": "message"|"system_event"|"photo", "speaker": "...", "text_es": "...", "photo_prompt_en": "", "timestamp_label": "20:03", "pause_after_s": 0.30}]}'
+            'ALWAYS include clean Spanish `"spoken_es"` (no ALL CAPS or typos) alongside screen `"text_es"`.\n'
+            'Return ONLY valid JSON: {"messages": [{"kind": "message"|"voice_note"|"system_event"|"photo", "speaker": "...", "block_label": "...", "text_es": "...", "spoken_es": "...", "reaction_emoji": "", "photo_prompt_en": "", "timestamp_label": "20:03", "pause_after_s": 0.30}]}'
         )
         try:
             res_act = await llm_client.chat(
@@ -926,6 +1154,8 @@ async def plan_chat_story(
             preferred_cast=seed_cast,
             available_voice_names=available_voice_names,
             prior_episodes=prior_episodes,
+            showrunner=showrunner,
+            rotation=rotation,
         )
 
     music_prompt = ""
@@ -937,8 +1167,12 @@ async def plan_chat_story(
         )
 
     story_title = str(data1.get("story_title_es") or "Historia de Chat").strip()[:64]
-    series_slug = prior_episodes[0].series_slug if prior_episodes else slugify_entity_name(story_title)
-    first_spoken = next((m.text_es for m in all_messages if m.kind in ("message", "photo")), story_title)
+    series_slug = (
+        showrunner.slug
+        if showrunner is not None
+        else (prior_episodes[0].series_slug if prior_episodes else slugify_entity_name(story_title))
+    )
+    first_spoken = next((m.text_es for m in all_messages if m.kind in ("message", "photo", "voice_note")), story_title)
     hook_quote = str(data1.get("hook_quote_es") or "").strip()[:90] or first_spoken[:90]
 
     return ChatStoryPlan(
@@ -958,4 +1192,9 @@ async def plan_chat_story(
             or "Historia de chat lista con elenco original, voces consistentes y burbujas sincronizadas."
         ),
         reasoning_es=str(data1.get("reasoning_es") or "").strip()[:240],
+        is_daily_episode=bool(showrunner is not None and rotation is not None),
+        rol_padres_es=str(data1.get("rol_padres_es") or "").strip()[:220],
+        estado_grupo_es=str(data1.get("estado_grupo_es") or "").strip()[:220],
+        invitado_quien=str(data1.get("invitado_quien") or "").strip()[:60],
+        gancho_resumen_es=str(data1.get("gancho_resumen_es") or hook_quote).strip()[:180],
     )

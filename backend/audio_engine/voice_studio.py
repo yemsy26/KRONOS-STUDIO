@@ -22,9 +22,22 @@ VOICE_CALIBRATION_SENTENCE_ES = (
 DEFAULT_RECORDING_GUIDE_ES = VOICE_CALIBRATION_SENTENCE_ES
 
 
+_TEEN_CHAT_EXPANSIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bxfa\b", re.IGNORECASE), "por favor"),
+    (re.compile(r"\b(?:xq|pq|xk)\b", re.IGNORECASE), "porque"),
+    (re.compile(r"\btb\b", re.IGNORECASE), "también"),
+    (re.compile(r"\bq\b", re.IGNORECASE), "qué"),
+    (re.compile(r"\bpa\b", re.IGNORECASE), "para"),
+    (re.compile(r"\bntp\b", re.IGNORECASE), "no te preocupes"),
+    (re.compile(r"\btqm\b", re.IGNORECASE), "te quiero mucho"),
+)
+
+
 def sanitize_spanish_dialogue_for_f5(text: str) -> str:
     """Clean casual Spanish WhatsApp/chat text so F5-TTS articulates every word cleanly without clipping.
 
+    - Expands casual teen WhatsApp shorthand ('q', 'xfa', 'xq', 'tb') into full Spanish words for TTS
+      without altering the on-screen WhatsApp bubble text.
     - Converts ALL-CAPS shouting ('CORRE YA') to natural case so F5-TTS never screams or spells letters.
     - Replaces ellipsis ('...', '…') with gentle comma pauses and collapses '!!!'/'???'/'?!'.
     - Converts harsh '!' to '.' so loud emphasis never distorts vocal folds.
@@ -33,6 +46,8 @@ def sanitize_spanish_dialogue_for_f5(text: str) -> str:
     out = (text or "").strip()
     if not out:
         return ""
+    for pat, repl in _TEEN_CHAT_EXPANSIONS:
+        out = pat.sub(repl, out)
     out = out.replace("…", ", ")
     out = re.sub(r"\.{2,}", ", ", out)
     out = re.sub(r"[?!]{2,}", "?", out)

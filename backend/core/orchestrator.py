@@ -61,6 +61,7 @@ from backend.core.profiles import (
 )
 from backend.core.series_pipeline import run_hybrid_series_pipeline
 from backend.core.vram_manager import InsufficientMemoryError, VRAMManager
+from backend.db.chat_showrunner import ChatShowrunnerStore
 from backend.db.repository import KronosRepository
 from backend.db.series_bible import (
     EntityKind,
@@ -275,11 +276,15 @@ class KronosOrchestrator:
         upscaler_client: LocalVideoUpscalerClient | None = None,
         voice_bank: ChatVoiceBank | None = None,
         series_bible: SeriesBibleStore | None = None,
+        chat_showrunner: ChatShowrunnerStore | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.repo = repository
         self.series_bible: SeriesBibleStore = series_bible or SeriesBibleStore(
             self.repo.db, self.settings.data_path
+        )
+        self.chat_showrunner: ChatShowrunnerStore = chat_showrunner or ChatShowrunnerStore(
+            self.repo.db
         )
         self.vram = vram_manager or VRAMManager(self.settings)
         self.lmstudio: BaseLLMClient = lmstudio_client or LMStudioClient(self.settings)

@@ -1,6 +1,8 @@
 import {
   BookOpen,
+  Calendar,
   Check,
+  Copy,
   Download,
   Film,
   Image as ImageIcon,
@@ -21,6 +23,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type {
+  DailyShowrunnerState,
   SeriesEntityRecord,
   SeriesEpisodeRecord,
   SeriesVoiceRecord,
@@ -31,7 +34,7 @@ interface SeriesBibleDrawerProps {
   onInsertPrompt: (snippet: string) => void;
 }
 
-type DrawerTab = "entities" | "voices" | "seasons";
+type DrawerTab = "entities" | "voices" | "daily" | "seasons";
 type VoiceCreateMode = "record" | "upload" | "design";
 type GenderOption = "neutral" | "female" | "male";
 
@@ -48,6 +51,8 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
   const [entities, setEntities] = useState<SeriesEntityRecord[]>([]);
   const [voices, setVoices] = useState<SeriesVoiceRecord[]>([]);
   const [episodes, setEpisodes] = useState<SeriesEpisodeRecord[]>([]);
+  const [showrunner, setShowrunner] = useState<DailyShowrunnerState | null>(null);
+  const [copiedJson, setCopiedJson] = useState(false);
   const [guideTextEs, setGuideTextEs] = useState(
     "Hola, soy la voz oficial de este canal y hoy te voy a explicar paso a paso cómo funciona esta historia.",
   );
@@ -122,10 +127,11 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [ents, vData, eps] = await Promise.all([
+      const [ents, vData, eps, sr] = await Promise.all([
         api.listSeriesEntities(),
         api.listSeriesVoices(),
         api.listSeriesEpisodes(),
+        api.getDailyShowrunner().catch(() => null),
       ]);
       setEntities(ents);
       setVoices(vData.voices);
@@ -134,6 +140,7 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
         setVoiceRefText((prev) => prev || vData.guide_text_es);
       }
       setEpisodes(eps);
+      if (sr) setShowrunner(sr);
     } finally {
       setLoading(false);
     }
@@ -484,6 +491,49 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
     }
   };
 
+  const handleSeedDailyShowrunner = async (overwrite = false) => {
+    setBusyKey("sr:seed");
+    setNotice(null);
+    try {
+      const state = await api.seedDefaultShowrunner(overwrite);
+      setShowrunner(state);
+      const ents = await api.listSeriesEntities();
+      setEntities(ents);
+      setNotice({
+        kind: "ok",
+        text: `Serie "${state.showrunner.title}" activada con Cami, Teo y Luqui listos en Personajes.`,
+      });
+    } catch (err) {
+      setNotice({
+        kind: "err",
+        text: err instanceof Error ? err.message : "No se pudo activar la serie diaria.",
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDeleteDailyEp = async (epId: string) => {
+    setBusyKey(`sr:del:${epId}`);
+    try {
+      const res = await api.deleteDailyEpisode(epId);
+      setShowrunner(res.state);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleCopyHistoryJson = async () => {
+    if (!showrunner) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(showrunner.history_json, null, 2));
+      setCopiedJson(true);
+      window.setTimeout(() => setCopiedJson(false), 1800);
+    } catch {
+      // clipboard blocked
+    }
+  };
+
   // Group episodes by series_slug for clean season cards
   const seasons = Array.from(
     episodes.reduce((map, ep) => {
@@ -557,23 +607,23 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
           </div>
         </div>
 
-        {/* Compact 3-tab navigation */}
-        <div className="grid grid-cols-3 gap-1 border-b border-slate-800/80 px-4 py-2.5">
+        {/* Compact 4-tab navigation */}
+        <div className="grid grid-cols-4 gap-1 border-b border-slate-800/80 px-3 py-2.5">
           <button
             type="button"
             onClick={() => setTab("entities")}
-            className={`rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+            className={`rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition ${
               tab === "entities"
                 ? "bg-amber-500/15 text-amber-200 ring-1 ring-amber-500/40"
                 : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
             }`}
           >
-            Personajes ({entities.length})
+            Elenco ({entities.length})
           </button>
           <button
             type="button"
             onClick={() => setTab("voices")}
-            className={`rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+            className={`rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition ${
               tab === "voices"
                 ? "bg-emerald-500/15 text-emerald-200 ring-1 ring-emerald-500/40"
                 : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
@@ -583,14 +633,25 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
           </button>
           <button
             type="button"
+            onClick={() => setTab("daily")}
+            className={`rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition ${
+              tab === "daily"
+                ? "bg-cyan-500/15 text-cyan-200 ring-1 ring-cyan-500/40"
+                : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
+            }`}
+          >
+            Serie Diaria
+          </button>
+          <button
+            type="button"
             onClick={() => setTab("seasons")}
-            className={`rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+            className={`rounded-lg px-1.5 py-1.5 text-[11px] font-medium transition ${
               tab === "seasons"
                 ? "bg-fuchsia-500/15 text-fuchsia-200 ring-1 ring-fuchsia-500/40"
                 : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
             }`}
           >
-            Temporadas ({seasons.length})
+            Series ({seasons.length})
           </button>
         </div>
 
@@ -1111,6 +1172,155 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                       </div>
                     );
                   })}
+                </div>
+              )}
+            </div>
+          ) : tab === "daily" ? (
+            <div className="space-y-3">
+              {showrunner ? (
+                <>
+                  <div className="rounded-xl border border-cyan-500/30 bg-[#10141d] p-3.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="inline-flex items-center gap-1 rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200">
+                          <Calendar className="h-3 w-3" />
+                          {showrunner.showrunner.platform} · {Math.round(showrunner.showrunner.min_duration_s / 60)}–{Math.round(showrunner.showrunner.max_duration_s / 60)} min
+                        </span>
+                        <h3 className="mt-1.5 text-xs font-semibold text-slate-100">
+                          {showrunner.showrunner.title}
+                        </h3>
+                        <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                          {showrunner.showrunner.tone}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Base Cast Chips */}
+                    <div className="mt-2.5 flex flex-wrap gap-1.5">
+                      {showrunner.showrunner.cast.map((m) => (
+                        <span
+                          key={m.slug}
+                          className="rounded-md border border-slate-700/80 bg-[#090b10] px-2 py-0.5 text-[10px] text-slate-200"
+                          title={m.personality_es}
+                        >
+                          {m.name} ({m.full_name || m.slug})
+                        </span>
+                      ))}
+                    </div>
+
+                    {/* Deterministic Anti-Repetition Next Rotation */}
+                    <div className="mt-3 rounded-lg border border-slate-800 bg-[#090b10] p-2.5 text-[11px]">
+                      <p className="font-semibold text-cyan-300">
+                        Rotación automática · Ep #{showrunner.next_rotation.episodio_num} ({showrunner.next_rotation.dia})
+                      </p>
+                      <div className="mt-1.5 space-y-1 text-slate-300">
+                        <p>
+                          <span className="text-slate-500">Protagonista:</span>{" "}
+                          <strong className="text-slate-100">{showrunner.next_rotation.protagonista_name}</strong>
+                        </p>
+                        <p>
+                          <span className="text-slate-500">Fenómeno:</span> {showrunner.next_rotation.fenomeno}
+                        </p>
+                        <p>
+                          <span className="text-slate-500">Ubicación:</span> {showrunner.next_rotation.ubicacion_casa}
+                        </p>
+                        <p>
+                          <span className="text-slate-500">Invitado:</span>{" "}
+                          {showrunner.next_rotation.include_guest
+                            ? showrunner.next_rotation.guest_type
+                            : "Ninguno hoy (solo base)"}
+                        </p>
+                      </div>
+                      {showrunner.next_rotation.blocked_protagonist && (
+                        <p className="mt-2 border-t border-slate-800/80 pt-1.5 text-[10px] text-amber-300/90">
+                          Bloqueado de ayer: {showrunner.next_rotation.blocked_protagonist} ·{" "}
+                          {showrunner.next_rotation.blocked_phenomenon}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onInsertPrompt(showrunner.daily_prompt_es);
+                          onClose();
+                        }}
+                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-cyan-500/20 px-3 py-1.5 text-xs font-medium text-cyan-100 ring-1 ring-cyan-500/40 transition hover:bg-cyan-500/30"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        Generar episodio de hoy
+                      </button>
+                      {!showrunner.seeded && (
+                        <button
+                          type="button"
+                          disabled={busyKey === "sr:seed"}
+                          onClick={() => void handleSeedDailyShowrunner(false)}
+                          className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-40"
+                        >
+                          Activar elenco
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Anti-Repetition History Log */}
+                  <div className="rounded-xl border border-slate-800/90 bg-[#10141d] p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-semibold text-slate-200">
+                        Historial anti-repetición ({showrunner.history.length})
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyHistoryJson()}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-[#090b10] px-2 py-1 text-[10px] text-slate-300 transition hover:border-cyan-500/40 hover:text-cyan-200"
+                      >
+                        {copiedJson ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                        {copiedJson ? "Copiado" : "Copiar JSON"}
+                      </button>
+                    </div>
+                    {showrunner.history.length === 0 ? (
+                      <p className="mt-2 text-[11px] text-slate-500">
+                        Aún no hay episodios diarios generados. Cada video se registra automáticamente con su hash para no repetir mañana.
+                      </p>
+                    ) : (
+                      <div className="mt-2 space-y-2">
+                        {[...showrunner.history].reverse().map((ep) => (
+                          <div
+                            key={ep.id}
+                            className="rounded-lg border border-slate-800/80 bg-[#090b10] p-2 text-[11px]"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="font-medium text-slate-200">
+                                Ep #{ep.episodio_num} · {ep.dia} ·{" "}
+                                <span className="text-cyan-300">{ep.protagonista_problema}</span>
+                              </span>
+                              <button
+                                type="button"
+                                disabled={busyKey === `sr:del:${ep.id}`}
+                                onClick={() => void handleDeleteDailyEp(ep.id)}
+                                className="rounded p-0.5 text-slate-500 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+                                title="Quitar del historial"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                            <p className="mt-0.5 text-[10px] text-slate-400">
+                              {ep.fenomeno} · {ep.ubicacion_casa}
+                            </p>
+                            <p className="mt-0.5 font-mono text-[10px] text-slate-500">
+                              hash:{ep.firma_tematica_hash}
+                              {ep.hubo_invitado ? ` · invitado:${ep.invitado_tipo}` : ""}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <div className="rounded-xl border border-slate-800 bg-[#090b10] p-4 text-center text-xs text-slate-400">
+                  No se pudo cargar la configuración de Serie Diaria.
                 </div>
               )}
             </div>

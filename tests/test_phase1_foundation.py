@@ -64,6 +64,8 @@ def test_database_wal_mode_and_idempotent_init(tmp_path: Path) -> None:
     assert info_first["schema_version"] == CURRENT_SCHEMA_VERSION
     assert info_first["tables"] == [
         "assets",
+        "chat_daily_episodes",
+        "chat_series_showrunners",
         "chats",
         "generation_stages",
         "generations",

@@ -22,6 +22,7 @@ import type {
   GenerationRecord,
   MessageRecord,
   PipelineProgressEvent,
+  ShowrunnerContractPayload,
 } from "../types";
 import { BeforeAfterCompare } from "./BeforeAfterCompare";
 import { ExportOptions } from "./ExportOptions";
@@ -470,7 +471,9 @@ function AssistantGenerationCard({
         )}
       </div>
 
-      <p className="mt-2.5 text-[13px] leading-relaxed text-slate-300">{message.content}</p>
+      <p className="mt-2.5 whitespace-pre-line text-[13px] leading-relaxed text-slate-300">
+        {message.content}
+      </p>
 
       {/* Output Visual (Video Player or Image / Before-After) */}
       {gen?.output_asset && (
@@ -645,6 +648,109 @@ function AssistantGenerationCard({
       )}
 
       {gen?.output_asset && <ExportOptions asset={gen.output_asset} params={gen.params} />}
+      {Boolean(gen?.params?.showrunner_contract) && (() => {
+        const contract = gen!.params.showrunner_contract as ShowrunnerContractPayload;
+        return (
+          <details className="mt-3 rounded-xl border border-cyan-500/30 bg-[#090b10] p-3 text-xs text-slate-300">
+            <summary className="flex cursor-pointer items-center justify-between gap-2 font-medium text-cyan-200">
+              <span>
+                Contrato Serie Diaria · Ep #{contract.metadata.episodio_num} ({contract.metadata.dia_o_fecha}) · hash:{contract.metadata.firma_tematica_hash}
+              </span>
+            </summary>
+            <div className="mt-3 space-y-3 text-[11px]">
+              {/* [1] METADATA */}
+              <div className="rounded-lg border border-slate-800 bg-[#10141d] p-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-cyan-300">[1] METADATA</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      copyText("sr_json", JSON.stringify(contract.registro_actualizado, null, 2))
+                    }
+                    className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-cyan-200"
+                  >
+                    {copiedKey === "sr_json" ? (
+                      <Check className="h-3 w-3 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    Copiar JSON
+                  </button>
+                </div>
+                <div className="mt-1.5 grid grid-cols-2 gap-1 text-slate-300">
+                  <div>
+                    <span className="text-slate-500">Protagonista:</span>{" "}
+                    {contract.metadata.protagonista_problema}
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Invitado:</span>{" "}
+                    {contract.metadata.hubo_invitado.activo
+                      ? `${contract.metadata.hubo_invitado.tipo} (${contract.metadata.hubo_invitado.quien})`
+                      : "Ninguno"}
+                  </div>
+                  <div className="col-span-2">
+                    <span className="text-slate-500">Fenómeno:</span> {contract.metadata.fenomeno}
+                  </div>
+                  <div className="col-span-2">
+                    <span className="text-slate-500">Ubicación:</span>{" "}
+                    {contract.metadata.ubicacion_casa}
+                  </div>
+                  <div className="col-span-2">
+                    <span className="text-slate-500">Gancho:</span>{" "}
+                    {contract.metadata.gancho_resumen}
+                  </div>
+                </div>
+              </div>
+
+              {/* [2] GUION 5 BLOQUES */}
+              <div className="rounded-lg border border-slate-800 bg-[#10141d] p-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-amber-300">[2] GUIÓN DE CHAT (5 BLOQUES)</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      copyText(
+                        "sr_script",
+                        contract.guion_bloques
+                          .map((b) => `=== ${b.titulo} ===\n${b.mensajes.join("\n")}`)
+                          .join("\n\n"),
+                      )
+                    }
+                    className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-amber-200"
+                  >
+                    {copiedKey === "sr_script" ? (
+                      <Check className="h-3 w-3 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    Copiar guión
+                  </button>
+                </div>
+                <div className="mt-2 max-h-60 space-y-2 overflow-y-auto pr-1">
+                  {contract.guion_bloques.map((blk) => (
+                    <div key={blk.titulo}>
+                      <p className="font-semibold text-slate-200">{blk.titulo}</p>
+                      <div className="mt-0.5 space-y-0.5 pl-2 font-mono text-[10px] text-slate-400">
+                        {blk.mensajes.map((line, li) => (
+                          <p key={li}>{line}</p>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* [3] REGISTRO ACTUALIZADO */}
+              <div className="rounded-lg border border-slate-800 bg-[#10141d] p-2.5">
+                <span className="font-semibold text-emerald-300">[3] REGISTRO ACTUALIZADO (DB / JSON)</span>
+                <pre className="mt-1.5 max-h-40 overflow-auto rounded bg-[#090b10] p-2 font-mono text-[10px] text-slate-300">
+                  {JSON.stringify(contract.registro_actualizado, null, 2)}
+                </pre>
+              </div>
+            </div>
+          </details>
+        );
+      })()}
       {voices.length > 0 && (
         <div className="mt-3 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-400">
           {cast?.usable && (

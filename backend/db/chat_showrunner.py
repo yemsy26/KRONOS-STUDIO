@@ -1,0 +1,819 @@
+"""Persistent Daily Showrunner & Anti-Repetition Series Engine for WhatsApp Chat Stories.
+
+Implements the exact daily production contract:
+- [A] Persistent Showrunner State (series title, platform, tone, 5-10 min format, fixed cast,
+      rotating optional guest archetypes, anti-repetition rules, phenomena & house-location pools).
+- [B] Episode History Registry persisted in SQLite (`chat_daily_episodes`) and exportable as JSON:
+      `[{ "dia", "protagonista", "fenomeno", "ubicacion", "invitado", "hash" }]`.
+- Deterministic Anti-Repetition Rotation Planner (`compute_rotation_constraints`):
+      Never repeats protagonist, phenomenon, or house location on consecutive episodes, never reuses
+      thematic hashes/hooks, and fairly balances rotating guests.
+- Exact 4-Section Output Contract builder (`[1] METADATA`, `[2] GUION DE CHAT`,
+      `[3] REGISTRO ACTUALIZADO`, `[4] RESUMEN EJECUTIVO PARA EL CHAT`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import unicodedata
+import uuid
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from backend.db.database import Database
+from backend.db.series_bible import SeriesBibleStore, slugify_entity_name
+
+TEEN_HORROR_DEFAULT_SLUG = "chat_terror_adolescente"
+
+FIVE_BLOCK_TIMESTAMPS: tuple[tuple[str, str], ...] = (
+    ("0:00-0:45", "Gancho"),
+    ("0:45-2:30", "Negación/Comedia"),
+    ("2:30-5:00", "Escalada/Prueba"),
+    ("5:00-8:00", "Caos/Clímax"),
+    ("8:00-10:00", "Cierre en alto"),
+)
+
+
+def _norm_token(text: str) -> str:
+    plain = "".join(
+        ch for ch in unicodedata.normalize("NFD", (text or "").lower()) if not unicodedata.combining(ch)
+    )
+    return re.sub(r"[^a-z0-9]+", "_", plain).strip("_")
+
+
+class ShowrunnerCastMember(BaseModel):
+    """Fixed recurring character inside a Daily Chat Series."""
+
+    slug: str
+    name: str
+    full_name: str = ""
+    side: Literal["left", "right"] = "left"
+    gender: Literal["female", "male", "neutral"] = "neutral"
+    personality_es: str
+    writing_style_es: str = ""
+    avatar_prompt_en: str = ""
+    voice_description: str = ""
+
+
+class ShowrunnerGuestArchetype(BaseModel):
+    """Rotating optional guest/intruder archetype."""
+
+    type_id: str
+    label_es: str
+    description_es: str
+
+
+class ChatSeriesShowrunner(BaseModel):
+    """Persistent daily series bible & anti-repetition configuration."""
+
+    id: str = ""
+    slug: str = TEEN_HORROR_DEFAULT_SLUG
+    title: str = "Chat Terror Adolescente"
+    platform: str = "Facebook"
+    tone: str = "Horror-comedy (tensión paranormal + humor adolescente natural/imprevisto)"
+    min_duration_s: int = 300
+    max_duration_s: int = 600
+    aspect_ratio: Literal["9:16", "16:9"] = "9:16"
+    cast: list[ShowrunnerCastMember] = Field(default_factory=list)
+    guest_pool: list[ShowrunnerGuestArchetype] = Field(default_factory=list)
+    phenomena_pool: list[str] = Field(default_factory=list)
+    locations_pool: list[str] = Field(default_factory=list)
+    rules: dict[str, Any] = Field(default_factory=dict)
+    active: bool = True
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class DailyEpisodeRecord(BaseModel):
+    """One persisted daily episode in the anti-repetition log."""
+
+    id: str = ""
+    showrunner_slug: str = TEEN_HORROR_DEFAULT_SLUG
+    dia: str
+    episodio_num: int = 1
+    protagonista_problema: str
+    fenomeno: str
+    ubicacion_casa: str
+    hubo_invitado: bool = False
+    invitado_tipo: str = ""
+    invitado_quien: str = ""
+    gancho_resumen: str = ""
+    firma_tematica_hash: str = ""
+    rol_padres_es: str = ""
+    estado_grupo_es: str = ""
+    resumen_ejecutivo_es: str = ""
+    proxima_rotacion: dict[str, Any] = Field(default_factory=dict)
+    script_blocks: list[dict[str, Any]] = Field(default_factory=list)
+    generation_id: str = ""
+    chat_id: str | None = None
+    created_at: str = ""
+
+    def to_compact_history_entry(self) -> dict[str, Any]:
+        """Return exact [B] / [3] compact JSON history object."""
+        invitado_val = (
+            f"{self.invitado_tipo}: {self.invitado_quien}".strip(": ")
+            if self.hubo_invitado and (self.invitado_tipo or self.invitado_quien)
+            else ("ninguno" if not self.hubo_invitado else self.invitado_tipo)
+        )
+        return {
+            "dia": self.dia,
+            "episodio_num": self.episodio_num,
+            "protagonista": self.protagonista_problema,
+            "fenomeno": self.fenomeno,
+            "ubicacion": self.ubicacion_casa,
+            "invitado": invitado_val,
+            "gancho": self.gancho_resumen,
+            "hash": self.firma_tematica_hash,
+        }
+
+
+class DailyRotationPlan(BaseModel):
+    """Deterministic anti-repetition rotation decision for today's episode."""
+
+    showrunner_slug: str
+    dia: str
+    episodio_num: int
+    protagonista_slug: str
+    protagonista_name: str
+    fenomeno: str
+    ubicacion_casa: str
+    include_guest: bool
+    guest_type: str = ""
+    guest_description_es: str = ""
+    blocked_protagonist: str = ""
+    blocked_phenomenon: str = ""
+    blocked_location: str = ""
+    blocked_guest_type: str = ""
+    used_hashes: list[str] = Field(default_factory=list)
+    used_hooks: list[str] = Field(default_factory=list)
+    next_suggested_rotation: dict[str, str] = Field(default_factory=dict)
+
+
+def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
+    """Return the exact default 'Chat Terror Adolescente' daily series configuration."""
+    return ChatSeriesShowrunner(
+        slug=TEEN_HORROR_DEFAULT_SLUG,
+        title="Chat Terror Adolescente",
+        platform="Facebook",
+        tone="Horror-comedy (tensión paranormal + humor adolescente natural/imprevisto)",
+        min_duration_s=300,
+        max_duration_s=600,
+        aspect_ratio="9:16",
+        cast=[
+            ShowrunnerCastMember(
+                slug="cami",
+                name="Cami",
+                full_name="Camila",
+                side="right",
+                gender="female",
+                personality_es=(
+                    "Camila (Cami): Escéptica y lógica, vive con sus padres; escribe más cuidada, "
+                    "usa sarcasmo fino y siempre recuerda las reglas estrictas de sus papás."
+                ),
+                writing_style_es="Ortografía más cuidada, sarcasmo inteligente, baja a tierra a Teo y Luqui.",
+                avatar_prompt_en=(
+                    "expressive teen-vibe stylized 3D portrait of a smart sarcastic Latin American girl "
+                    "wearing round glasses and a dark emerald hoodie, raised eyebrow, soft teal studio backdrop, "
+                    "clean circular avatar composition, no text"
+                ),
+                voice_description=(
+                    "Clear articulate young Latin American Spanish female voice, dry witty skeptical tone, "
+                    "natural conversational cadence, crisp studio microphone."
+                ),
+            ),
+            ShowrunnerCastMember(
+                slug="teo",
+                name="Teo",
+                full_name="Mateo",
+                side="left",
+                gender="male",
+                personality_es=(
+                    "Mateo (Teo): Impulsivo e imán de problemas, vive con sus padres; escribe en ráfagas cortas "
+                    "con apuros/typos reales de chat y manda audios susurrando cuando entra en pánico."
+                ),
+                writing_style_es="Ráfagas cortas de 2-3 mensajes seguidos, typos naturales de celular, audios susurrando.",
+                avatar_prompt_en=(
+                    "expressive stylized 3D portrait of an impulsive wide-eyed Latin American teen boy "
+                    "with messy dark hair and a red-black varsity jacket holding a flashlight, warm amber backdrop, "
+                    "clean circular avatar composition, no text"
+                ),
+                voice_description=(
+                    "Expressive young Latin American Spanish male voice, energetic impulsive cadence with nervous energy, "
+                    "natural teen conversational tone, crisp studio microphone."
+                ),
+            ),
+            ShowrunnerCastMember(
+                slug="luqui",
+                name="Luqui",
+                full_name="Lucas",
+                side="left",
+                gender="male",
+                personality_es=(
+                    "Lucas (Luqui): Supersticioso y teórico absurdo, vive con sus padres; escribe en MAYÚSCULAS "
+                    "cuando se altera, cita memes, leyendas urbanas y remedios caseros ridículos contra fantasmas."
+                ),
+                writing_style_es="MAYÚSCULAS visuales en momentos de pánico, teorías paranormales absurdas, memes y remedios caseros.",
+                avatar_prompt_en=(
+                    "expressive stylized 3D portrait of a funny superstitious Latin American teen boy "
+                    "wearing oversized headphones and a purple graphic hoodie looking dramatically shocked, "
+                    "vivid violet backdrop, clean circular avatar composition, no text"
+                ),
+                voice_description=(
+                    "Lively animated young Latin American Spanish male voice, slightly deeper playful dramatic storyteller tone, "
+                    "clear crisp diction, studio microphone."
+                ),
+            ),
+        ],
+        guest_pool=[
+            ShowrunnerGuestArchetype(
+                type_id="conocido_del_colegio",
+                label_es="Conocido del colegio",
+                description_es="Compañero/a del colegio que entra al grupo por una tarea o chisme y aporta un dato inquietante.",
+            ),
+            ShowrunnerGuestArchetype(
+                type_id="familiar_o_vecino",
+                label_es="Familiar o vecino",
+                description_es="Primo, hermana mayor o vecino que escribe algo que contradice lo que el protagonista jura estar viendo.",
+            ),
+            ShowrunnerGuestArchetype(
+                type_id="numero_desconocido_intruso",
+                label_es="Número desconocido intruso",
+                description_es="Número sin guardar que aparece añadido misteriosamente al grupo y manda un mensaje o foto desde la misma casa.",
+            ),
+        ],
+        phenomena_pool=[
+            "Espejo del baño que responde con 2 segundos de retraso",
+            "Sombra con zapatillas parada detrás de la puerta del cuarto",
+            "Nota de voz propia enviada al grupo que el protagonista nunca grabó",
+            "Televisor de la sala encendido solo escribiendo mensajes en subtítulos",
+            "Pasos corriendo arriba en el techo cuando los padres están dormidos abajo",
+            "Foto casual de tarea donde aparece una persona extra mirando desde el closet",
+            "Notificación del WiFi de casa mostrando un dispositivo conectado llamado igual que el protagonista",
+            "Llamada perdida desde el teléfono fijo de la casa mientras nadie está en la sala",
+            "Puerta de la cocina que se abre sola cada vez que apagan la luz del pasillo",
+            "Objeto escolar perdido que aparece recién mojado frente a la cama",
+            "Mensaje borrado en el grupo que vuelve a aparecer con una hora del futuro",
+            "Silueta tocando suavemente la ventana del segundo piso desde afuera",
+            "Audio del bebé monitor o cámara de la sala captando una risa imitando a Luqui",
+            "Silla del comedor acomodada mirando directo hacia la puerta del cuarto",
+        ],
+        locations_pool=[
+            "Cuarto con closet entreabierto",
+            "Baño con espejo empañado de madrugada",
+            "Cocina oscura bajando por agua a las 2 AM",
+            "Pasillo del segundo piso frente al cuarto de los papás",
+            "Sala con el televisor y la ventana a la calle",
+            "Lavandería / patio trasero con luz con sensor",
+            "Escaleras de madera que crujen si despiertas a tus padres",
+            "Sótano / depósito donde guardan cosas viejas",
+            "Balcón / terraza mirando hacia el techo del vecino",
+            "Cochera / entrada principal con el portón medio abierto",
+        ],
+        rules={
+            "cadence": "1 video/día",
+            "no_consecutive_protagonist": True,
+            "no_consecutive_phenomenon": True,
+            "no_consecutive_location": True,
+            "no_reuse_hooks_or_hashes": True,
+            "parents_rule": "Todos viven con sus padres: el miedo a despertar o ser castigados por sus papás genera comedia y tensión.",
+            "five_blocks": [f"{ts} {lbl}" for ts, lbl in FIVE_BLOCK_TIMESTAMPS],
+        },
+        active=True,
+    )
+
+
+def compute_thematic_hash(
+    *,
+    protagonist: str,
+    phenomenon: str,
+    location: str,
+    hook_summary: str = "",
+) -> str:
+    """Compute a stable 12-char thematic signature hash for anti-repetition enforcement."""
+    payload = "|".join(
+        [
+            _norm_token(protagonist),
+            _norm_token(phenomenon),
+            _norm_token(location),
+            _norm_token(hook_summary)[:48],
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def _pick_least_recent(
+    candidates: list[str],
+    *,
+    history_values: list[str],
+    blocked_value: str,
+) -> str:
+    """Deterministically pick the least-recently-used candidate never equal to `blocked_value`."""
+    if not candidates:
+        return ""
+    blocked_norm = _norm_token(blocked_value)
+    allowed = [c for c in candidates if _norm_token(c) != blocked_norm]
+    if not allowed:
+        allowed = list(candidates)
+
+    # Rank each candidate by (times_used, last_seen_index) so brand-new items always go first!
+    norm_hist = [_norm_token(v) for v in history_values]
+    scored: list[tuple[int, int, int, str]] = []
+    for idx, cand in enumerate(allowed):
+        nc = _norm_token(cand)
+        uses = sum(1 for h in norm_hist if h == nc)
+        last_pos = -1
+        for pos, h in enumerate(norm_hist):
+            if h == nc:
+                last_pos = pos
+        scored.append((uses, last_pos, idx, cand))
+    scored.sort(key=lambda t: (t[0], t[1], t[2]))
+    return scored[0][3]
+
+
+def compute_rotation_constraints(
+    showrunner: ChatSeriesShowrunner,
+    history: list[DailyEpisodeRecord],
+    *,
+    today_iso: str | None = None,
+    forced_protagonist: str | None = None,
+    forced_phenomenon: str | None = None,
+    forced_location: str | None = None,
+) -> DailyRotationPlan:
+    """Compute today's deterministic anti-repetition rotation and tomorrow's suggested rotation."""
+    dia = today_iso or datetime.now().strftime("%Y-%m-%d")
+    ordered = sorted(history, key=lambda ep: (ep.episodio_num, ep.dia, ep.created_at))
+    last_ep = ordered[-1] if ordered else None
+    ep_num = (last_ep.episodio_num + 1) if last_ep else 1
+
+    blocked_prot = last_ep.protagonista_problema if last_ep else ""
+    blocked_phen = last_ep.fenomeno if last_ep else ""
+    blocked_loc = last_ep.ubicacion_casa if last_ep else ""
+    blocked_guest = last_ep.invitado_tipo if (last_ep and last_ep.hubo_invitado) else ""
+
+    cast_slugs = [c.slug for c in showrunner.cast] or ["teo", "cami", "luqui"]
+    cast_by_slug = {c.slug: c for c in showrunner.cast}
+
+    prot_hist = [ep.protagonista_problema for ep in ordered]
+    phen_hist = [ep.fenomeno for ep in ordered]
+    loc_hist = [ep.ubicacion_casa for ep in ordered]
+    guest_hist = [ep.invitado_tipo for ep in ordered if ep.hubo_invitado and ep.invitado_tipo]
+
+    # Pick protagonist (respecting anti-repetition unless user explicitly forced one)
+    if forced_protagonist and _norm_token(forced_protagonist) in {_norm_token(s) for s in cast_slugs}:
+        chosen_prot_slug = next(s for s in cast_slugs if _norm_token(s) == _norm_token(forced_protagonist))
+    else:
+        chosen_prot_slug = _pick_least_recent(
+            cast_slugs,
+            history_values=prot_hist,
+            blocked_value=blocked_prot,
+        )
+    chosen_prot_name = (
+        cast_by_slug[chosen_prot_slug].name if chosen_prot_slug in cast_by_slug else chosen_prot_slug.title()
+    )
+
+    chosen_phen = (
+        forced_phenomenon.strip()
+        if (forced_phenomenon and forced_phenomenon.strip())
+        else _pick_least_recent(
+            showrunner.phenomena_pool,
+            history_values=phen_hist,
+            blocked_value=blocked_phen,
+        )
+    )
+    chosen_loc = (
+        forced_location.strip()
+        if (forced_location and forced_location.strip())
+        else _pick_least_recent(
+            showrunner.locations_pool,
+            history_values=loc_hist,
+            blocked_value=blocked_loc,
+        )
+    )
+
+    # Optional guest rotation: alternate cleanly (ep 1: optional/no, ep 2: yes, ep 3: no, ep 4: yes...)
+    # or include whenever yesterday had no guest so episodes stay fresh without crowding every day!
+    include_guest = bool(showrunner.guest_pool) and (
+        (last_ep is not None and not last_ep.hubo_invitado) or (last_ep is None and ep_num % 2 == 0)
+    )
+    guest_type = ""
+    guest_desc = ""
+    if include_guest and showrunner.guest_pool:
+        guest_types = [g.type_id for g in showrunner.guest_pool]
+        guest_type = _pick_least_recent(
+            guest_types,
+            history_values=guest_hist,
+            blocked_value=blocked_guest,
+        )
+        matched_g = next((g for g in showrunner.guest_pool if g.type_id == guest_type), None)
+        guest_desc = matched_g.description_es if matched_g else ""
+
+    # Compute tomorrow's preview suggestion for [3] REGISTRO ACTUALIZADO
+    next_prot = _pick_least_recent(
+        cast_slugs,
+        history_values=[*prot_hist, chosen_prot_slug],
+        blocked_value=chosen_prot_slug,
+    )
+    next_phen = _pick_least_recent(
+        showrunner.phenomena_pool,
+        history_values=[*phen_hist, chosen_phen],
+        blocked_value=chosen_phen,
+    )
+    next_loc = _pick_least_recent(
+        showrunner.locations_pool,
+        history_values=[*loc_hist, chosen_loc],
+        blocked_value=chosen_loc,
+    )
+    next_include_guest = bool(showrunner.guest_pool) and (not include_guest)
+    next_guest = (
+        _pick_least_recent(
+            [g.type_id for g in showrunner.guest_pool],
+            history_values=[*guest_hist, *( [guest_type] if guest_type else [] )],
+            blocked_value=guest_type,
+        )
+        if next_include_guest
+        else "ninguno"
+    )
+
+    return DailyRotationPlan(
+        showrunner_slug=showrunner.slug,
+        dia=dia,
+        episodio_num=ep_num,
+        protagonista_slug=chosen_prot_slug,
+        protagonista_name=chosen_prot_name,
+        fenomeno=chosen_phen,
+        ubicacion_casa=chosen_loc,
+        include_guest=include_guest,
+        guest_type=guest_type,
+        guest_description_es=guest_desc,
+        blocked_protagonist=blocked_prot,
+        blocked_phenomenon=blocked_phen,
+        blocked_location=blocked_loc,
+        blocked_guest_type=blocked_guest,
+        used_hashes=[ep.firma_tematica_hash for ep in ordered if ep.firma_tematica_hash],
+        used_hooks=[ep.gancho_resumen for ep in ordered if ep.gancho_resumen],
+        next_suggested_rotation={
+            "protagonista": next_prot,
+            "fenomeno": next_phen,
+            "ubicacion": next_loc,
+            "invitado_sugerido": next_guest,
+        },
+    )
+
+
+class ChatShowrunnerStore:
+    """SQLite-backed store for Daily Chat Series Showrunners and anti-repetition episode logs."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    @staticmethod
+    def _row_to_showrunner(row: Any) -> ChatSeriesShowrunner:
+        raw_ar = str(row["aspect_ratio"] or "9:16")
+        ar: Literal["9:16", "16:9"] = "16:9" if raw_ar == "16:9" else "9:16"
+        try:
+            cast_raw = json.loads(row["cast_json"] or "[]")
+        except ValueError:
+            cast_raw = []
+        try:
+            guest_raw = json.loads(row["guest_pool_json"] or "[]")
+        except ValueError:
+            guest_raw = []
+        try:
+            phen_raw = json.loads(row["phenomena_pool_json"] or "[]")
+        except ValueError:
+            phen_raw = []
+        try:
+            loc_raw = json.loads(row["locations_pool_json"] or "[]")
+        except ValueError:
+            loc_raw = []
+        try:
+            rules_raw = json.loads(row["rules_json"] or "{}")
+        except ValueError:
+            rules_raw = {}
+
+        return ChatSeriesShowrunner(
+            id=str(row["id"]),
+            slug=str(row["slug"]),
+            title=str(row["title"]),
+            platform=str(row["platform"] or "Facebook"),
+            tone=str(row["tone"] or ""),
+            min_duration_s=int(row["min_duration_s"] or 300),
+            max_duration_s=int(row["max_duration_s"] or 600),
+            aspect_ratio=ar,
+            cast=[ShowrunnerCastMember.model_validate(c) for c in cast_raw if isinstance(c, dict)],
+            guest_pool=[ShowrunnerGuestArchetype.model_validate(g) for g in guest_raw if isinstance(g, dict)],
+            phenomena_pool=[str(x) for x in phen_raw if str(x).strip()],
+            locations_pool=[str(x) for x in loc_raw if str(x).strip()],
+            rules=rules_raw if isinstance(rules_raw, dict) else {},
+            active=bool(row["active"]),
+            created_at=str(row["created_at"] or ""),
+            updated_at=str(row["updated_at"] or ""),
+        )
+
+    @staticmethod
+    def _row_to_episode(row: Any) -> DailyEpisodeRecord:
+        try:
+            prox = json.loads(row["proxima_rotacion_json"] or "{}")
+        except ValueError:
+            prox = {}
+        try:
+            blocks = json.loads(row["script_blocks_json"] or "[]")
+        except ValueError:
+            blocks = []
+        return DailyEpisodeRecord(
+            id=str(row["id"]),
+            showrunner_slug=str(row["showrunner_slug"]),
+            dia=str(row["dia"]),
+            episodio_num=int(row["episodio_num"] or 1),
+            protagonista_problema=str(row["protagonista_problema"]),
+            fenomeno=str(row["fenomeno"]),
+            ubicacion_casa=str(row["ubicacion_casa"]),
+            hubo_invitado=bool(row["hubo_invitado"]),
+            invitado_tipo=str(row["invitado_tipo"] or ""),
+            invitado_quien=str(row["invitado_quien"] or ""),
+            gancho_resumen=str(row["gancho_resumen"] or ""),
+            firma_tematica_hash=str(row["firma_tematica_hash"] or ""),
+            rol_padres_es=str(row["rol_padres_es"] or ""),
+            estado_grupo_es=str(row["estado_grupo_es"] or ""),
+            resumen_ejecutivo_es=str(row["resumen_ejecutivo_es"] or ""),
+            proxima_rotacion=prox if isinstance(prox, dict) else {},
+            script_blocks=blocks if isinstance(blocks, list) else [],
+            generation_id=str(row["generation_id"] or ""),
+            chat_id=row["chat_id"],
+            created_at=str(row["created_at"] or ""),
+        )
+
+    def get_active_showrunner(self) -> ChatSeriesShowrunner | None:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM chat_series_showrunners WHERE active = 1 ORDER BY updated_at DESC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT * FROM chat_series_showrunners ORDER BY updated_at DESC LIMIT 1"
+                ).fetchone()
+        return self._row_to_showrunner(row) if row is not None else None
+
+    def get_by_slug(self, slug: str) -> ChatSeriesShowrunner | None:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM chat_series_showrunners WHERE slug = ?",
+                (slugify_entity_name(slug),),
+            ).fetchone()
+        return self._row_to_showrunner(row) if row is not None else None
+
+    def upsert_showrunner(self, spec: ChatSeriesShowrunner) -> ChatSeriesShowrunner:
+        now = datetime.now(UTC).isoformat()
+        slug = slugify_entity_name(spec.slug or spec.title)
+        existing = self.get_by_slug(slug)
+        rec_id = existing.id if existing else str(uuid.uuid4())
+        created_at = existing.created_at if existing else now
+
+        with self.db.connect() as conn:
+            if spec.active:
+                conn.execute("UPDATE chat_series_showrunners SET active = 0 WHERE slug != ?", (slug,))
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO chat_series_showrunners (
+                        id, slug, title, platform, tone, min_duration_s, max_duration_s, aspect_ratio,
+                        cast_json, guest_pool_json, phenomena_pool_json, locations_pool_json, rules_json,
+                        active, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rec_id,
+                        slug,
+                        spec.title.strip() or "Chat Terror Adolescente",
+                        spec.platform.strip() or "Facebook",
+                        spec.tone.strip(),
+                        int(spec.min_duration_s),
+                        int(spec.max_duration_s),
+                        spec.aspect_ratio,
+                        json.dumps([c.model_dump() for c in spec.cast], ensure_ascii=False),
+                        json.dumps([g.model_dump() for g in spec.guest_pool], ensure_ascii=False),
+                        json.dumps(spec.phenomena_pool, ensure_ascii=False),
+                        json.dumps(spec.locations_pool, ensure_ascii=False),
+                        json.dumps(spec.rules, ensure_ascii=False),
+                        1 if spec.active else 0,
+                        created_at,
+                        now,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE chat_series_showrunners
+                    SET title = ?, platform = ?, tone = ?, min_duration_s = ?, max_duration_s = ?,
+                        aspect_ratio = ?, cast_json = ?, guest_pool_json = ?, phenomena_pool_json = ?,
+                        locations_pool_json = ?, rules_json = ?, active = ?, updated_at = ?
+                    WHERE slug = ?
+                    """,
+                    (
+                        spec.title.strip() or existing.title,
+                        spec.platform.strip() or existing.platform,
+                        spec.tone.strip(),
+                        int(spec.min_duration_s),
+                        int(spec.max_duration_s),
+                        spec.aspect_ratio,
+                        json.dumps([c.model_dump() for c in spec.cast], ensure_ascii=False),
+                        json.dumps([g.model_dump() for g in spec.guest_pool], ensure_ascii=False),
+                        json.dumps(spec.phenomena_pool, ensure_ascii=False),
+                        json.dumps(spec.locations_pool, ensure_ascii=False),
+                        json.dumps(spec.rules, ensure_ascii=False),
+                        1 if spec.active else 0,
+                        now,
+                        slug,
+                    ),
+                )
+        res = self.get_by_slug(slug)
+        assert res is not None
+        return res
+
+    def seed_default_teen_horror_series(
+        self,
+        series_bible: SeriesBibleStore | None = None,
+        *,
+        overwrite_cast_entities: bool = False,
+    ) -> ChatSeriesShowrunner:
+        """Idempotently seed 'Chat Terror Adolescente' + ensure Cami, Teo, Luqui exist in Biblia -> Personajes."""
+        default_spec = build_default_teen_horror_showrunner()
+        existing = self.get_by_slug(default_spec.slug)
+        saved = existing if (existing is not None and not overwrite_cast_entities) else self.upsert_showrunner(default_spec)
+        if existing is not None and not existing.active:
+            saved = self.upsert_showrunner(existing.model_copy(update={"active": True}))
+
+        if series_bible is not None:
+            for member in saved.cast:
+                ent = series_bible.get_by_slug(member.slug)
+                if ent is None or overwrite_cast_entities:
+                    series_bible.upsert_entity(
+                        name=member.name,
+                        kind="character",
+                        visual_prompt_en=member.avatar_prompt_en,
+                        voice_speaker_id=f"chat_{member.slug}",
+                        voice_description=member.voice_description,
+                        personality_es=member.personality_es,
+                        gender=member.gender,
+                    )
+                elif not ent.personality_es.strip():
+                    series_bible.update_entity_profile(
+                        member.slug,
+                        personality_es=member.personality_es,
+                        gender=member.gender,
+                    )
+        return saved
+
+    def list_episodes(self, showrunner_slug: str = TEEN_HORROR_DEFAULT_SLUG, limit: int = 120) -> list[DailyEpisodeRecord]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM chat_daily_episodes
+                WHERE showrunner_slug = ?
+                ORDER BY episodio_num ASC, created_at ASC
+                LIMIT ?
+                """,
+                (slugify_entity_name(showrunner_slug), max(1, min(500, int(limit)))),
+            ).fetchall()
+        return [self._row_to_episode(r) for r in rows]
+
+    def record_episode(self, record: DailyEpisodeRecord) -> DailyEpisodeRecord:
+        now = datetime.now(UTC).isoformat()
+        rec_id = record.id or str(uuid.uuid4())
+        slug = slugify_entity_name(record.showrunner_slug or TEEN_HORROR_DEFAULT_SLUG)
+        thematic_hash = record.firma_tematica_hash or compute_thematic_hash(
+            protagonist=record.protagonista_problema,
+            phenomenon=record.fenomeno,
+            location=record.ubicacion_casa,
+            hook_summary=record.gancho_resumen,
+        )
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_daily_episodes (
+                    id, showrunner_slug, dia, episodio_num, protagonista_problema, fenomeno,
+                    ubicacion_casa, hubo_invitado, invitado_tipo, invitado_quien, gancho_resumen,
+                    firma_tematica_hash, rol_padres_es, estado_grupo_es, resumen_ejecutivo_es,
+                    proxima_rotacion_json, script_blocks_json, generation_id, chat_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec_id,
+                    slug,
+                    record.dia,
+                    int(record.episodio_num),
+                    record.protagonista_problema,
+                    record.fenomeno,
+                    record.ubicacion_casa,
+                    1 if record.hubo_invitado else 0,
+                    record.invitado_tipo,
+                    record.invitado_quien,
+                    record.gancho_resumen,
+                    thematic_hash,
+                    record.rol_padres_es,
+                    record.estado_grupo_es,
+                    record.resumen_ejecutivo_es,
+                    json.dumps(record.proxima_rotacion, ensure_ascii=False),
+                    json.dumps(record.script_blocks, ensure_ascii=False),
+                    record.generation_id,
+                    record.chat_id,
+                    now,
+                ),
+            )
+        return record.model_copy(
+            update={
+                "id": rec_id,
+                "showrunner_slug": slug,
+                "firma_tematica_hash": thematic_hash,
+                "created_at": now,
+            }
+        )
+
+    def delete_episode(self, episode_id: str) -> bool:
+        with self.db.connect() as conn:
+            cur = conn.execute("DELETE FROM chat_daily_episodes WHERE id = ?", (episode_id,))
+        return cur.rowcount > 0
+
+    def get_rotation_preview(
+        self,
+        showrunner_slug: str | None = None,
+        *,
+        today_iso: str | None = None,
+    ) -> tuple[ChatSeriesShowrunner, list[DailyEpisodeRecord], DailyRotationPlan]:
+        sr = (
+            self.get_by_slug(showrunner_slug)
+            if showrunner_slug
+            else self.get_active_showrunner()
+        )
+        if sr is None:
+            sr = build_default_teen_horror_showrunner()
+        history = self.list_episodes(sr.slug)
+        rotation = compute_rotation_constraints(sr, history, today_iso=today_iso)
+        return sr, history, rotation
+
+
+def build_daily_output_contract(
+    *,
+    showrunner: ChatSeriesShowrunner,
+    rotation: DailyRotationPlan,
+    episode: DailyEpisodeRecord,
+    blocks: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Assemble the exact 4-section daily output contract ([1] METADATA, [2] GUION, [3] REGISTRO, [4] RESUMEN)."""
+    blocked_items: list[str] = []
+    if rotation.blocked_protagonist:
+        blocked_items.append(f"protagonista={rotation.blocked_protagonist}")
+    if rotation.blocked_phenomenon:
+        blocked_items.append(f"fenómeno={rotation.blocked_phenomenon}")
+    if rotation.blocked_location:
+        blocked_items.append(f"ubicación={rotation.blocked_location}")
+    if rotation.blocked_guest_type:
+        blocked_items.append(f"invitado={rotation.blocked_guest_type}")
+
+    metadata = {
+        "serie": showrunner.title,
+        "dia_o_fecha": episode.dia,
+        "episodio_num": episode.episodio_num,
+        "protagonista_problema": episode.protagonista_problema,
+        "fenomeno": episode.fenomeno,
+        "ubicacion_casa": episode.ubicacion_casa,
+        "hubo_invitado": {
+            "activo": episode.hubo_invitado,
+            "tipo": episode.invitado_tipo or "ninguno",
+            "quien": episode.invitado_quien or "ninguno",
+        },
+        "gancho_resumen": episode.gancho_resumen,
+        "firma_tematica_hash": episode.firma_tematica_hash,
+    }
+    registro_actualizado = {
+        "nuevo_episodio": episode.to_compact_history_entry(),
+        "proxima_rotacion_sugerida": episode.proxima_rotacion or rotation.next_suggested_rotation,
+    }
+    inv_line = (
+        f"Invitado rotativo: {episode.invitado_tipo} ({episode.invitado_quien or 'activo'}). "
+        if episode.hubo_invitado
+        else "Sin invitado externo hoy (elenco base Cami/Teo/Luqui). "
+    )
+    blocked_line = (
+        f"Bloqueado por anti-repetición de ayer: {', '.join(blocked_items)}."
+        if blocked_items
+        else "Bloqueo anti-repetición: Episodio #1 (sin restricciones previas; firma registrada para mañana)."
+    )
+    resumen_lines = [
+        f"Episodio #{episode.episodio_num} ({episode.dia}) — {showrunner.title}: protagonista {episode.protagonista_problema}, fenómeno «{episode.fenomeno}» en «{episode.ubicacion_casa}».",
+        blocked_line,
+        f"Rol de padres: {episode.rol_padres_es or 'Reglas nocturnas y tensión por no despertarlos.'}",
+        f"{inv_line}Grupo y cierre: {episode.estado_grupo_es or 'Cierre en alto listo para el siguiente día.'}",
+    ]
+    resumen_ejecutivo = "\n".join(resumen_lines[:4])
+
+    return {
+        "metadata": metadata,
+        "guion_bloques": blocks,
+        "registro_actualizado": registro_actualizado,
+        "resumen_ejecutivo_es": resumen_ejecutivo,
+    }
