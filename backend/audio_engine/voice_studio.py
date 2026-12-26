@@ -33,6 +33,13 @@ _TEEN_CHAT_EXPANSIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bpa\b", re.IGNORECASE), "para"),
     (re.compile(r"\bntp\b", re.IGNORECASE), "no te preocupes"),
     (re.compile(r"\btqm\b", re.IGNORECASE), "te quiero mucho"),
+    # Native Spanish replacements for English loanwords that can pull F5-TTS off Spanish phonetics
+    (re.compile(r"\blinks?\b", re.IGNORECASE), "enlace"),
+    (re.compile(r"\bwi-?fi\b", re.IGNORECASE), "internet"),
+    (re.compile(r"\bchat\b", re.IGNORECASE), "grupo"),
+    (re.compile(r"\bscreenshots?\b", re.IGNORECASE), "captura"),
+    (re.compile(r"\bcloset\b", re.IGNORECASE), "armario"),
+    (re.compile(r"\bflash\b", re.IGNORECASE), "luz"),
 )
 
 

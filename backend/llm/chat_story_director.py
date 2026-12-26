@@ -13,6 +13,7 @@ from backend.db.chat_showrunner import (
     FIVE_BLOCK_TIMESTAMPS,
     ChatSeriesShowrunner,
     DailyRotationPlan,
+    get_spooky_pov_photo_prompt,
 )
 from backend.db.series_bible import SeriesEpisode, slugify_entity_name
 from backend.llm.base import BaseLLMClient, ChatMessageInput
@@ -421,22 +422,89 @@ def detect_chat_story_request(
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    """Parse JSON object from LLM output, salvaging completed messages if truncated mid-array."""
     text = (raw_text or "").strip()
     if not text:
         return None
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE)
+    fenced = re.search(r"```(?:json)?\s*(\{.*)\s*```", text, re.DOTALL | re.IGNORECASE)
     if fenced:
-        text = fenced.group(1)
-    else:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end > start:
-            text = text[start : end + 1]
-    try:
-        parsed = json.loads(text)
-    except ValueError:
+        text = fenced.group(1).strip()
+    start = text.find("{")
+    if start == -1:
         return None
-    return parsed if isinstance(parsed, dict) else None
+    end = text.rfind("}")
+    candidate = text[start : end + 1] if end > start else text[start:]
+    try:
+        parsed = json.loads(candidate)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+
+    # Salvage path: if an 8B local model got cut off inside `"messages": [ {...}, {...}, {"kind":...`,
+    # trim cleanly back to the last complete `}` inside `"messages"` and close `]}`.
+    msg_key = text.find('"messages"', start)
+    if msg_key == -1:
+        return None
+    arr_start = text.find("[", msg_key)
+    if arr_start == -1:
+        return None
+    last_obj_end = text.rfind("}")
+    while last_obj_end > arr_start:
+        repaired = text[start : last_obj_end + 1].rstrip(", \n\r\t") + "]}"
+        try:
+            salvaged = json.loads(repaired)
+            if isinstance(salvaged, dict) and isinstance(salvaged.get("messages"), list) and salvaged["messages"]:
+                return salvaged
+        except ValueError:
+            pass
+        last_obj_end = text.rfind("}", arr_start, last_obj_end)
+    return None
+
+
+def _sanitize_in_chat_photo_prompt(raw_prompt: str, *, genre: ChatStoryGenre) -> str:
+    """Turn any in-chat photo description into a simple, eerie zero-human POV room/object shot (no phone in hand!)."""
+    text = re.sub(r"\s+", " ", (raw_prompt or "").strip())
+    # Strip terms that make image models draw a hand holding a phone or random casual humans/faces
+    for pat in (
+        r"\b(?:handheld\s+)?(?:smartphone|cell\s*phone|mobile\s+phone|iphone|phone)\s*(?:camera|flash|photo|shot|snapshot)?\b",
+        r"\bselfie\b",
+        r"\b(?:a\s+|an\s+)?(?:blurred\s+|shadowy\s+|scary\s+|creepy\s+|dark\s+)?(?:person|human|man|woman|boy|girl|figure|face|stranger|ghost\s+person)\b",
+        r"\bholding\s+a\s+phone\b",
+    ):
+        text = re.sub(pat, " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*,\s*,+", ", ", text)
+    text = re.sub(r"\s+", " ", text).strip(" ,.")
+    if len(text) < 20:
+        if genre in ("horror", "suspense", "mystery"):
+            return get_spooky_pov_photo_prompt("pasillo puerta oscura", "")
+        text = "messy home kitchen counter with spilled flour and an overturned bowl under warm kitchen light"
+    if genre in ("horror", "suspense", "mystery"):
+        pov_tail = (
+            ", first-person POV dim flashlight lighting at night, completely empty silent room with NO people, "
+            "NO humans, NO faces, NO hands, NO phone in frame, realistic moody low-light photography, strictly no text or letters"
+        )
+    else:
+        pov_tail = (
+            ", first-person POV candid everyday room photo, NO phone in frame, NO hands holding phone, strictly no text or letters"
+        )
+    if "no humans" not in text.lower() and "no phone in frame" not in text.lower():
+        text = f"{text}{pov_tail}"
+    return text[:320]
+
+
+def _with_spanish_article(location: str) -> str:
+    loc = (location or "").strip()
+    if not loc:
+        return "el pasillo"
+    low = loc.lower()
+    if low.startswith(("el ", "la ", "los ", "las ", "mi ", "un ", "una ")):
+        return low
+    fem_starts = ("cocina", "sala", "lavander", "escalera", "cochera", "terraza", "puerta", "ventana")
+    art = "la" if any(low.startswith(f) for f in fem_starts) else "el"
+    if low.startswith("escaleras"):
+        art = "las"
+    return f"{art} {low}"
 
 
 def _advance_clock(start_hhmm: str, offset_minutes: int) -> str:
@@ -581,11 +649,11 @@ def _normalize_messages(
     photos_used = 0
 
     default_photo_by_genre = {
-        "horror": "candid handheld smartphone flash photo down a dim dark home hallway with a slightly ajar wooden door and eerie shadows, realistic phone camera grain, no text",
-        "suspense": "candid smartphone photo of an unexpected mysterious object on a kitchen table at night under warm lamp light, realistic handheld phone snapshot, no text",
-        "comedy": "candid funny smartphone photo of a chaotic messy kitchen counter with spilled ingredients and a startled house cat, realistic handheld phone shot, no text",
-        "drama": "candid smartphone photo of a dimly lit cafe table with two half-empty coffee cups and a forgotten note, realistic handheld phone shot, no text",
-        "mystery": "candid smartphone photo of a dimly lit attic doorway with dusty boxes and a glowing flashlight beam, realistic handheld phone shot, no text",
+        "horror": get_spooky_pov_photo_prompt("puerta pasillo oscuro", ""),
+        "suspense": "empty dark home kitchen table at night with a single forgotten folded note and chair moved out, first-person POV dim lamp light, no people, no hands, no phone in frame, strictly no text",
+        "comedy": "chaotic messy home kitchen counter with spilled flour, tipped cereal box, and funny overturned pot, candid first-person POV room view, no people, no phone in frame, strictly no text",
+        "drama": "empty dimly lit cafe table with two abandoned coffee cups and rain drops on the window glass, first-person POV, no people, no phone in frame, strictly no text",
+        "mystery": "dimly lit empty attic doorway with dusty cardboard boxes and a faint flashlight beam on the floorboards, first-person POV, no people, no phone in frame, strictly no text",
     }
 
     for rm in raw_msgs:
@@ -633,10 +701,10 @@ def _normalize_messages(
                 pause_s = default_pause
             if kind == "photo":
                 cand_pp = str(rm.get("photo_prompt_en") or "").strip()[:240]
-                base_pp = cand_pp if len(cand_pp) >= 20 else default_photo_by_genre[genre]
-                if "no text" not in base_pp.lower() and "zero text" not in base_pp.lower():
-                    base_pp = f"{base_pp}, strictly no text, no letters, no words on mirrors or screens"
-                photo_prompt = base_pp[:300]
+                photo_prompt = _sanitize_in_chat_photo_prompt(
+                    cand_pp if len(cand_pp) >= 20 else default_photo_by_genre[genre],
+                    genre=genre,
+                )
                 photos_used += 1
 
         ts_raw = str(rm.get("timestamp_label") or "").strip()
@@ -747,28 +815,31 @@ def _fallback_chat_story(
             if rotation.guest_type == "numero_desconocido_intruso"
             else ("Santi del Cole" if rotation.guest_type == "conocido_del_colegio" else "Primo Dani")
         )
+        loc_es = _with_spanish_article(rotation.ubicacion_casa)
+        fen_es = rotation.fenomeno.lower()
+        pov_photo = get_spooky_pov_photo_prompt(rotation.fenomeno, rotation.ubicacion_casa)
         raw_lines = [
-            {"kind": "message", "speaker": prot, "block_label": "0:00-0:45 Gancho", "text_es": f"oigan xfa contesten ya, paso algo en {rotation.ubicacion_casa.lower()} 😨", "spoken_es": f"Oigan, por favor contesten ya, pasó algo en {rotation.ubicacion_casa.lower()}."},
-            {"kind": "message", "speaker": prot, "block_label": "0:00-0:45 Gancho", "text_es": f"juro q vi {rotation.fenomeno.lower()}", "spoken_es": f"Juro que vi {rotation.fenomeno.lower()}."},
-            {"kind": "message", "speaker": s_skeptic, "block_label": "0:45-2:30 Negación/Comedia", "text_es": "Son las dos de la mañana, si mis papás escuchan vibrar el celular me lo confiscan un mes 🙄", "reaction_emoji": "😂"},
-            {"kind": "message", "speaker": s_super, "block_label": "0:45-2:30 Negación/Comedia", "text_es": "NO TE MUEVAS, eso es clásico de portal doméstico, tráete sal de la cocina YA 💀", "spoken_es": "No te muevas, eso es clásico de portal doméstico, tráete sal de la cocina ya."},
-            {"kind": "message", "speaker": s_skeptic, "block_label": "0:45-2:30 Negación/Comedia", "text_es": "Si riega sal en el piso su mamá le va a dar un susto peor que cualquier fantasma."},
+            {"kind": "message", "speaker": prot, "block_label": "0:00-0:45 Gancho", "text_es": f"oigan xfa contesten ya, paso algo rarísimo en {loc_es} 😨", "spoken_es": f"Oigan, por favor contesten ya, pasó algo rarísimo en {loc_es}."},
+            {"kind": "message", "speaker": prot, "block_label": "0:00-0:45 Gancho", "text_es": f"juro q acabo de ver esto: {fen_es}", "spoken_es": f"Juro que acabo de ver esto, {fen_es}."},
+            {"kind": "message", "speaker": s_skeptic, "block_label": "0:45-2:30 Negación/Comedia", "text_es": "Son las dos de la mañana, si mis papás escuchan vibrar el celular me lo quitan un mes 🙄", "reaction_emoji": "😂"},
+            {"kind": "message", "speaker": s_super, "block_label": "0:45-2:30 Negación/Comedia", "text_es": "NO TE MUEVAS, mi abuela decía que nunca mires directo a la oscuridad, tráete sal de la cocina YA 💀", "spoken_es": "No te muevas, mi abuela decía que nunca mires directo a la oscuridad, tráete sal de la cocina ya."},
+            {"kind": "message", "speaker": s_skeptic, "block_label": "0:45-2:30 Negación/Comedia", "text_es": "Si riegas sal en el piso tu mamá te va a dar un susto peor que cualquier fantasma."},
             {"kind": "voice_note", "speaker": prot, "block_label": "2:30-5:00 Escalada/Prueba", "text_es": "Escuchen bajito, no puedo hablar fuerte porque mi papá duerme al lado y eso volvió a sonar.", "spoken_es": "Escuchen bajito, no puedo hablar fuerte porque mi papá duerme al lado y eso volvió a sonar.", "reaction_emoji": "😱"},
             {
                 "kind": "photo" if intent.wants_photos else "message",
                 "speaker": prot,
                 "block_label": "2:30-5:00 Escalada/Prueba",
-                "text_es": f"Miren la foto q saque en {rotation.ubicacion_casa.lower()}, diganme q no estoy loco 😰",
-                "spoken_es": f"Miren la foto que saqué en {rotation.ubicacion_casa.lower()}, díganme que no estoy loco.",
-                "photo_prompt_en": f"candid dark handheld smartphone flash photo inside a Latin American house showing eerie subtle clue of {rotation.fenomeno} in {rotation.ubicacion_casa}, realistic low light phone grain, no text",
+                "text_es": f"Miren la foto q tomé en {loc_es}, díganme q no estoy loco 😰",
+                "spoken_es": f"Miren la foto que tomé en {loc_es}, díganme que no estoy loco.",
+                "photo_prompt_en": pov_photo,
             },
             {"kind": "message", "speaker": s_super, "block_label": "5:00-8:00 Caos/Clímax", "text_es": "YA LO VI EN LA ESQUINA DE LA FOTO, CIERRA CON SEGURO PERO SIN HACER RUIDO 😱", "spoken_es": "Ya lo vi en la esquina de la foto, cierra con seguro pero sin hacer ruido."},
-            {"kind": "message", "speaker": s_skeptic, "block_label": "5:00-8:00 Caos/Clímax", "text_es": "Espera, eso no puede ser sombra del mueble, ¿quién más está despierto en tu casa?"},
+            {"kind": "message", "speaker": s_skeptic, "block_label": "5:00-8:00 Caos/Clímax", "text_es": "Espera, eso no es una sombra normal del mueble, ¿quién más está despierto en tu casa?"},
         ]
         if rotation.include_guest:
             raw_lines.extend([
                 {"kind": "system_event", "block_label": "5:00-8:00 Caos/Clímax", "text_es": f"{guest_name} se unió usando el enlace del grupo"},
-                {"kind": "message", "speaker": s_skeptic, "block_label": "5:00-8:00 Caos/Clímax", "text_es": f"¿Quién pasó el link del grupo a {guest_name}? Nadie abrió nada aquí 😰"},
+                {"kind": "message", "speaker": s_skeptic, "block_label": "5:00-8:00 Caos/Clímax", "text_es": f"¿Quién pasó el enlace del grupo a {guest_name}? Nadie abrió nada aquí 😰"},
                 {"kind": "system_event", "block_label": "8:00-10:00 Cierre en alto", "text_es": f"{guest_name} salió del grupo"},
             ])
         raw_lines.extend([
@@ -883,14 +954,13 @@ async def plan_chat_story(
     """
     clean_prompt = strip_production_directives_for_script(user_prompt) or user_prompt.strip()
 
-    # Estimate total messages: ~4.0s per punchy WhatsApp line (speech + beat pause)
-    est_total_msgs = max(10, min(240, round(intent.target_duration_s / 4.0)))
-    max_per_act = 22
+    # Keep per-act JSON compact (~10-16 msgs) so 1-min stories run in 1 fast act and 8B models never truncate!
+    est_total_msgs = max(10, min(240, round(intent.target_duration_s / 4.2)))
+    max_per_act = 16
     if showrunner is not None and rotation is not None:
-        # Daily Showrunner uses exact 5 narrative blocks (scales smoothly from 1 min test to 10 min full ep)
         num_acts = 5 if intent.target_duration_s >= 180 else max(1, min(5, (est_total_msgs + max_per_act - 1) // max_per_act))
     else:
-        num_acts = max(1, min(12, (est_total_msgs + max_per_act - 1) // max_per_act))
+        num_acts = max(1, min(14, (est_total_msgs + max_per_act - 1) // max_per_act))
     msgs_per_act = max(8, min(max_per_act, round(est_total_msgs / num_acts)))
 
     part_num = (
@@ -925,16 +995,21 @@ async def plan_chat_story(
     )
     using_recurring = bool(recurring_cast and len(recurring_cast) >= 2 and not intent.wants_new_cast)
 
+    # When reusing recurring Biblia cast, keep JSON schema super compact (no need for LLM to echo huge avatar/voice strings!)
     cast_json_lines = ",\n".join(
         json.dumps(
-            {
-                "name": c.name,
-                "side": c.side,
-                "gender": c.gender,
-                "personality_es": c.personality_es,
-                "avatar_prompt_en": c.avatar_prompt_en,
-                "voice_description": c.voice_description,
-            },
+            (
+                {"name": c.name, "side": c.side, "gender": c.gender}
+                if using_recurring
+                else {
+                    "name": c.name,
+                    "side": c.side,
+                    "gender": c.gender,
+                    "personality_es": c.personality_es,
+                    "avatar_prompt_en": c.avatar_prompt_en,
+                    "voice_description": c.voice_description,
+                }
+            ),
             ensure_ascii=False,
         )
         for c in seed_cast
@@ -958,10 +1033,11 @@ async def plan_chat_story(
     )
 
     photo_rule = (
-        '4. Include 1 dramatic/funny `"kind": "photo"` bubble in Act 1 when a character snaps a candid smartphone picture of what they see, '
-        'with an English `"photo_prompt_en"` (realistic handheld phone camera photo, no text) and Spanish caption `"text_es"`.'
+        '4. Include 1 eerie/dramatic `"kind": "photo"` bubble showing a SIMPLE empty dark room or ominous object clue '
+        '(half-open door, fogged mirror, empty hallway, static TV) in `"photo_prompt_en"` in English — '
+        'NEVER include any person, human, face, or hand holding a phone in `photo_prompt_en`, and STRICTLY NO TEXT!'
         if intent.wants_photos
-        else '4. Do NOT include any `"photo"` bubbles; use only `"message"` and `"system_event"`.'
+        else '4. Do NOT include any `"photo"` bubbles; use only `"message"`, `"voice_note"`, and `"system_event"`.'
     )
 
     voice_hint = (
@@ -1079,8 +1155,8 @@ async def plan_chat_story(
                 ChatMessageInput(role="system", content=sys_act1),
                 ChatMessageInput(role="user", content=clean_prompt),
             ],
-            temperature=0.72,
-            max_tokens=2600,
+            temperature=0.70,
+            max_tokens=1900,
             json_mode=True,
         )
         data1 = _extract_json_object(res1.content)

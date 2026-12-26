@@ -181,8 +181,8 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
                     "clean circular avatar composition, no text"
                 ),
                 voice_description=(
-                    "Clear articulate young Latin American Spanish female voice, dry witty skeptical tone, "
-                    "natural conversational cadence, crisp studio microphone."
+                    "Youthful 16-year-old Latin American Spanish teenage girl voice, bright natural teen pitch, "
+                    "dry witty skeptical conversational tone, crisp studio microphone."
                 ),
             ),
             ShowrunnerCastMember(
@@ -202,8 +202,8 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
                     "clean circular avatar composition, no text"
                 ),
                 voice_description=(
-                    "Expressive young Latin American Spanish male voice, energetic impulsive cadence with nervous energy, "
-                    "natural teen conversational tone, crisp studio microphone."
+                    "Youthful 16-year-old Latin American Spanish teenage boy voice, light bright adolescent tenor pitch, "
+                    "never deep adult bass, energetic impulsive teen cadence, crisp studio microphone."
                 ),
             ),
             ShowrunnerCastMember(
@@ -223,8 +223,8 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
                     "vivid violet backdrop, clean circular avatar composition, no text"
                 ),
                 voice_description=(
-                    "Lively animated young Latin American Spanish male voice, slightly deeper playful dramatic storyteller tone, "
-                    "clear crisp diction, studio microphone."
+                    "Youthful 17-year-old Latin American Spanish teenage boy voice, lively agile adolescent pitch, "
+                    "never deep adult bass, playful animated comedic teen tone, crisp studio microphone."
                 ),
             ),
         ],
@@ -332,6 +332,33 @@ def _pick_least_recent(
         scored.append((uses, last_pos, idx, cand))
     scored.sort(key=lambda t: (t[0], t[1], t[2]))
     return scored[0][3]
+
+
+def get_spooky_pov_photo_prompt(phenomenon: str, location: str = "") -> str:
+    """Return a simple, bone-chilling first-person POV dark house photo prompt with ZERO people or phones in frame."""
+    low = _norm_token(f"{phenomenon} {location}")
+    suffix = (
+        ", first-person POV dim flashlight lighting at night, empty silent home interior, "
+        "completely empty of people, no humans, no faces, no hands, no phone in frame, "
+        "realistic moody low-light photography, strictly no text or letters"
+    )
+    if "espejo" in low or "bano" in low:
+        return "steamy fogged dark bathroom mirror at night with faint wet fingerprints on glass and dim cold hallway light behind" + suffix
+    if "zapatilla" in low or "puerta" in low or "pasillo" in low:
+        return "narrow dark wooden house hallway at night looking toward a slightly ajar bedroom door with a thin ominous shadow cast across the floorboards under the gap" + suffix
+    if "closet" in low or "armario" in low:
+        return "dark teen bedroom corner at night looking toward a slightly open wooden closet door with pitch black darkness inside and clothes barely visible" + suffix
+    if "televisor" in low or "sala" in low:
+        return "pitch dark empty living room at night illuminated only by eerie blue static glow from a turned-on television screen" + suffix
+    if "cocina" in low or "silla" in low or "comedor" in low:
+        return "empty dark home kitchen and dining area at 2 AM with a single wooden chair turned awkwardly facing the closed dark hallway door" + suffix
+    if "ventana" in low or "balcon" in low:
+        return "dark bedroom window at night with rain streaks and eerie cold moonlight showing dark tree branches outside" + suffix
+    if "escalera" in low or "sotano" in low:
+        return "dim wooden home staircase descending into a pitch black basement hallway with a weak flashlight beam illuminating the bottom steps" + suffix
+    if "mojado" in low or "objeto" in low:
+        return "dark bedroom wooden floor at night with wet dripping footprints leading straight from a closed door to the edge of a bed" + suffix
+    return "empty dark home hallway at night with a half-open wooden door and eerie long shadows cast by a dim flashlight beam" + suffix
 
 
 def _filter_compatible_locations(phenomenon: str, locations_pool: list[str], blocked_value: str) -> list[str]:

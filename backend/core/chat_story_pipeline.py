@@ -421,15 +421,20 @@ async def run_chat_story_pipeline(
 
                 if chosen_v is not None:
                     wav_p = orch.series_bible.resolve_path(chosen_v.wav_path)
-                    # Auto-upgrade old uncalibrated too-short (<4.0s) or too-long (>8.8s) auto-designed clips
-                    # that caused F5-TTS slurring, while ALWAYS preserving user-recorded/uploaded & calibrated clips!
+                    # Auto-upgrade old uncalibrated too-short (<4.0s), too-long (>8.8s), OR changed voice_description
+                    # auto-designed clips (e.g., upgrading an old adult bass voice to a youthful teen voice!),
+                    # while ALWAYS preserving user-recorded and user-uploaded clips intact!
                     already_calibrated = (
                         chosen_v.ref_text.strip() == VOICE_CALIBRATION_SENTENCE_ES.strip()
                     )
-                    needs_recal = (
-                        chosen_v.source_kind == "designed"
-                        and not already_calibrated
-                        and (chosen_v.duration_s < 4.0 or chosen_v.duration_s > 8.8)
+                    desc_changed = (
+                        bool(chosen_v.voice_description.strip())
+                        and bool(safe_vdesc.strip())
+                        and chosen_v.voice_description.strip().lower() != safe_vdesc.strip().lower()
+                    )
+                    needs_recal = chosen_v.source_kind == "designed" and (
+                        desc_changed
+                        or (not already_calibrated and (chosen_v.duration_s < 4.0 or chosen_v.duration_s > 8.8))
                     )
                     if wav_p is not None and wav_p.exists() and not needs_recal:
                         voice_refs[sid] = {
@@ -957,10 +962,15 @@ async def run_chat_story_pipeline(
                                         image_engine="z_image_turbo",
                                         checkpoint_name=orch.settings.z_image_turbo_unet,
                                         scene_context=p_msg.photo_prompt_en[:180],
-                                        positive_prompt=f"{p_msg.photo_prompt_en}, strictly no text, no letters, no words anywhere in scene",
+                                        positive_prompt=(
+                                            f"{p_msg.photo_prompt_en}, strictly no people, no humans, no faces, "
+                                            "no phone in frame, no text, no letters anywhere in scene"
+                                        ),
                                         negative_prompt=(
+                                            "person, human, man, woman, boy, girl, face, portrait, selfie, "
+                                            "hand holding phone, smartphone in frame, phone screen, bright room, smiling, "
                                             "text, letters, typography, speech bubble, caption, words on mirror, "
-                                            "phone screen text, watermark, subtitle, logo, ui overlay, collage, blurry"
+                                            "watermark, subtitle, logo, ui overlay, collage, blurry"
                                         ),
                                         edit_instruction="",
                                         assistant_reply="",
