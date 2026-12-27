@@ -4,6 +4,7 @@ quoted self-name tolerance, and Gemma3 12B storywriter brain ranking."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -234,3 +235,56 @@ def test_gemma3_12b_outranks_vl_and_abliterated_for_chat_stories() -> None:
     assert ordered[0][1] == "gemma3:12b"
     assert ordered[1][1] == "qwen3-vl:8b-instruct"
     assert ordered[2][1] == "huihui_ai/qwen3-abliterated:8b"
+
+
+def test_audio_mixer_handles_300_dialogue_lines_without_winerror_206(tmp_path: Path) -> None:
+    """Regression test: 300+ voice lines (10-12 min chat story) must pre-assemble into 1 voice bus WAV
+    and NEVER hit Windows' 32,767-char CreateProcessW command-line limit (`[WinError 206]`)."""
+    import subprocess
+    import wave
+
+    from backend.audio_engine.audio_mixer import build_speech_track_wav, mix_audio_into_video
+    from backend.audio_engine.tts_client import SynthesizedLine
+    from backend.image_engine.video_utils import find_ffmpeg_executable
+
+    # Create a tiny valid 12s silent MP4 + one tiny 0.25s 24kHz mono WAV referenced 300 times
+    mp4 = tmp_path / "long_chat_video.mp4"
+    ffmpeg = find_ffmpeg_executable()
+    subprocess.run(
+        [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=160x160:d=8", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(mp4)],
+        check=True,
+    )
+    deep_dir = tmp_path / "very_long_nested_directory_name_simulating_windows_user_profile_path" / "chat_story_tts_batches"
+    deep_dir.mkdir(parents=True, exist_ok=True)
+    sample_wav = deep_dir / "voice_line_sample_speaker_chat_papa_de_teo_001.wav"
+    with wave.open(str(sample_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(b"\x00\x02" * 4800)  # 0.20s
+
+    # 300 lines with long Windows paths (~45,000+ chars if passed directly as `-i` args!)
+    lines = [
+        SynthesizedLine(
+            index=i,
+            speaker_id="chat_teo",
+            text=f"Línea {i}",
+            wav_path=sample_wav,
+            duration_s=0.20,
+            start_s=round(i * 0.02, 3),
+            sample_rate=24000,
+            on_camera=True,
+        )
+        for i in range(300)
+    ]
+
+    speech_out = tmp_path / "speech_300.wav"
+    sp_res = build_speech_track_wav(dialogue_lines=lines, duration_s=8.0, output_path=speech_out, only_on_camera=True)
+    assert sp_res["created"] is True
+    assert sp_res["on_camera_count"] == 300
+
+    mix_res = mix_audio_into_video(video_path=mp4, dialogue_lines=lines, target_lufs=-14.0)
+    assert mix_res["mixed"] is True
+    assert mix_res["dialogue_count"] == 300
+    assert mix_res["size_bytes"] > 1024
+

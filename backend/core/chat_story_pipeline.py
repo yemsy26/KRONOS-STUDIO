@@ -389,6 +389,11 @@ async def run_chat_story_pipeline(
                     )
                     provider, model_id = cand_prov, cand_model
                     llm_client = c_client
+                    with contextlib.suppress(Exception), orch.repo.db.connect() as conn:
+                        conn.execute(
+                            "UPDATE generations SET brain_provider = ?, brain_model = ? WHERE id = ?",
+                            (provider, model_id, gen_id),
+                        )
                     break
                 except Exception as exc:  # noqa: BLE001 - safe failover across installed brains
                     logger.debug("Chat story brain candidate %s/%s failed: %s", cand_prov, cand_model, exc)
