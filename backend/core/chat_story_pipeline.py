@@ -319,8 +319,14 @@ async def run_chat_story_pipeline(
 
             await orch.vram.prepare_for_llm(provider)
             llm_client = orch.get_llm_client(provider)
-            # Prefer official non-abliterated Instruct models first for cleaner, richer Spanish dialogue!
-            raw_attempts = brain_failover_chain or [(provider, model_id)]
+            # Always include primary `(provider, model_id)` alongside `brain_failover_chain` (which excludes primary!),
+            # and prefer official non-abliterated Instruct models first for crisp, lively 1st-person Spanish dialogue!
+            seen_brains: set[tuple[str, str]] = set()
+            raw_attempts: list[tuple[Literal["lmstudio", "ollama"], str]] = []
+            for cand_pair in [(provider, model_id), *brain_failover_chain]:
+                if cand_pair[1] and cand_pair not in seen_brains:
+                    seen_brains.add(cand_pair)
+                    raw_attempts.append(cand_pair)
             attempts = sorted(
                 raw_attempts,
                 key=lambda pair: (
@@ -510,7 +516,7 @@ async def run_chat_story_pipeline(
                         speaker_id=speaker_ids[c.name],
                         voice_description=(
                             f"{char_by_sid[speaker_ids[c.name]].voice_description[:205].rstrip()} "
-                            "Speak calmly at moderate studio volume, clear neutral Spanish diction, steady pace."
+                            "Lively expressive comedy conversational delivery, clear Spanish diction, clean studio mic."
                         )[:318],
                         language="Spanish",
                     )

@@ -16,11 +16,10 @@ from typing import Any
 
 from backend.image_engine.video_utils import find_ffmpeg_executable
 
-# Phonetically balanced ~5.8–6.8s Spanish calibration phrase covering tricky Spanish clusters
-# (`qu`, `cu`, `g/l/p`, `rr/r`, `ch`, `ll`, `c/z`) in the sweet spot for F5-TTS (5.5–7.5s, never >9s).
+# Phonetically balanced ~5.8–6.6s lively Spanish calibration phrase covering tricky Spanish clusters
+# (`qu`, `cu`, `g/l/p`, `rr/r`, `ch`, `ñ/s`) with warm playful comedy energy (never solemn/monotone!).
 VOICE_CALIBRATION_SENTENCE_ES = (
-    "Hola, quiero contarles con calma cuál fue el golpe raro que escuchamos "
-    "anoche cerca de la puerta."
+    "Oye, quiero contarte cuál fue el golpe raro de anoche que nos asustó pero dio mucha risa."
 )
 DEFAULT_RECORDING_GUIDE_ES = VOICE_CALIBRATION_SENTENCE_ES
 

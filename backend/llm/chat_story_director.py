@@ -246,16 +246,16 @@ def strip_emojis_for_tts(text: str) -> str:
 
 
 def default_voice_description(gender: Literal["female", "male", "neutral"], idx: int) -> str:
-    """Return a clean >=12-char Latin American Spanish voice prompt for Qwen3-TTS calibration."""
+    """Return a clean >=12-char fun, distinct Latin American Spanish voice prompt for Qwen3-TTS calibration."""
     female_tones = (
-        "Expressive young adult Latin American Spanish female voice, natural lively conversational tone, crisp studio mic.",
-        "Warm articulate adult Latin American Spanish female voice, reactive storytelling cadence, clean studio mic.",
-        "Playful energetic Latin American Spanish female voice, clear bright delivery, crisp studio mic.",
+        "Bright lively 17-year-old Latin American Spanish teenage girl voice, playful witty comedic sass, smiling energetic delivery, crisp studio mic.",
+        "Warm upbeat young adult Latin American Spanish female voice, expressive funny storytelling cadence, clean studio mic.",
+        "Cheerful cheeky Latin American Spanish female voice, clear bright animated comedic timing, crisp studio mic.",
     )
     male_tones = (
-        "Expressive young adult Latin American Spanish male voice, natural casual conversational tone, crisp studio mic.",
-        "Deep resonant adult Latin American Spanish male voice, grounded dramatic storytelling cadence, crisp studio mic.",
-        "Energetic witty Latin American Spanish male voice, brisk natural conversational rhythm, crisp studio mic.",
+        "Goofy animated 16-year-old Latin American Spanish teenage boy voice, bright lighter youthful tenor pitch, fast funny expressive timing, crisp studio mic.",
+        "Unmistakably masculine 18-year-old Latin American Spanish young guy voice, warm fuller comedic baritone, funny theatrical buddy tone, crisp studio mic.",
+        "Energetic witty young Latin American Spanish male voice, brisk playful comedic rhythm, crisp studio mic.",
     )
     if gender == "female":
         return female_tones[idx % len(female_tones)]
@@ -633,6 +633,72 @@ def _normalize_characters(
     return out
 
 
+_VALID_SYSTEM_EVENT_RE = re.compile(
+    r"\b("
+    r"añadi[oó]\s+a|agreg[oó]\s+a|elimin[oó]\s+a|sac[oó]\s+a|"
+    r"sali[oó]\s+del\s+grupo|abandon[oó]\s+el\s+grupo|se\s+uni[oó]|"
+    r"cambi[oó]\s+(?:el\s+nombre|la\s+foto|el\s+[ií]cono|la\s+descripci[oó]n)|"
+    r"cre[oó]\s+el\s+grupo|ahora\s+es\s+admin"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_FAKE_SYSTEM_META_RE = re.compile(
+    r"\b("
+    r"el\s+sistema|interrumpe|anuncia\s+una|nueva\s+fase|repetici[oó]n\s+del|"
+    r"tono\s+amenazador|rompiendo\s+el\s+ritmo|la\s+m[uú]sica|el\s+ambiente|"
+    r"nivel\s+de\s+tensi[oó]n|escena\s+\d|narrador"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_NARRATOR_COMMENTARY_RE = re.compile(
+    r"\b("
+    r"intenta\s+razonar|pierde\s+la\s+calma|reacciona\s+con|su\s+frase\s+(?:suena|sona)|"
+    r"su\s+tono\s+cambia|la\s+voz\s+de\s+[a-z\u00e1\u00e9\u00ed\u00f3\u00fa\u00fc\u00f1]+|"
+    r"su\s+voz\s+tiembla|el\s+ambiente\s+se\s+siente|la\s+m[uú]sica\s+se\s+vuelve|"
+    r"revela\s+un\s+cambio|en\s+su\s+perspectiva|empieza\s+a\s+dudar|"
+    r"ella\s+ya\s+no|[\u00e9e]l\s+ya\s+no|la\s+l[oó]gica\s+se\s+derrumba|"
+    r"pregunta\s+incierta|confesi[oó]n\s+casi|el\s+sistema\s+interrumpe|"
+    r"el\s+sistema\s+anuncia|el\s+silencio\s+se\s+vuelve|evitar\s+lo\s+sobrenatural|"
+    r"la\s+pregunta\s+de\s+[a-z\u00e1\u00e9\u00ed\u00f3\u00fa\u00fc\u00f1]+|"
+    r"se\s+da\s+cuenta\s+de\s+que\s+no|mira\s+con\s+temor|responde\s+con\s+nervios"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_valid_whatsapp_system_event(text: str) -> bool:
+    """Return True ONLY for authentic WhatsApp group notifications (never fake narrator/system banners)."""
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean or len(clean) > 95:
+        return False
+    if _FAKE_SYSTEM_META_RE.search(clean):
+        return False
+    return bool(_VALID_SYSTEM_EVENT_RE.search(clean))
+
+
+def is_narrator_commentary_line(text: str, cast_names: list[str] | tuple[str, ...] = ()) -> bool:
+    """Detect 3rd-person narrator/screenplay beats mistakenly emitted as WhatsApp dialogue."""
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean:
+        return False
+    if _NARRATOR_COMMENTARY_RE.search(clean):
+        return True
+    # Catch lines like "Cami intenta...", "Teo pierde...", "Luqui duda...", "Cami responde..."
+    for name in cast_names:
+        n = name.strip()
+        if len(n) < 3:
+            continue
+        if re.match(
+            rf"^{re.escape(n)}\s+(?:intenta|pierde|reacciona|responde|pregunta|habla|duda|act[uú]a|decide|empieza|comienza|trata|cambia|mira|tiembla|confiesa|acepta|niega)\b",
+            clean,
+            re.IGNORECASE,
+        ):
+            return True
+    return False
+
+
 def _normalize_messages(
     raw_msgs: list[dict[str, Any]],
     characters: list[ChatCharacterSpec],
@@ -641,6 +707,7 @@ def _normalize_messages(
     start_clock: str = "20:00",
     allow_photos: bool = True,
     max_photos_remaining: int = 3,
+    max_system_events_remaining: int = 2,
     genre: ChatStoryGenre = "suspense",
 ) -> list[ChatMessageItem]:
     char_by_low = {c.name.lower(): c.name for c in characters}
@@ -648,6 +715,7 @@ def _normalize_messages(
     default_speakers = [c.name for c in characters]
     out: list[ChatMessageItem] = []
     photos_used = 0
+    system_events_used = 0
 
     default_photo_by_genre = {
         "horror": get_spooky_pov_photo_prompt("puerta pasillo oscuro", ""),
@@ -671,9 +739,10 @@ def _normalize_messages(
             kind = "message"
 
         text_es = re.sub(r"\s+", " ", str(rm.get("text_es") or rm.get("t") or rm.get("text") or "").strip())
-        # Strip stage-direction brackets like '[Risa nerviosa]' or '[Susurro]' so TTS NEVER reads stage notes aloud!
-        text_no_brackets = re.sub(r"\[[^\]]{2,60}\]", " ", text_es)
-        text_no_brackets = re.sub(r"\s+", " ", text_no_brackets).strip(" ,.-:")
+        # Strip stage-direction brackets like '[Risa nerviosa]' or '*(sonido de puerta)*' so TTS NEVER reads stage notes aloud!
+        text_no_brackets = re.sub(r"\[[^\]]{2,70}\]", " ", text_es)
+        text_no_brackets = re.sub(r"\*?\([^)]{3,70}\)\*?", " ", text_no_brackets)
+        text_no_brackets = re.sub(r"\s+", " ", text_no_brackets).strip(" ,.-:*")
         if kind != "system_event":
             if text_no_brackets:
                 text_es = text_no_brackets
@@ -692,6 +761,10 @@ def _normalize_messages(
         raw_react = str(rm.get("reaction_emoji") or rm.get("r") or "").strip()[:4]
         photo_prompt = ""
         if kind == "system_event":
+            # ONLY allow real WhatsApp group membership/admin pills (never fake "[SISTEMA] El sistema interrumpe...")
+            if system_events_used >= max_system_events_remaining or not is_valid_whatsapp_system_event(text_es):
+                continue
+            system_events_used += 1
             speaker = ""
             spoken_es = ""
             pause_s = 0.55
@@ -738,19 +811,25 @@ def _normalize_messages(
 
 
 def _parse_plain_script_lines(raw_text: str) -> list[dict[str, Any]]:
-    """Foolproof failover parser for plain-text chat scripts (`Cami: ...`, `[AUDIO] Teo: ...`, `[SISTEMA] ...`)."""
+    """Foolproof failover parser for plain-text chat scripts (`Cami: ...`, multi-line `Cami:\n...`, `[AUDIO] Teo: ...`, `[FOTO: ...]`)."""
     items: list[dict[str, Any]] = []
+    pending_speaker = ""
+    last_speaker = ""
     for raw_ln in (raw_text or "").splitlines():
         ln = raw_ln.strip().lstrip("-*•0123456789.) ").strip()
-        if len(ln) < 4:
+        if not ln or ln.startswith(("—", "---", "**TÍTULO", "**TITULO", "TÍTULO:", "TITULO:", "FIN")):
             continue
         m_sys = re.match(r"^\[(?:SISTEMA|EVENTO)\]\s*(.+)$", ln, re.IGNORECASE)
         if m_sys:
             items.append({"k": "e", "t": m_sys.group(1).strip()})
+            pending_speaker = ""
             continue
         m_aud = re.match(r"^\[AUDIO\]\s*([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 _-]{2,24})\s*:\s*(.+)$", ln, re.IGNORECASE)
         if m_aud:
-            items.append({"k": "a", "s": m_aud.group(1).strip(), "t": m_aud.group(2).strip()})
+            spk = m_aud.group(1).strip()
+            items.append({"k": "a", "s": spk, "t": m_aud.group(2).strip()})
+            last_speaker = spk
+            pending_speaker = ""
             continue
         m_pho = re.match(
             r"^\[FOTO\s*:\s*([^\]]+)\]\s*([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 _-]{2,24})\s*:\s*(.+)$",
@@ -758,18 +837,50 @@ def _parse_plain_script_lines(raw_text: str) -> list[dict[str, Any]]:
             re.IGNORECASE,
         )
         if m_pho:
+            spk = m_pho.group(2).strip()
             items.append(
                 {
                     "k": "f",
                     "p": m_pho.group(1).strip(),
-                    "s": m_pho.group(2).strip(),
+                    "s": spk,
                     "t": m_pho.group(3).strip(),
                 }
             )
+            last_speaker = spk
+            pending_speaker = ""
             continue
-        m_msg = re.match(r"^([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,20})\s*:\s*(.+)$", ln)
+        m_pho_only = re.match(r"^\[FOTO\s*:\s*([^\]]+)\]\s*$", ln, re.IGNORECASE)
+        if m_pho_only:
+            items.append(
+                {
+                    "k": "f",
+                    "p": m_pho_only.group(1).strip(),
+                    "s": pending_speaker or last_speaker,
+                    "t": "Miren esta foto que acabo de tomar 😱",
+                }
+            )
+            pending_speaker = ""
+            continue
+        m_spk_only = re.match(r"^\*{0,2}([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,20})\*{0,2}\s*:\s*$", ln)
+        if m_spk_only:
+            cand = m_spk_only.group(1).strip()
+            if cand.lower() not in ("titulo", "título", "escena", "todos", "sistema"):
+                pending_speaker = cand
+            else:
+                pending_speaker = ""
+            continue
+        m_msg = re.match(r"^\*{0,2}([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,20})\*{0,2}\s*:\s*(.+)$", ln)
         if m_msg:
-            items.append({"k": "m", "s": m_msg.group(1).strip(), "t": m_msg.group(2).strip()})
+            spk = m_msg.group(1).strip()
+            if spk.lower() not in ("titulo", "título", "escena", "todos"):
+                items.append({"k": "m", "s": spk, "t": m_msg.group(2).strip()})
+                last_speaker = spk
+            pending_speaker = ""
+            continue
+        if pending_speaker and len(ln) >= 4:
+            items.append({"k": "m", "s": pending_speaker, "t": ln})
+            last_speaker = pending_speaker
+            pending_speaker = ""
     return items
 
 
@@ -889,8 +1000,9 @@ def _fallback_chat_story(
                 {"kind": "system_event", "block_label": "8:00-10:00 Cierre en alto", "text_es": f"{guest_name} salió del grupo"},
             ])
         raw_lines.extend([
-            {"kind": "message", "speaker": prot, "block_label": "8:00-10:00 Cierre en alto", "text_es": "Mi mamá gritó desde el pasillo que apague la luz o mañana sin celular, pero la luz estaba apagada... 😨", "spoken_es": "Mi mamá gritó desde el pasillo que apague la luz o mañana sin celular, pero la luz estaba apagada.", "reaction_emoji": "💀"},
-            {"kind": "message", "speaker": s_super, "block_label": "8:00-10:00 Cierre en alto", "text_es": "Nadie duerme hoy, nos vemos mañana en el recreo con el cargador al cien."},
+            {"kind": "message", "speaker": s_skeptic, "block_label": "5:00-8:00 Caos/Clímax", "text_es": "Tranquilo, ya voy saliendo a tu cuadra con mi hermano para ayudarte a revisar 😅"},
+            {"kind": "message", "speaker": prot, "block_label": "8:00-10:00 Cierre en alto", "text_es": "Falsa alarma chicos, prendí la luz y era mi papá comiendo pastel escondido junto al gato 😂", "spoken_es": "Falsa alarma chicos, prendí la luz y era mi papá comiendo pastel escondido junto al gato.", "reaction_emoji": "😂"},
+            {"kind": "message", "speaker": s_super, "block_label": "8:00-10:00 Cierre en alto", "text_es": "Me hiciste tirar sal por toda la casa para nada, mañana invitas el desayuno en el recreo 😂"},
         ])
         messages = _normalize_messages(raw_lines, chars, allow_photos=intent.wants_photos, genre="horror")
         return ChatStoryPlan(
@@ -906,16 +1018,16 @@ def _fallback_chat_story(
             messages=messages,
             music_prompt_en="",
             assistant_reply_es=f"Episodio #{rotation.episodio_num} de {showrunner.title} listo con rotación anti-repetición.",
-            reasoning_es="Guión diario 5 bloques horror-comedy con notas de voz y prueba fotográfica.",
+            reasoning_es="Guión diario 5 bloques de terror suave y comedia entre amigos con solución graciosa.",
             is_daily_episode=True,
-            rol_padres_es="Los padres duermen cerca y amenazan con quitar el celular si escuchan ruido nocturno.",
+            rol_padres_es="Los padres duermen cerca y el susto nocturno termina resuelto de forma graciosa y segura.",
             estado_grupo_es=(
-                f"Entró y salió {guest_name}; el grupo quedó en alerta hasta el día siguiente."
+                f"Entró y salió {guest_name}; al final todo se resolvió con risas y sin peligro."
                 if rotation.include_guest
-                else "El grupo base quedó en alerta con el misterio sin resolver en la luz apagada."
+                else "El susto se resolvió con una explicación graciosa y todos terminaron riéndose en el grupo."
             ),
             invitado_quien=guest_name if rotation.include_guest else "",
-            gancho_resumen_es=f"{prot} descubre {rotation.fenomeno.lower()} en {rotation.ubicacion_casa.lower()}.",
+            gancho_resumen_es=f"{prot} se asusta por {rotation.fenomeno.lower()} en {rotation.ubicacion_casa.lower()}, pero todo se resuelve bien.",
         )
 
     if intent.genre == "comedy":
@@ -1051,26 +1163,28 @@ async def plan_chat_story(
     showrunner_block = ""
     if showrunner is not None and rotation is not None:
         guest_line = (
-            f"Guest today: {rotation.guest_type} (add via system event `k:\"e\"` and name in `invitado_quien`)."
+            f"Invitado opcional hoy: {rotation.guest_type} (solo si aporta comedia/suspenso, usa `kind\":\"system_event\"` únicamente con 'X añadió a Y' / 'Y salió del grupo' y pon su nombre en `invitado_quien`)."
             if rotation.include_guest
-            else 'No external guest today (`invitado_quien`: "").'
+            else 'NO hay invitado hoy (`invitado_quien`: ""). NO uses ningún mensaje `system_event`.'
         )
         showrunner_block = (
-            f"SERIE: '{showrunner.title}' (Ep #{rotation.episodio_num} · amigos estudiantes adolescentes que viven con sus padres).\n"
-            f"PROTAGONISTA HOY: {rotation.protagonista_name} (habla SIEMPRE en 1ra persona 'yo/me/mi', NUNCA diga 'el protagonista' ni su propio nombre).\n"
-            f"PREMISA NUEVA DE HOY (inventa un giro original, suspenso real + humor adolescente natural): {rotation.fenomeno} · Lugar: {rotation.ubicacion_casa}.\n"
+            f"SERIE: '{showrunner.title}' (Ep #{rotation.episodio_num} · 3 amigos estudiantes que viven con sus padres).\n"
+            f"PROTAGONISTA DE HOY: {rotation.protagonista_name} (empieza contando el problema EN PRIMERA PERSONA 'yo/me/mi').\n"
+            f"SITUACIÓN NUEVA DE HOY (terror suave + comedia, NUNCA pasa nada grave y SIEMPRE se soluciona de forma graciosa o tranquilizadora al final): {rotation.fenomeno} · Lugar: {rotation.ubicacion_casa}.\n"
             f"{guest_line}\n"
-            "Incluye tensión graciosa con los padres (ej. miedo a despertarlos o que quiten el celular), MÁXIMO 1 o 2 notas de voz (`k:\"a\"`) habladas en español real (JAMÁS pongas acotaciones entre corchetes como '[Sonido...]' ni '[Susurro]').\n"
+            "Dinámica real de amigos: los otros 2 se preocupan, hacen bromas y uno hasta puede ofrecer ir a ayudar o dar un plan gracioso para no despertar a los papás.\n"
         )
 
     photo_rule = (
-        'Incluye 1 foto (`k:"f"`) con `p` en inglés describiendo SOLO un objeto o lugar oscuro vacío SIN personas, SIN rostros, SIN manos con celular y SIN texto.'
+        'Incluye exactamente 1 foto (`kind:"photo"`) en medio de la historia con `photo_prompt_en` en inglés describiendo SOLO un rincón u objeto vacío de la casa SIN personas, SIN rostros, SIN manos con celular y SIN texto.'
         if intent.wants_photos
-        else 'NO uses fotos (`k:"f"`).'
+        else 'NO uses fotos (`kind:"photo"`).'
     )
 
-    c0_name = seed_cast[0].name
-    c1_name = seed_cast[1].name
+    c0_name = rotation.protagonista_name if (showrunner is not None and rotation is not None) else seed_cast[0].name
+    other_names = [c.name for c in seed_cast if c.name != c0_name]
+    c1_name = other_names[0] if other_names else seed_cast[-1].name
+    c2_name = other_names[1] if len(other_names) >= 2 else c1_name
     daily_keys = (
         '"rol_padres_es":"...", "estado_grupo_es":"...", "invitado_quien":"", "gancho_resumen_es":"...", '
         if (showrunner is not None and rotation is not None)
@@ -1082,21 +1196,25 @@ async def plan_chat_story(
         else '"characters":[{"name":"...","side":"left"|"right","gender":"female"|"male","avatar_prompt_en":"..."}], '
     )
 
-    # Compact high-signal system prompt (~1,550 chars = ~400 tokens -> 4x faster, zero context overflow!)
+    # Crystal-clear 1st-person casual WhatsApp dialogue prompt (NEVER cryptic 1-letter keys that trigger narrator mode!)
     sys_act1 = (
-        f"Eres un guionista creativo de historias virales de WhatsApp en español latino neutro (género: {intent.genre}).\n"
-        f"ACTO 1 de {num_acts}. Inventa una historia 100% NUEVA, original y atrapante con {msgs_per_act} mensajes ágiles.\n"
+        f"Eres un guionista de conversaciones casuales y divertidas de WhatsApp entre 3 amigos estudiantes en español latino (género: {intent.genre}, estilo terror suave y comedia).\n"
+        f"ACTO 1 de {num_acts}. Inventa una historia 100% NUEVA y entretenida con {msgs_per_act} mensajes cortos reales de WhatsApp.\n"
         f"{continuity_block}{showrunner_block}"
-        f"PERSONAJES FIJOS (usa SOLO estos nombres exactos y respeta su género):\n{cast_lines}\n"
-        "REGLAS CLAVE:\n"
-        "1. Español natural de Latinoamérica (6–18 palabras por burbuja), ortografía clara y sin palabras inventadas ni errores de género. PROHIBIDO 'cachondeo', 'tío', 'joder' o acotaciones entre corchetes `[...]`.\n"
-        "2. CADA personaje habla en PRIMERA PERSONA ('yo vi', 'me pasó'); JAMÁS diga 'el protagonista' ni hable de sí mismo en 3ra persona.\n"
-        "3. Empieza directo con el problema concreto en el mensaje 1 y mantén conversación natural: mayoría mensajes normales (`k:\"m\"`), máximo 1–2 audios (`k:\"a\"`) con palabras habladas reales.\n"
-        "4. Lógica estricta causa-efecto de principio a fin: gancho concreto → negación/broma → prueba → clímax → final fuerte con suspenso o giro inolvidable (NUNCA termines con 'todo está bien').\n"
-        f"5. {photo_rule}\n"
-        "6. Usa llaves JSON compactas en cada mensaje: `s`=nombre, `k`='m'(texto)|'a'(audio)|'f'(foto)|'e'(evento sistema), `t`=texto español, `r`=emoji reacción opcional, `p`=prompt foto inglés si `k`='f'.\n"
-        f'Devuelve SOLO JSON válido compacto:\n{{{chars_key}"story_title_es":"...","group_name_es":"...","hook_quote_es":"...",{daily_keys}'
-        f'"messages":[{{"s":"{c0_name}","k":"m","t":"<inicio concreto>"}},{{"s":"{c1_name}","k":"a","t":"<audio corto>","r":"😱"}}]}}'
+        f"LOS 3 AMIGOS DEL GRUPO (TODOS deben participar y hablar con su personalidad):\n{cast_lines}\n"
+        "REGLAS OBLIGATORIAS (CUMPLE TODAS):\n"
+        "1. CONVERSACIÓN REAL EN PRIMERA PERSONA: Cada `text_es` es LITERALMENTE lo que ese amigo escribe en el chat (6–18 palabras, español latino natural, bien conjugado y chistoso). Escribe en minúsculas normales de WhatsApp (solo Luqui puede poner 1–2 palabras sueltas en MAYÚSCULAS por emoción).\n"
+        "2. PROHIBIDO NARRAR EN TERCERA PERSONA: JAMÁS escribas descripciones de narrador o guión como 'Cami intenta razonar', 'Teo pierde la calma', 'La voz de Cami tiembla', 'El ambiente se siente extraño' ni 'El sistema interrumpe'.\n"
+        "3. TERROR SUAVE QUE SIEMPRE SE SOLUCIONA: El protagonista arranca contando EN SU PROPIO ESTILO el susto/rareza concreto de hoy -> los otros 2 se preocupan, bromean y uno puede ofrecer ir a ayudar -> pico gracioso de nervios -> al final NUNCA pasa nada grave y el misterio SIEMPRE se soluciona con una explicación graciosa o tranquilizadora (gato, papá, hermano, viento, objeto olvidado, etc.) y se ríen juntos.\n"
+        "4. MENSAJES LIMPIOS: Usa casi siempre `kind:\"message\"`, máximo 1 o 2 notas de voz (`kind:\"voice_note\"`) con palabras habladas reales (PROHIBIDO corchetes `[Susurro]` o `[Sonido]`). NO inventes mensajes de sistema (`system_event` SOLO si alguien entra o sale del grupo: 'X añadió a Y').\n"
+        "5. Nadie se menciona a sí mismo por su nombre ni usa palabras como 'el protagonista', 'cachondeo', 'tío' o 'joder'. Empieza directo con una frase ORIGINAL (sin repetir saludos genéricos).\n"
+        f"6. {photo_rule}\n"
+        f'Devuelve SOLO JSON válido:\n{{{chars_key}"story_title_es":"...","group_name_es":"...","hook_quote_es":"...",{daily_keys}'
+        '"messages":['
+        f'{{"speaker":"{c0_name}","kind":"message","text_es":"<mensaje original en 1ra persona contando el suceso raro de hoy>"}},'
+        f'{{"speaker":"{c1_name}","kind":"message","text_es":"<reacción graciosa y natural de amigo en 1ra persona>"}},'
+        f'{{"speaker":"{c2_name}","kind":"message","text_es":"<comentario chistoso o de apoyo en 1ra persona>"}}'
+        "]}"
     )
 
     data1: dict[str, Any] | None = None
@@ -1107,8 +1225,8 @@ async def plan_chat_story(
                 ChatMessageInput(role="system", content=sys_act1),
                 ChatMessageInput(role="user", content=clean_prompt),
             ],
-            temperature=0.60,
-            max_tokens=1600,
+            temperature=0.48,
+            max_tokens=1800,
             json_mode=True,
         )
         data1 = _extract_json_object(res1.content)
@@ -1118,14 +1236,14 @@ async def plan_chat_story(
     # Foolproof plain-line LLM retry if JSON failed — NEVER drops to static repeated template when Brain is online!
     if not data1 or not isinstance(data1.get("messages"), list) or not data1["messages"]:
         plain_sys = (
-            f"Escribe {msgs_per_act} líneas cortas de un chat de WhatsApp 100% NUEVO en español latino.\n"
+            f"Escribe {msgs_per_act} mensajes reales y divertidos de un grupo de WhatsApp entre {cast_names_csv} en español latino.\n"
             f"{showrunner_block}"
-            f"Personajes: {cast_names_csv}. Usa PRIMERA persona, nunca 'el protagonista'.\n"
+            "REGLAS: Conversación 100% en PRIMERA persona (PROHIBIDO narrar como 'Cami intenta...' o 'El sistema...'). "
+            "Terror suave y comedia: los amigos se preocupan, bromean, uno ayuda y AL FINAL todo se soluciona de forma graciosa sin nada grave.\n"
             "Formato exacto (una línea por mensaje, sin JSON):\n"
-            f"{c0_name}: mensaje concreto del inicio\n"
-            f"[AUDIO] {c1_name}: nota de voz corta\n"
-            "[FOTO: dark empty hallway ajar door, no people, no text] "
-            f"{c0_name}: texto de la foto"
+            f"{c0_name}: Oigan, necesito ayuda porque acaba de pasar algo rarísimo aquí\n"
+            f"{c1_name}: ¿Qué pasó ahora? Cuéntanos tranquilo\n"
+            f"[AUDIO] {c2_name}: Escuchen esto bajito que no quiero despertar a mis papás"
         )
         try:
             res_plain = await llm_client.chat(
@@ -1134,8 +1252,8 @@ async def plan_chat_story(
                     ChatMessageInput(role="system", content=plain_sys),
                     ChatMessageInput(role="user", content=clean_prompt),
                 ],
-                temperature=0.78,
-                max_tokens=1200,
+                temperature=0.72,
+                max_tokens=1400,
                 json_mode=False,
             )
             plain_msgs = _parse_plain_script_lines(res_plain.content)
@@ -1191,20 +1309,20 @@ async def plan_chat_story(
         cast_names = ", ".join(c.name for c in characters)
         can_photo_this_act = intent.wants_photos and photos_so_far < max_total_photos
         photo_act_hint = (
-            'Puedes incluir 1 foto (`k:"f"`) con `p` en inglés (solo lugar/objeto oscuro SIN personas ni texto).'
+            'Puedes incluir 1 foto (`kind:"photo"`) con `photo_prompt_en` en inglés (solo lugar/objeto oscuro SIN personas ni texto).'
             if can_photo_this_act
-            else 'Usa `k:"m"`, `k:"a"` (audio) y `k:"e"` (evento).'
+            else 'Usa solo `kind:"message"` y máximo 1 `kind:"voice_note"`. NO inventes eventos de sistema.'
         )
         block_act_hint = ""
         if showrunner is not None and rotation is not None and act_num <= len(FIVE_BLOCK_TIMESTAMPS):
             b_ts, b_lbl = FIVE_BLOCK_TIMESTAMPS[act_num - 1]
             block_act_hint = f'Bloque "{b_ts} {b_lbl}". '
         sys_cont = (
-            f"Continúa la MISMA historia de WhatsApp sin repetir líneas. ACTO {act_num}/{num_acts}. {block_act_hint}"
-            f"{'Lleva la trama a un clímax real y un cierre memorable en alto.' if is_final else 'Escala la tensión y comedia con un giro nuevo.'}\n"
-            f"Escribe {msgs_per_act} mensajes NUEVOS usando SOLO: {cast_names}. {photo_act_hint}\n"
-            "Primera persona siempre; nunca 'el protagonista' ni autocompasión en 3ra persona.\n"
-            'Devuelve SOLO JSON compacto: {"messages":[{"s":"...","k":"m"|"a"|"f"|"e","t":"...","r":"","p":""}]}'
+            f"Continúa la MISMA conversación casual de WhatsApp sin repetir líneas. ACTO {act_num}/{num_acts}. {block_act_hint}"
+            f"{'Resuelve el misterio con una explicación graciosa y segura (nada grave pasa) y cierra con risas entre los 3 amigos.' if is_final else 'Sube el susto ligero y las bromas; uno de los amigos puede ofrecer ayudar.'}\n"
+            f"Escribe {msgs_per_act} mensajes NUEVOS en PRIMERA persona usando a TODOS: {cast_names}. {photo_act_hint}\n"
+            "PROHIBIDO narrar en 3ra persona ('Cami intenta...', 'Teo pierde la calma...') ni inventar mensajes de sistema.\n"
+            'Devuelve SOLO JSON: {"messages":[{"speaker":"...","kind":"message"|"voice_note"|"photo","text_es":"...","reaction_emoji":"","photo_prompt_en":""}]}'
         )
         try:
             res_act = await llm_client.chat(
@@ -1217,7 +1335,7 @@ async def plan_chat_story(
                     ),
                 ],
                 temperature=0.62,
-                max_tokens=1400,
+                max_tokens=1600,
                 json_mode=True,
             )
             data_act = _extract_json_object(res_act.content)
@@ -1358,6 +1476,28 @@ def evaluate_story_deterministic_issues(
             issues.append(f"{m.speaker} se menciona a sí mismo en tercera persona ('{m.text_es[:50]}').")
             break
 
+    # Narrator / 3rd-person screenplay beat detector (NEVER allow "Cami intenta razonar" or "Teo pierde la calma"!)
+    cast_names_list = [c.name for c in plan.characters]
+    narrator_hits = [m.text_es[:55] for m in spoken_msgs if is_narrator_commentary_line(m.text_es, cast_names_list)]
+    if narrator_hits:
+        issues.append(
+            f"El guión usa narración en tercera persona en vez de mensajes reales de chat ({len(narrator_hits)} líneas, ej: '{narrator_hits[0]}')."
+        )
+
+    # All-cast participation check: when 3 friends are in the group and story has >= 9 lines, everyone MUST speak!
+    if len(plan.characters) >= 3 and len(spoken_msgs) >= 9:
+        spoken_by_low = {m.speaker.strip().lower() for m in spoken_msgs if m.speaker.strip()}
+        missing = [c.name for c in plan.characters[:3] if c.name.strip().lower() not in spoken_by_low]
+        if missing:
+            issues.append(
+                f"Faltan personajes por hablar en el grupo ({', '.join(missing)}); todos los amigos deben conversar."
+            )
+
+    # Reject any non-WhatsApp fake system events that slipped past normalization
+    bad_sys = [m.text_es[:50] for m in plan.messages if m.kind == "system_event" and not is_valid_whatsapp_system_event(m.text_es)]
+    if bad_sys:
+        issues.append(f"Hay avisos falsos de sistema que no son eventos de WhatsApp ('{bad_sys[0]}').")
+
     # Cross-episode originality check: reject if >= 2 lines recycle prior episode dialogue!
     if prior_dialogue_lines:
         prev_norm = [re.sub(r"[^a-z0-9 ]+", "", p.lower()).strip() for p in prior_dialogue_lines if len(p) >= 14]
@@ -1394,9 +1534,10 @@ async def audit_and_repair_chat_story(
     continuity_block: str = "",
     prior_dialogue_lines: list[str] | None = None,
 ) -> ChatStoryPlan:
-    """Automatic Story QC Gate: verifies beginning/middle/ending, zero self-mentions, and zero recycled dialogue.
+    """Automatic Story QC Gate: verifies 1st-person casual dialogue, all-cast participation,
+    safe/funny resolution, zero self-mentions, and zero narrator commentary.
 
-    NEVER replaces an original LLM story with a static canned template!
+    Non-destructive ratchet: NEVER overwrites a cleaner draft with a worse repair!
     """
     det_issues = evaluate_story_deterministic_issues(
         plan,
@@ -1414,9 +1555,10 @@ async def audit_and_repair_chat_story(
     llm_issues: list[str] = []
     if not det_issues:
         audit_sys = (
-            "Audita este guión de WhatsApp en español.\n"
-            "Verifica: 1) inicio concreto, 2) causa-efecto lógica sin que nadie se mencione a sí mismo ni confunda géneros, "
-            "3) final real y cerrado, 4) español natural.\n"
+            "Audita esta conversación de WhatsApp entre amigos en español latino.\n"
+            "Verifica: 1) TODOS hablan en 1ra persona como amigos reales (cero narración en 3ra persona ni avisos falsos de sistema), "
+            "2) inicio concreto y causa-efecto clara sin que nadie se mencione a sí mismo, "
+            "3) terror suave / comedia con solución clara y graciosa al final (sin tragedias graves ni cortes bruscos).\n"
             'Devuelve SOLO JSON: {"passed": true|false, "issues": ["fallo breve si existe"]}'
         )
         try:
@@ -1458,22 +1600,94 @@ async def audit_and_repair_chat_story(
             }
         )
 
-    # ── Compact 1-Pass Story Repair (keeps original characters, NEVER drops to static fallback!) ──
     rot_ctx = ""
     if showrunner is not None and rotation is not None:
         rot_ctx = (
-            f"Protagonista hoy: {rotation.protagonista_name} (en PRIMERA persona 'yo/me/mi'). "
-            f"Idea base: {rotation.fenomeno} en {rotation.ubicacion_casa}.\n"
+            f"Protagonista hoy: {rotation.protagonista_name} (habla EN PRIMERA PERSONA 'yo/me/mi'). "
+            f"Situación de hoy (terror suave que se resuelve de forma graciosa y segura): {rotation.fenomeno} en {rotation.ubicacion_casa}.\n"
         )
+    c0 = rotation.protagonista_name if (showrunner is not None and rotation is not None) else plan.characters[0].name
+    others = [c.name for c in plan.characters if c.name != c0]
+    c1 = others[0] if others else plan.characters[-1].name
+    c2 = others[1] if len(others) >= 2 else c1
+
+    def _build_candidate(raw_msgs: list[dict[str, Any]], rep_meta: dict[str, Any] | None) -> ChatStoryPlan | None:
+        repaired_msgs = _normalize_messages(
+            raw_msgs,
+            plan.characters,
+            start_index=0,
+            start_clock="20:00",
+            allow_photos=intent.wants_photos,
+            max_photos_remaining=2 if intent.wants_photos else 0,
+            genre=intent.genre,
+        )
+        if len(repaired_msgs) < 6:
+            return None
+        new_title = (
+            str(rep_meta.get("story_title_es") or plan.story_title_es).strip()[:64]
+            if rep_meta
+            else plan.story_title_es
+        )
+        new_hook = (
+            str(rep_meta.get("hook_quote_es") or "").strip()[:90]
+            if rep_meta
+            else ""
+        ) or repaired_msgs[0].text_es[:90]
+        return plan.model_copy(
+            update={
+                "story_title_es": new_title,
+                "hook_quote_es": new_hook,
+                "messages": repaired_msgs,
+                "rol_padres_es": (
+                    str(rep_meta.get("rol_padres_es") or plan.rol_padres_es).strip()[:220]
+                    if rep_meta
+                    else plan.rol_padres_es
+                ),
+                "estado_grupo_es": (
+                    str(rep_meta.get("estado_grupo_es") or plan.estado_grupo_es).strip()[:220]
+                    if rep_meta
+                    else plan.estado_grupo_es
+                ),
+            }
+        )
+
+    def _accepts_candidate(cand: ChatStoryPlan | None) -> tuple[bool, list[str]]:
+        if cand is None:
+            return False, ["empty"]
+        cand_det = evaluate_story_deterministic_issues(
+            cand,
+            intent=intent,
+            rotation=rotation,
+            prior_dialogue_lines=prior_dialogue_lines,
+        )
+        # Never accept a repair that introduces narrator commentary!
+        if any("tercera persona" in x.lower() for x in cand_det):
+            return False, cand_det
+        if not det_issues:
+            # Original draft had 0 deterministic issues (LLM audit wanted polish): repair must also have 0!
+            return len(cand_det) == 0, cand_det
+        return len(cand_det) < len(det_issues), cand_det
+
+    # ── Pass 1: Explicit 1st-person JSON repair (clear long keys so 8B models NEVER narrate!) ──
     repair_sys = (
-        "Corrige y mejora este guión de WhatsApp en español latino.\n"
+        "Reescribe esta conversación de WhatsApp entre 3 amigos estudiantes en español latino natural.\n"
         "FALLOS A CORREGIR:\n- " + "\n- ".join(all_issues) + "\n"
         f"{continuity_block}{rot_ctx}"
-        f"PERSONAJES EXACTOS: {cast_names}. Escribe {target_msgs} mensajes ágiles con inicio concreto, desarrollo lógico, "
-        "1 nota de voz (`k:\"a\"`) y un final claro en alto. Nadie se menciona a sí mismo ni dice 'el protagonista'.\n"
-        'Devuelve SOLO JSON compacto: {"story_title_es":"...","hook_quote_es":"...","rol_padres_es":"...","estado_grupo_es":"...",'
-        '"messages":[{"s":"...","k":"m"|"a"|"f"|"e","t":"...","r":"","p":""}]}'
+        f"PERSONAJES EXACTOS (TODOS deben hablar): {cast_names}. Escribe {target_msgs} mensajes cortos y divertidos.\n"
+        "REGLAS ESTRICTAS:\n"
+        "- Cada `text_es` es un MENSAJE REAL EN PRIMERA PERSONA ('Oigan, escuché un ruido...', 'Jaja seguro es tu gato').\n"
+        "- PROHIBIDO narrar en 3ra persona ('Cami intenta razonar', 'Teo pierde la calma', 'El sistema interrumpe').\n"
+        "- Terror suave + comedia: los amigos se preocupan, bromean, uno ayuda y AL FINAL todo se soluciona de forma graciosa sin nada grave.\n"
+        "- Usa solo `kind:\"message\"`, máximo 1 `kind:\"voice_note\"` y máximo 1 `kind:\"photo\"`. NO inventes mensajes de sistema.\n"
+        'Devuelve SOLO JSON válido: {"story_title_es":"...","hook_quote_es":"...","rol_padres_es":"...","estado_grupo_es":"...",'
+        '"messages":['
+        f'{{"speaker":"{c0}","kind":"message","text_es":"<mensaje original en 1ra persona contando el suceso>"}},'
+        f'{{"speaker":"{c1}","kind":"message","text_es":"<reacción natural y divertida de amigo>"}},'
+        f'{{"speaker":"{c2}","kind":"message","text_es":"<apoyo gracioso o comentario del tercer amigo>"}}'
+        "]}"
     )
+    best_cand: ChatStoryPlan | None = None
+    best_det: list[str] = det_issues
     try:
         rep_res = await llm_client.chat(
             model_id=model_id,
@@ -1484,8 +1698,8 @@ async def audit_and_repair_chat_story(
                     content=f"Premisa: {user_prompt}\nBorrador:\n{transcript}",
                 ),
             ],
-            temperature=0.60,
-            max_tokens=1600,
+            temperature=0.58,
+            max_tokens=1800,
             json_mode=True,
         )
         rep_data = _extract_json_object(rep_res.content)
@@ -1494,62 +1708,58 @@ async def audit_and_repair_chat_story(
             if (rep_data and isinstance(rep_data.get("messages"), list))
             else _parse_plain_script_lines(rep_res.content)
         )
-        if raw_rep_msgs and len(raw_rep_msgs) >= max(6, min(len(plan.messages), 10)):
-            repaired_msgs = _normalize_messages(
-                raw_rep_msgs,
-                plan.characters,
-                start_index=0,
-                start_clock="20:00",
-                allow_photos=intent.wants_photos,
-                max_photos_remaining=2 if intent.wants_photos else 0,
-                genre=intent.genre,
+        if raw_rep_msgs:
+            cand = _build_candidate(raw_rep_msgs, rep_data)
+            ok, cand_det = _accepts_candidate(cand)
+            if ok and cand is not None:
+                best_cand, best_det = cand, cand_det
+    except Exception:  # noqa: BLE001 - safe fallback to Pass 2 below
+        best_cand = None
+
+    # ── Pass 2 (only if Pass 1 failed/stayed broken AND original draft had deterministic errors):
+    # Pure `Nombre: mensaje` WhatsApp script — 8B models NEVER drift into 3rd-person narration here!
+    if best_cand is None and det_issues:
+        plain_repair_sys = (
+            f"Escribe {target_msgs} mensajes cortos y chistosos de un grupo de WhatsApp entre {cast_names} en español latino.\n"
+            f"{continuity_block}{rot_ctx}"
+            "REGLAS: Conversación 100% real en PRIMERA persona entre los 3 amigos (TODOS hablan varias veces). "
+            "CERO narración en tercera persona. Terror suave: susto ligero, bromas, un amigo ofrece ayudar y AL FINAL todo se soluciona con algo gracioso.\n"
+            "Escribe UNA línea por mensaje, exactamente así (sin JSON ni explicaciones):\n"
+            f"{c0}: Oigan, ¿están despiertos? Acabo de escuchar un ruido súper raro aquí\n"
+            f"{c1}: ¿Qué pasó ahora? Seguro otra vez te asustaste solo\n"
+            f"{c2}: Cuenta rápido antes de que despiertes a tus papás"
+        )
+        try:
+            rep_plain = await llm_client.chat(
+                model_id=model_id,
+                messages=[
+                    ChatMessageInput(role="system", content=plain_repair_sys),
+                    ChatMessageInput(role="user", content=f"Tema: {user_prompt}"),
+                ],
+                temperature=0.68,
+                max_tokens=1500,
+                json_mode=False,
             )
-            if len(repaired_msgs) >= 6:
-                new_title = (
-                    str(rep_data.get("story_title_es") or plan.story_title_es).strip()[:64]
-                    if rep_data
-                    else plan.story_title_es
-                )
-                new_hook = (
-                    str(rep_data.get("hook_quote_es") or "").strip()[:90]
-                    if rep_data
-                    else ""
-                ) or repaired_msgs[0].text_es[:90]
-                return plan.model_copy(
-                    update={
-                        "story_title_es": new_title,
-                        "hook_quote_es": new_hook,
-                        "messages": repaired_msgs,
-                        "rol_padres_es": (
-                            str(rep_data.get("rol_padres_es") or plan.rol_padres_es).strip()[:220]
-                            if rep_data
-                            else plan.rol_padres_es
-                        ),
-                        "estado_grupo_es": (
-                            str(rep_data.get("estado_grupo_es") or plan.estado_grupo_es).strip()[:220]
-                            if rep_data
-                            else plan.estado_grupo_es
-                        ),
-                        "story_qc": {
-                            "checked": True,
-                            "mode": "auto",
-                            "passed": True,
-                            "repaired": True,
-                            "issues_found": all_issues,
-                            "message_count": len(repaired_msgs),
-                        },
-                    }
-                )
-    except Exception:  # noqa: BLE001 - keep original LLM story intact, never replace with canned fallback!
-        return plan.model_copy(
+            plain_msgs = _parse_plain_script_lines(rep_plain.content)
+            if plain_msgs:
+                cand2 = _build_candidate(plain_msgs, None)
+                ok2, cand2_det = _accepts_candidate(cand2)
+                if ok2 and cand2 is not None:
+                    best_cand, best_det = cand2, cand2_det
+        except Exception:  # noqa: BLE001 - keep original intact
+            best_cand = None
+
+    if best_cand is not None:
+        return best_cand.model_copy(
             update={
                 "story_qc": {
                     "checked": True,
                     "mode": "auto",
-                    "passed": False,
-                    "repaired": False,
+                    "passed": len(best_det) == 0,
+                    "repaired": True,
                     "issues_found": all_issues,
-                    "message_count": len(plan.messages),
+                    "remaining_issues": best_det,
+                    "message_count": len(best_cand.messages),
                 }
             }
         )
@@ -1559,7 +1769,7 @@ async def audit_and_repair_chat_story(
             "story_qc": {
                 "checked": True,
                 "mode": "auto",
-                "passed": False,
+                "passed": len(det_issues) == 0,
                 "repaired": False,
                 "issues_found": all_issues,
                 "message_count": len(plan.messages),

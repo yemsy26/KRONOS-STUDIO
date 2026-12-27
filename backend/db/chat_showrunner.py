@@ -159,7 +159,10 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
         slug=TEEN_HORROR_DEFAULT_SLUG,
         title="Chat Terror Adolescente",
         platform="Facebook",
-        tone="Horror-comedy (tensión paranormal + humor adolescente natural/imprevisto)",
+        tone=(
+            "Terror suave y comedia entre amigos (susto cotidiano ligero + bromas + apoyo real; "
+            "nunca pasa nada grave y siempre termina resolviéndose de forma graciosa o tranquilizadora)"
+        ),
         min_duration_s=300,
         max_duration_s=600,
         aspect_ratio="9:16",
@@ -181,8 +184,8 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
                     "clean circular avatar composition, no text"
                 ),
                 voice_description=(
-                    "Youthful 16-year-old Latin American Spanish teenage girl voice, bright natural teen pitch, "
-                    "dry witty skeptical conversational tone, crisp studio microphone."
+                    "Bright lively 17-year-old Latin American Spanish teenage girl voice, playful witty comedic sass, "
+                    "smiling energetic friendly delivery, clear high-medium female register, crisp studio microphone."
                 ),
             ),
             ShowrunnerCastMember(
@@ -202,8 +205,8 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
                     "clean circular avatar composition, no text"
                 ),
                 voice_description=(
-                    "Youthful 16-year-old Latin American Spanish teenage boy voice, light bright adolescent tenor pitch, "
-                    "never deep adult bass, energetic impulsive teen cadence, crisp studio microphone."
+                    "Unmistakably male 17-year-old Latin American Spanish teen guy voice, clear medium-bright masculine boy tenor "
+                    "(never female, never childlike, clearly lighter than a deep baritone), fast witty goofy animated friend energy, crisp studio microphone."
                 ),
             ),
             ShowrunnerCastMember(
@@ -213,18 +216,18 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
                 side="left",
                 gender="male",
                 personality_es=(
-                    "Lucas (Luqui): Supersticioso y teórico absurdo, vive con sus padres; escribe en MAYÚSCULAS "
-                    "cuando se altera, cita memes, leyendas urbanas y remedios caseros ridículos contra fantasmas."
+                    "Lucas (Luqui): Supersticioso, chistoso y teórico absurdo, vive con sus padres; "
+                    "inventa teorías graciosas y remedios caseros ridículos pero siempre ofrece ir a ayudar a sus amigos."
                 ),
-                writing_style_es="MAYÚSCULAS visuales en momentos de pánico, teorías paranormales absurdas, memes y remedios caseros.",
+                writing_style_es="Humor exagerado, teorías divertidas, memes y remedios caseros en minúsculas normales de chat.",
                 avatar_prompt_en=(
                     "expressive stylized 3D portrait of a funny superstitious Latin American teen boy "
                     "wearing oversized headphones and a purple graphic hoodie looking dramatically shocked, "
                     "vivid violet backdrop, clean circular avatar composition, no text"
                 ),
                 voice_description=(
-                    "Clearly masculine 18-year-old Latin American Spanish teen guy voice, warm medium male pitch "
-                    "(unmistakably male, never feminine or squeaky), lively comedic tone, crisp studio mic."
+                    "Unmistakably masculine 18-year-old Latin American Spanish teen guy voice, warm fuller comedic baritone "
+                    "(clearly deeper than Teo, never feminine or squeaky), funny theatrical expressive buddy tone, crisp studio mic."
                 ),
             ),
         ],
@@ -246,20 +249,21 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
             ),
         ],
         phenomena_pool=[
-            "Un espejo que repite los gestos con dos segundos de retraso",
-            "Unas zapatillas vacías que aparecen frente a la puerta cerrada",
-            "Un audio misterioso enviado desde tu propio número en medio de la noche",
-            "El televisor encendiéndose solo con subtítulos que responden lo que escriben",
-            "Pasos rápidos en el techo cuando nadie más está despierto",
-            "Una foto escolar donde aparece un pupitre ocupado que estaba vacío",
-            "Un dispositivo extraño conectado al internet de la casa con tu mismo nombre",
-            "Un paquete sin remitente dejado frente a la entrada durante un apagón",
-            "Una puerta que vuelve a abrirse sola cada vez que apagan la luz",
-            "Un cuaderno perdido en el colegio que aparece mojado sobre el escritorio",
-            "Un mensaje borrado en el grupo del salón que reaparece con la hora de mañana",
-            "Unos golpecitos rítmicos en la ventana del segundo piso desde afuera",
-            "Un jugador sin nombre en una partida nocturna que describe lo que hay en tu cuarto",
-            "Una alerta en el celular avisando que alguien entró por la puerta trasera cuando todos duermen",
+            "Un espejo del baño que aparece empañado con un mensaje misterioso de noche y al final tiene explicación chistosa",
+            "Un ruido raro de rasguños detrás del armario a medianoche que al final tiene explicación graciosa",
+            "Unas zapatillas misteriosas frente a la puerta del cuarto cuando todos supuestamente duermen",
+            "Una nota de voz rara enviada por error desde la cocina oscura en medio de la noche",
+            "El televisor encendiéndose solo en la sala con un volumen rarísimo cuando bajas por agua",
+            "Pasos misteriosos en el techo del segundo piso que hacen pensar en un fantasma bromista",
+            "Una caja sin remitente dejada frente a la puerta durante un apagón en la cuadra",
+            "Un dispositivo con nombre espeluznante conectado al internet de la casa",
+            "La luz con sensor del patio encendiéndose y apagándose sola cada minuto",
+            "Unos golpecitos rítmicos en la ventana del cuarto mientras llueve afuera",
+            "La puerta de la cocina abriéndose sola justo cuando vas por un vaso de leche",
+            "Una sombra rara proyectada en la cortina del balcón que parece moverse sola",
+            "Un cuaderno escolar que desapareció y apareció en un lugar absurdo de la casa",
+            "Un sonido misterioso saliendo del garaje cuando supuestamente no hay nadie abajo",
+            "Una alarma desconocida sonando dentro del pasillo a las dos de la mañana",
         ],
         locations_pool=[
             "Cuarto con el armario entreabierto de noche",
@@ -281,7 +285,10 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
             "no_consecutive_phenomenon": True,
             "no_consecutive_location": True,
             "no_reuse_hooks_or_hashes": True,
-            "parents_rule": "Todos viven con sus padres: el miedo a despertar o ser castigados por sus papás genera comedia y tensión.",
+            "parents_rule": (
+                "Todos viven con sus padres: el miedo a despertar o ser regañados por sus papás genera comedia. "
+                "Terror suave: nunca pasa nada grave y la historia siempre se soluciona de forma graciosa o tranquilizadora."
+            ),
             "five_blocks": [f"{ts} {lbl}" for ts, lbl in FIVE_BLOCK_TIMESTAMPS],
         },
         active=True,
