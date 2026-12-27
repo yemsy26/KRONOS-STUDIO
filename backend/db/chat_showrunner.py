@@ -153,6 +153,236 @@ class DailyRotationPlan(BaseModel):
     next_suggested_rotation: dict[str, str] = Field(default_factory=dict)
 
 
+def build_default_supporting_cast() -> tuple[ShowrunnerCastMember, ...]:
+    """Return 8 original, plagiarism-free recurring family/neighborhood speaking characters.
+
+    Each secondary character keeps a distinct voice register & avatar saved in `Biblia -> Personajes / Voces`
+    so multi-character episodes (up to 10 min) rotate realistic family & neighbor personalities seamlessly.
+    """
+    return (
+        ShowrunnerCastMember(
+            slug="papa_de_teo",
+            name="Papá de Teo",
+            full_name="Señor Roberto (Papá de Teo)",
+            side="left",
+            gender="male",
+            personality_es=(
+                "Papá de Teo: Hombre adulto tranquilo y chistoso; obsesionado con revisar tres veces "
+                "el seguro de la puerta, apagar las luces y preguntar por qué siguen despiertos."
+            ),
+            writing_style_es="Frases cortas directas de papá práctico, humor seco involuntario.",
+            avatar_prompt_en=(
+                "expressive stylized 3D portrait of a friendly slightly tired Latin American dad in his 40s "
+                "wearing glasses and a cozy plaid pajama shirt holding a coffee mug, warm soft blue backdrop, "
+                "clean circular avatar composition, no text"
+            ),
+            voice_description=(
+                "Warm crisp mature 46-year-old Latin American Spanish dad baritone voice, calm funny deadpan "
+                "father energy, unmistakably adult male register, crisp studio microphone."
+            ),
+        ),
+        ShowrunnerCastMember(
+            slug="mama_de_cami",
+            name="Mamá de Cami",
+            full_name="Señora Elena (Mamá de Cami)",
+            side="left",
+            gender="female",
+            personality_es=(
+                "Mamá de Cami: Mamá directa, graciosa y protectora; siempre descubre cuándo los chicos "
+                "están despiertos a medianoche y suelta reglas estrictas mezcladas con cariño."
+            ),
+            writing_style_es="Mensajes claros y firmes de mamá latina, regaños graciosos pero cariñosos.",
+            avatar_prompt_en=(
+                "expressive stylized 3D portrait of a warm sharp-eyed Latin American mom in her 40s "
+                "with curly dark hair in a bun wearing a cozy cream cardigan, soft coral studio backdrop, "
+                "clean circular avatar composition, no text"
+            ),
+            voice_description=(
+                "Expressive warm 44-year-old Latin American Spanish mom female voice, sharp witty caring "
+                "mother cadence, unmistakable mature woman register, crisp studio microphone."
+            ),
+        ),
+        ShowrunnerCastMember(
+            slug="abuela_rosa",
+            name="Abuela Rosa",
+            full_name="Abuela Rosa",
+            side="left",
+            gender="female",
+            personality_es=(
+                "Abuela Rosa: Abuela valiente, picarona y cero miedosa; desarma cualquier susto "
+                "con comentarios secos, anécdotas chistosas y remedios caseros sin perder la calma."
+            ),
+            writing_style_es="Humor picarón de abuela valiente, respuestas cortas que bajan el drama.",
+            avatar_prompt_en=(
+                "expressive stylized 3D portrait of a cheerful fearless Latin American grandmother "
+                "with silver wavy hair, tiny gold spectacles, knitted lavender shawl and playful smirk, "
+                "warm pastel gold studio backdrop, clean circular avatar composition, no text"
+            ),
+            voice_description=(
+                "Charming lively 68-year-old Latin American Spanish grandmother female voice, warm cheeky "
+                "fearless comedic storytelling tone, unmistakable older woman register, crisp studio microphone."
+            ),
+        ),
+        ShowrunnerCastMember(
+            slug="hermana_valen",
+            name="Hermana Valen",
+            full_name="Valentina (Hermana mayor)",
+            side="left",
+            gender="female",
+            personality_es=(
+                "Hermana Valen: Hermana mayor universitaria y sarcástica; primero se burla de los sustos "
+                "pero al final siempre baja a revisar y ayudar a los chicos."
+            ),
+            writing_style_es="Sarcasmo relajado de hermana mayor, respuestas cortas e ingeniosas.",
+            avatar_prompt_en=(
+                "expressive stylized 3D portrait of a cool sarcastic 21-year-old Latin American college girl "
+                "wearing an oversized denim jacket and wireless earbuds, soft rose studio backdrop, "
+                "clean circular avatar composition, no text"
+            ),
+            voice_description=(
+                "Cool dry 21-year-old Latin American Spanish older sister female voice, laid-back sarcastic "
+                "witty conversational delivery, distinct mid-low female register, crisp studio microphone."
+            ),
+        ),
+        ShowrunnerCastMember(
+            slug="tio_beto",
+            name="Tío Beto",
+            full_name="Tío Beto",
+            side="left",
+            gender="male",
+            personality_es=(
+                "Tío Beto: Tío bromista y exagerado que vive a dos cuadras; siempre ofrece venir con "
+                "su linterna gigante y cuenta alguna historia absurda."
+            ),
+            writing_style_es="Entusiasta, bromista y protector, ráfagas cortas con chistes inesperados.",
+            avatar_prompt_en=(
+                "expressive stylized 3D portrait of a funny charismatic Latin American uncle in his late 30s "
+                "with a short beard, baseball cap and big grin holding a camping lantern, warm mint backdrop, "
+                "clean circular avatar composition, no text"
+            ),
+            voice_description=(
+                "Boisterous cheerful 39-year-old Latin American Spanish uncle male voice, playful animated "
+                "storyteller energy, warm resonant adult male register, crisp studio microphone."
+            ),
+        ),
+        ShowrunnerCastMember(
+            slug="don_julio",
+            name="Don Julio",
+            full_name="Vecino Don Julio",
+            side="left",
+            gender="male",
+            personality_es=(
+                "Don Julio: Vecino nocturno amable pero misterioso porque riega sus plantas o saca "
+                "al perro a horas rarísimas; siempre aporta la pista inesperada."
+            ),
+            writing_style_es="Pausado, educado y con humor seco de vecino observador.",
+            avatar_prompt_en=(
+                "expressive stylized 3D portrait of a kindly observant older Latin American neighbor man "
+                "with gray mustache, knit beanie and flashlight, soft slate blue studio backdrop, "
+                "clean circular avatar composition, no text"
+            ),
+            voice_description=(
+                "Friendly slightly raspy 58-year-old Latin American Spanish older neighbor male voice, "
+                "unhurried dry humorous grandpa-like cadence, crisp studio microphone."
+            ),
+        ),
+        ShowrunnerCastMember(
+            slug="profe_morales",
+            name="Profe Morales",
+            full_name="Profesor Morales",
+            side="left",
+            gender="male",
+            personality_es=(
+                "Profe Morales: Profesor despistado del colegio que responde tarde por una tarea "
+                "y se mete sin querer en la conversación creyendo que hablan de un proyecto."
+            ),
+            writing_style_es="Educado, despistado y gracioso al malinterpretar la situación.",
+            avatar_prompt_en=(
+                "expressive stylized 3D portrait of a quirky absent-minded Latin American school teacher "
+                "in his 30s with messy hair, rectangular glasses and cardigan vest, soft mustard backdrop, "
+                "clean circular avatar composition, no text"
+            ),
+            voice_description=(
+                "Articulate slightly nervous 36-year-old Latin American Spanish school teacher male voice, "
+                "polite brisk comedic academic cadence, crisp studio microphone."
+            ),
+        ),
+        ShowrunnerCastMember(
+            slug="primo_dani",
+            name="Primo Dani",
+            full_name="Primo Dani",
+            side="left",
+            gender="male",
+            personality_es=(
+                "Primo Dani: Primo mayor relajado y bromista que conoce todos los trucos de la casa "
+                "o cae de visita inesperada a medianoche."
+            ),
+            writing_style_es="Relajado, ocurrente y directo, respuestas cortas que suman comedia.",
+            avatar_prompt_en=(
+                "expressive stylized 3D portrait of a relaxed funny 22-year-old Latin American guy "
+                "with curly hair and bright orange hoodie smirking playfully, soft sky blue backdrop, "
+                "clean circular avatar composition, no text"
+            ),
+            voice_description=(
+                "Easygoing playful 22-year-old Latin American Spanish young adult male voice, dry witty "
+                "relaxed buddy cadence, crisp studio microphone."
+            ),
+        ),
+    )
+
+
+RECURRING_SUPPORTING_CAST: tuple[ShowrunnerCastMember, ...] = build_default_supporting_cast()
+
+
+def pick_supporting_cast_for_episode(
+    *,
+    episodio_num: int,
+    guest_type: str = "",
+    include_guest: bool = False,
+    target_duration_s: int = 65,
+    blocked_names: tuple[str, ...] = (),
+) -> list[ShowrunnerCastMember]:
+    """Deterministically select 0–2 recurring family/neighbor speaking characters for today's episode.
+
+    - Short episodes without guest: 0 or 1 supporting character only when guest rotation is active.
+    - Longer episodes (>= 150s, e.g. 5–10 min daily shows): always bring 1–2 distinct recurring family/neighbor
+      characters so the multi-scene plot has rich, unmistakable vocal & comedic variety without repeating yesterday's!
+    """
+    want_count = 0
+    if target_duration_s >= 270:
+        want_count = 2 if include_guest else 1
+    elif target_duration_s >= 150 or include_guest:
+        want_count = 1
+    if want_count <= 0:
+        return []
+
+    pool = list(RECURRING_SUPPORTING_CAST)
+    blocked_norm = {_norm_token(b) for b in blocked_names if b}
+    # Match archetype bias when a specific guest_type was selected by daily rotation
+    if guest_type == "conocido_del_colegio":
+        preferred_slugs = ("profe_morales", "hermana_valen", "primo_dani")
+    elif guest_type == "familiar_o_vecino":
+        preferred_slugs = ("papa_de_teo", "mama_de_cami", "abuela_rosa", "don_julio", "tio_beto", "hermana_valen")
+    else:
+        preferred_slugs = tuple(m.slug for m in pool)
+
+    ordered = [m for s in preferred_slugs for m in pool if m.slug == s]
+    for m in pool:
+        if m not in ordered:
+            ordered.append(m)
+    eligible = [m for m in ordered if _norm_token(m.name) not in blocked_norm and _norm_token(m.slug) not in blocked_norm]
+    if not eligible:
+        eligible = ordered
+
+    start_idx = max(0, episodio_num - 1) % len(eligible)
+    picked: list[ShowrunnerCastMember] = []
+    for k in range(want_count):
+        cand = eligible[(start_idx + k) % len(eligible)]
+        if cand not in picked:
+            picked.append(cand)
+    return picked
+
+
 def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
     """Return the exact default 'Chat Terror Adolescente' daily series configuration."""
     return ChatSeriesShowrunner(

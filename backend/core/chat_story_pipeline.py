@@ -33,7 +33,10 @@ from backend.audio_engine import (
     VoiceCharacter,
     mix_audio_into_video,
 )
-from backend.audio_engine.sfx_engine import build_chat_story_sfx_track_wav
+from backend.audio_engine.sfx_engine import (
+    build_chat_story_ambient_bed_wav,
+    build_chat_story_sfx_track_wav,
+)
 from backend.audio_engine.voice_studio import (
     VOICE_CALIBRATION_SENTENCE_ES,
     prepare_voice_sample_wav,
@@ -49,6 +52,7 @@ from backend.db.chat_showrunner import (
     build_daily_output_contract,
     compute_rotation_constraints,
     compute_thematic_hash,
+    pick_supporting_cast_for_episode,
 )
 from backend.image_engine import (
     MediaGenerationCancelledError,
@@ -241,12 +245,28 @@ async def run_chat_story_pipeline(
                     )
 
             # Build recurring Chat Story cast:
-            # - If Daily Showrunner is active, use its fixed cast synced with user edits from Biblia -> Personajes
-            # - Otherwise reuse saved Chat Story characters from Biblia for channel identity
+            # - If Daily Showrunner is active, use its fixed core trio synced with Biblia -> Personajes,
+            #   PLUS 1–2 rotating recurring family/neighbor speaking characters (Papá de Teo, Abuela Rosa, etc.)
+            #   when guest rotation is active or the episode is 2.5–10 min long!
             ent_by_slug_stage1 = {e.slug: e for e in saved_entities}
             recurring_cast: list[ChatCharacterSpec] = []
             if active_showrunner is not None and active_showrunner.cast:
-                for idx_r, member in enumerate(active_showrunner.cast):
+                prior_invitados = tuple(
+                    ep.invitado_quien for ep in (daily_history[-2:] if daily_history else []) if ep.invitado_quien
+                )
+                supporting_members = (
+                    pick_supporting_cast_for_episode(
+                        episodio_num=daily_rotation.episodio_num,
+                        guest_type=daily_rotation.guest_type,
+                        include_guest=daily_rotation.include_guest,
+                        target_duration_s=effective_intent.target_duration_s,
+                        blocked_names=prior_invitados,
+                    )
+                    if daily_rotation is not None
+                    else []
+                )
+                episode_members = [*active_showrunner.cast, *supporting_members]
+                for idx_r, member in enumerate(episode_members):
                     ent = ent_by_slug_stage1.get(member.slug)
                     linked_slug = (
                         ent.voice_speaker_id.removeprefix("voice:").strip()
@@ -824,20 +844,27 @@ async def run_chat_story_pipeline(
                     cursor_s += seg_dur
                 else:
                     side = char_side_map.get(msg.speaker, "left")
-                    sfx_events.append((cursor_s + 0.02, "outgoing" if side == "right" else "incoming"))
+                    is_burst_cont = (
+                        idx_m > 0
+                        and msg.kind == "message"
+                        and plan.messages[idx_m - 1].kind == "message"
+                        and plan.messages[idx_m - 1].speaker == msg.speaker
+                    )
+                    lead_s = 0.08 if is_burst_cont else 0.12
+                    sfx_events.append((cursor_s + 0.015, "outgoing" if side == "right" else "incoming"))
                     ln = synth_by_msg_idx.get(idx_m)
                     if ln is not None and ln.duration_s > 0.2:
-                        speech_start = round(cursor_s + 0.14, 3)
+                        speech_start = round(cursor_s + lead_s, 3)
                         aligned_dialogue.append(ln.model_copy(update={"start_s": speech_start}))
                         if msg.kind == "voice_note":
                             dur_sec_int = max(1, round(float(ln.duration_s)))
                             plan.messages[idx_m] = msg.model_copy(
                                 update={"voice_duration_label": f"{dur_sec_int // 60}:{dur_sec_int % 60:02d}"}
                             )
-                        seg_dur = round(0.14 + float(ln.duration_s) + float(msg.pause_after_s), 3)
+                        seg_dur = round(lead_s + float(ln.duration_s) + float(msg.pause_after_s), 3)
                     else:
-                        words = max(3, len(msg.text_es.split()))
-                        est_s = max(1.4, words / 2.6)
+                        words = max(2, len(msg.text_es.split()))
+                        est_s = max(0.75, words / 3.1)
                         if msg.kind == "voice_note":
                             dur_sec_int = max(2, round(est_s))
                             plan.messages[idx_m] = msg.model_copy(
@@ -1090,6 +1117,17 @@ async def run_chat_story_pipeline(
                     )
                     if m_res.get("generated") and cand_music.exists():
                         music_path = cand_music
+            if music_path is None and not effective_intent.explicit_no_music:
+                with contextlib.suppress(Exception):
+                    cand_bed = work_dir / "ambient_bed_0vram.wav"
+                    bed_res = await asyncio.to_thread(
+                        build_chat_story_ambient_bed_wav,
+                        duration_s=float(render_info["duration_s"]),
+                        genre=plan.genre,
+                        output_path=cand_bed,
+                    )
+                    if bed_res.get("created") and cand_bed.exists():
+                        music_path = cand_bed
 
             final_out, final_rel_path = build_organized_output_path(
                 data_dir=orch.settings.data_path,

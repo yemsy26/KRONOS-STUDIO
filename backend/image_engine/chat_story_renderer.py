@@ -701,9 +701,9 @@ def render_chat_story_video(
             frame.alpha_composite(strip_img, (strip_x0, 0))
             return frame.convert("RGB")
 
-        # ── `viral_strip` mode: exact centered WhatsApp band on sleek black canvas (like @whatsupmike.ig) ──
-        pad_band_y = 34
-        gap_y = 14
+        # ── `viral_strip` mode: exact centered WhatsApp band on sleek black canvas (tight micro-burst stacks!) ──
+        pad_band_y = 30
+        gap_y = 11
         heights = []
         for j, item in enumerate(window):
             if item.kind == "system_event":
@@ -774,14 +774,14 @@ def render_chat_story_video(
         return frame.convert("RGB")
 
     for idx, msg in enumerate(messages):
-        dur_s = max(0.45, float(message_durations_s[idx]) if idx < len(message_durations_s) else 2.2)
+        dur_s = max(0.38, float(message_durations_s[idx]) if idx < len(message_durations_s) else 1.8)
         if layout_mode == "viral_strip":
             if (
                 msg.kind == "message"
                 and visible_window
                 and visible_window[-1].kind == "message"
                 and visible_window[-1].speaker == msg.speaker
-                and len(visible_window) < 3
+                and len(visible_window) < 4
             ):
                 visible_window = [*visible_window, msg]
             else:

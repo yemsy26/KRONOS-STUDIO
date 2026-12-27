@@ -232,25 +232,25 @@ def build_chat_story_sfx_track_wav(
                 ) * env * 0.16
                 _add_sample(base_idx + i, val, val)
         elif kind == "outgoing":
+            n_len = round(0.080 * SAMPLE_RATE)
+            phase = 0.0
+            for i in range(n_len):
+                t = i / float(SAMPLE_RATE)
+                env = min(1.0, t / 0.003) * math.exp(-38.0 * t)
+                freq = 510.0 + 420.0 * (1.0 - math.exp(-42.0 * t))
+                phase += 2.0 * math.pi * freq / float(SAMPLE_RATE)
+                val = math.sin(phase) * env * 0.14
+                _add_sample(base_idx + i, val * 0.92, val * 1.08)
+        else:
+            # Subtle, authentic incoming WhatsApp bubble pop (crisp without overpowering voices)
             n_len = round(0.095 * SAMPLE_RATE)
             phase = 0.0
             for i in range(n_len):
                 t = i / float(SAMPLE_RATE)
-                env = min(1.0, t / 0.003) * math.exp(-34.0 * t)
-                freq = 520.0 + 480.0 * (1.0 - math.exp(-42.0 * t))
+                env = min(1.0, t / 0.003) * math.exp(-32.0 * t)
+                freq = 390.0 + 380.0 * (1.0 - math.exp(-36.0 * t))
                 phase += 2.0 * math.pi * freq / float(SAMPLE_RATE)
-                val = math.sin(phase) * env * 0.21
-                _add_sample(base_idx + i, val * 0.92, val * 1.08)
-        else:
-            # Iconic soft incoming message pop (warm rising bubble + tiny harmonic overtone)
-            n_len = round(0.115 * SAMPLE_RATE)
-            phase = 0.0
-            for i in range(n_len):
-                t = i / float(SAMPLE_RATE)
-                env = min(1.0, t / 0.003) * math.exp(-29.0 * t)
-                freq = 390.0 + 410.0 * (1.0 - math.exp(-36.0 * t))
-                phase += 2.0 * math.pi * freq / float(SAMPLE_RATE)
-                val = (math.sin(phase) + 0.18 * math.sin(phase * 2.0)) * env * 0.23
+                val = (math.sin(phase) + 0.15 * math.sin(phase * 2.0)) * env * 0.15
                 _add_sample(base_idx + i, val * 1.06, val * 0.94)
 
     dest = Path(output_path)
@@ -266,6 +266,126 @@ def build_chat_story_sfx_track_wav(
         "output_path": dest,
         "duration_s": round(dur, 3),
         "event_count": len(message_events),
+    }
+
+
+def build_chat_story_ambient_bed_wav(
+    *,
+    duration_s: float,
+    genre: str = "horror",
+    output_path: Path,
+) -> dict[str, Any]:
+    """Synthesize a silky 0-VRAM subtle piano/music-box underscore for 1–16 min WhatsApp stories (< 0.3s CPU).
+
+    Renders one seamless 16-second harmonic cycle (dark minor minimalist piano for horror/suspense/mystery,
+    light playful marimba-plucks for comedy/drama) and tiles cleanly to full duration with gentle fades so
+    voices never sit in stark dead silence.
+    """
+    dur = max(1.0, float(duration_s))
+    total_samples = round(dur * SAMPLE_RATE)
+    loop_s = 16.0
+    loop_samples = round(loop_s * SAMPLE_RATE)
+
+    # Minimalist moody A-minor/F-major suspense piano pattern (like viral late-night chat thrillers)
+    # vs. bright quirky C-major playful pluck pattern for comedy/drama
+    if genre in ("comedy", "drama"):
+        # (onset_s, freq_hz, dur_s, amp)
+        notes: tuple[tuple[float, float, float, float], ...] = (
+            (0.0, 261.63, 1.4, 0.09), (1.0, 329.63, 1.2, 0.07), (2.0, 392.00, 1.4, 0.08), (3.0, 329.63, 1.1, 0.06),
+            (4.0, 293.66, 1.4, 0.09), (5.0, 349.23, 1.2, 0.07), (6.0, 440.00, 1.4, 0.08), (7.0, 349.23, 1.1, 0.06),
+            (8.0, 261.63, 1.4, 0.09), (9.0, 329.63, 1.2, 0.07), (10.0, 392.00, 1.5, 0.08), (11.0, 523.25, 1.3, 0.07),
+            (12.0, 246.94, 1.4, 0.08), (13.0, 293.66, 1.2, 0.07), (14.0, 392.00, 1.6, 0.08), (15.0, 329.63, 0.9, 0.06),
+        )
+        pad_freqs = (130.81, 196.00)
+        pad_gain = 0.030
+    else:
+        notes = (
+            (0.0, 220.00, 2.2, 0.095), (1.0, 329.63, 1.8, 0.070), (2.0, 261.63, 2.0, 0.075), (3.0, 329.63, 1.5, 0.060),
+            (4.0, 174.61, 2.2, 0.090), (5.0, 261.63, 1.8, 0.068), (6.0, 220.00, 2.0, 0.072), (7.0, 329.63, 1.5, 0.055),
+            (8.0, 196.00, 2.2, 0.090), (9.0, 293.66, 1.8, 0.068), (10.0, 246.94, 2.0, 0.072), (11.0, 329.63, 1.5, 0.058),
+            (12.0, 164.81, 2.2, 0.095), (13.0, 246.94, 1.8, 0.068), (14.0, 220.00, 1.9, 0.075), (15.0, 196.00, 0.95, 0.055),
+        )
+        pad_freqs = (110.00, 164.81)
+        pad_gain = 0.042
+
+    loop_l = [0.0] * loop_samples
+    loop_r = [0.0] * loop_samples
+
+    # 1) Warm low breathy pad (periodic over exact 16s loop boundary so zero clicks!)
+    w1 = 2.0 * math.pi * (round(pad_freqs[0] * loop_s) / loop_s) / float(SAMPLE_RATE)
+    w2 = 2.0 * math.pi * (round(pad_freqs[1] * loop_s) / loop_s) / float(SAMPLE_RATE)
+    w_lfo = 2.0 * math.pi / float(loop_samples)
+    for i in range(loop_samples):
+        swell = 0.72 + 0.28 * math.sin(w_lfo * i)
+        base = (0.68 * math.sin(w1 * i) + 0.32 * math.sin(w2 * i)) * pad_gain * swell
+        loop_l[i] = base * 0.97
+        loop_r[i] = base * 1.03
+
+    # 2) Soft felt-piano / music-box notes with natural harmonic decay
+    for idx_n, (onset_s, freq, n_dur_s, amp) in enumerate(notes):
+        start_i = round(onset_s * SAMPLE_RATE)
+        n_len = round(n_dur_s * SAMPLE_RATE)
+        pan_l = 0.92 if (idx_n % 2 == 0) else 1.08
+        pan_r = 2.0 - pan_l
+        wf = 2.0 * math.pi * freq / float(SAMPLE_RATE)
+        wf2 = wf * 2.0
+        wf3 = wf * 3.0
+        for k in range(n_len):
+            t = k / float(SAMPLE_RATE)
+            env = min(1.0, t / 0.014) * math.exp(-2.35 * t)
+            val = (
+                0.76 * math.sin(wf * k)
+                + 0.19 * math.sin(wf2 * k) * math.exp(-2.0 * t)
+                + 0.05 * math.sin(wf3 * k) * math.exp(-4.5 * t)
+            ) * env * amp
+            pos = (start_i + k) % loop_samples
+            loop_l[pos] += val * pan_l
+            loop_r[pos] += val * pan_r
+
+    # Convert 16s loop once to stereo 16-bit PCM bytes (fast C-level replication for 10+ min!)
+    loop_pcm = array.array("h")
+    loop_pcm_extend = loop_pcm.extend
+    chunk: list[int] = []
+    for lv, rv in zip(loop_l, loop_r, strict=True):
+        chunk.append(max(-32767, min(32767, round(math.tanh(lv) * 32767))))
+        chunk.append(max(-32767, min(32767, round(math.tanh(rv) * 32767))))
+        if len(chunk) >= 16384:
+            loop_pcm_extend(chunk)
+            chunk.clear()
+    if chunk:
+        loop_pcm_extend(chunk)
+
+    loop_bytes = loop_pcm.tobytes()
+    repeats = (total_samples // loop_samples) + 1
+    full_pcm = array.array("h")
+    full_pcm.frombytes((loop_bytes * repeats)[: total_samples * 4])
+
+    # Gentle fade-in (1.0s) and fade-out (1.8s)
+    fade_in_n = min(total_samples, round(1.0 * SAMPLE_RATE))
+    for i in range(fade_in_n):
+        g = i / float(max(1, fade_in_n))
+        full_pcm[i * 2] = round(full_pcm[i * 2] * g)
+        full_pcm[i * 2 + 1] = round(full_pcm[i * 2 + 1] * g)
+    fade_out_n = min(total_samples, round(1.8 * SAMPLE_RATE))
+    for k in range(fade_out_n):
+        i = total_samples - fade_out_n + k
+        g = 1.0 - (k / float(max(1, fade_out_n)))
+        full_pcm[i * 2] = round(full_pcm[i * 2] * g)
+        full_pcm[i * 2 + 1] = round(full_pcm[i * 2 + 1] * g)
+
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(dest), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(full_pcm.tobytes())
+
+    return {
+        "created": dest.exists() and dest.stat().st_size > 44,
+        "output_path": dest,
+        "duration_s": round(dur, 3),
+        "genre": genre,
     }
 
 
