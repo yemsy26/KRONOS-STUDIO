@@ -39,8 +39,8 @@ def _install_torchaudio_soundfile_shim() -> None:
     torchaudio.load = _sf_load
 
 
-def _trim_edge_silence(wav: Any, sr: int, *, threshold_db: float = -42.0, pad_ms: float = 45.0) -> Any:
-    """Trim dead leading/trailing silence from TTS output so on-camera speech starts immediately on cue."""
+def _trim_edge_silence(wav: Any, sr: int, *, threshold_db: float = -48.0, pad_ms: float = 85.0) -> Any:
+    """Trim dead leading/trailing silence gently without clipping soft opening vowels ('Oigan', 'Espera')."""
     import numpy as np
 
     arr = np.asarray(wav, dtype=np.float32)

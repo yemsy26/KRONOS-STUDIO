@@ -223,8 +223,8 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
                     "vivid violet backdrop, clean circular avatar composition, no text"
                 ),
                 voice_description=(
-                    "Youthful 17-year-old Latin American Spanish teenage boy voice, lively agile adolescent pitch, "
-                    "never deep adult bass, playful animated comedic teen tone, crisp studio microphone."
+                    "Clearly masculine 18-year-old Latin American Spanish teen guy voice, warm medium male pitch "
+                    "(unmistakably male, never feminine or squeaky), lively comedic tone, crisp studio mic."
                 ),
             ),
         ],
@@ -246,32 +246,34 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
             ),
         ],
         phenomena_pool=[
-            "Espejo del baño que responde con 2 segundos de retraso",
-            "Sombra con zapatillas parada detrás de la puerta del cuarto",
-            "Nota de voz propia enviada al grupo que el protagonista nunca grabó",
-            "Televisor de la sala encendido solo escribiendo mensajes en subtítulos",
-            "Pasos corriendo arriba en el techo cuando los padres están dormidos abajo",
-            "Foto casual de tarea donde aparece una persona extra mirando desde el closet",
-            "Notificación del WiFi de casa mostrando un dispositivo conectado llamado igual que el protagonista",
-            "Llamada perdida desde el teléfono fijo de la casa mientras nadie está en la sala",
-            "Puerta de la cocina que se abre sola cada vez que apagan la luz del pasillo",
-            "Objeto escolar perdido que aparece recién mojado frente a la cama",
-            "Mensaje borrado en el grupo que vuelve a aparecer con una hora del futuro",
-            "Silueta tocando suavemente la ventana del segundo piso desde afuera",
-            "Audio del bebé monitor o cámara de la sala captando una risa imitando a Luqui",
-            "Silla del comedor acomodada mirando directo hacia la puerta del cuarto",
+            "Un espejo que repite los gestos con dos segundos de retraso",
+            "Unas zapatillas vacías que aparecen frente a la puerta cerrada",
+            "Un audio misterioso enviado desde tu propio número en medio de la noche",
+            "El televisor encendiéndose solo con subtítulos que responden lo que escriben",
+            "Pasos rápidos en el techo cuando nadie más está despierto",
+            "Una foto escolar donde aparece un pupitre ocupado que estaba vacío",
+            "Un dispositivo extraño conectado al internet de la casa con tu mismo nombre",
+            "Un paquete sin remitente dejado frente a la entrada durante un apagón",
+            "Una puerta que vuelve a abrirse sola cada vez que apagan la luz",
+            "Un cuaderno perdido en el colegio que aparece mojado sobre el escritorio",
+            "Un mensaje borrado en el grupo del salón que reaparece con la hora de mañana",
+            "Unos golpecitos rítmicos en la ventana del segundo piso desde afuera",
+            "Un jugador sin nombre en una partida nocturna que describe lo que hay en tu cuarto",
+            "Una alerta en el celular avisando que alguien entró por la puerta trasera cuando todos duermen",
         ],
         locations_pool=[
-            "Cuarto con closet entreabierto",
-            "Baño con espejo empañado de madrugada",
-            "Cocina oscura bajando por agua a las 2 AM",
+            "Cuarto con el armario entreabierto de noche",
+            "Baño con el espejo empañado de madrugada",
+            "Cocina oscura bajando por agua a las dos de la mañana",
             "Pasillo del segundo piso frente al cuarto de los papás",
-            "Sala con el televisor y la ventana a la calle",
-            "Lavandería / patio trasero con luz con sensor",
+            "Sala oscura frente al televisor y la ventana a la calle",
+            "Salón de clases vacío quedándose tarde por una tarea",
+            "Parada del autobús escolar volviendo del entrenamiento al anochecer",
+            "Patio trasero donde la luz con sensor se prende sola",
             "Escaleras de madera que crujen si despiertas a tus padres",
-            "Sótano / depósito donde guardan cosas viejas",
-            "Balcón / terraza mirando hacia el techo del vecino",
-            "Cochera / entrada principal con el portón medio abierto",
+            "Laboratorio de ciencias del colegio antes de que cierren las puertas",
+            "Balcón mirando hacia la calle durante un apagón del barrio",
+            "Biblioteca del colegio justo antes del cierre",
         ],
         rules={
             "cadence": "1 video/día",
@@ -721,6 +723,25 @@ class ChatShowrunnerStore:
                         gender=member.gender,
                     )
         return saved
+
+    def list_recent_dialogue_lines(
+        self,
+        showrunner_slug: str = TEEN_HORROR_DEFAULT_SLUG,
+        *,
+        max_episodes: int = 10,
+    ) -> list[str]:
+        """Extract recent dialogue strings across prior episodes for cross-episode anti-repetition checks."""
+        eps = self.list_episodes(showrunner_slug, limit=120)[-max_episodes:]
+        lines: list[str] = []
+        for ep in eps:
+            for blk in ep.script_blocks:
+                for raw in blk.get("mensajes") or []:
+                    s = str(raw).strip()
+                    if ":" in s:
+                        s = s.split(":", 1)[1].strip()
+                    if len(s) >= 12:
+                        lines.append(s)
+        return lines
 
     def list_episodes(self, showrunner_slug: str = TEEN_HORROR_DEFAULT_SLUG, limit: int = 120) -> list[DailyEpisodeRecord]:
         with self.db.connect() as conn:

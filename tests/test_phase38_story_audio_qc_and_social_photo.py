@@ -52,8 +52,8 @@ def test_coherent_phenomenon_location_pairing_and_voice_cal_length(tmp_path: Pat
     store = ChatShowrunnerStore(db)
     sr = store.seed_default_teen_horror_series()
     rot = compute_rotation_constraints(sr, [], today_iso="2026-12-26")
-    # Episode #1's phenomenon mentions 'Espejo del baño' -> location MUST be the bathroom, never closet!
-    assert "baño" in rot.fenomeno.lower()
+    # Episode #1's phenomenon mentions 'espejo' -> location MUST be the bathroom, never closet!
+    assert "espejo" in rot.fenomeno.lower()
     assert "baño" in rot.ubicacion_casa.lower()
 
     # Optimal F5-TTS calibration phrase stays concise (~6s spoken instead of 11s)

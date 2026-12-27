@@ -222,6 +222,7 @@ async def run_chat_story_pipeline(
             # ── Daily Series Showrunner (Anti-Repetition Engine) when triggered ──
             active_showrunner: ChatSeriesShowrunner | None = None
             daily_rotation: DailyRotationPlan | None = None
+            prior_daily_lines: list[str] = []
             if chat_intent.is_daily_episode:
                 active_showrunner = orch.chat_showrunner.get_active_showrunner()
                 if active_showrunner is None:
@@ -232,6 +233,7 @@ async def run_chat_story_pipeline(
                     saved_entities = orch.series_bible.list_entities(kind="character")
                     char_names = tuple(e.name for e in saved_entities)
                 daily_history = orch.chat_showrunner.list_episodes(active_showrunner.slug)
+                prior_daily_lines = orch.chat_showrunner.list_recent_dialogue_lines(active_showrunner.slug)
                 daily_rotation = compute_rotation_constraints(active_showrunner, daily_history)
                 if not chat_intent.explicit_aspect_requested:
                     effective_intent = effective_intent.model_copy(
@@ -317,8 +319,16 @@ async def run_chat_story_pipeline(
 
             await orch.vram.prepare_for_llm(provider)
             llm_client = orch.get_llm_client(provider)
+            # Prefer official non-abliterated Instruct models first for cleaner, richer Spanish dialogue!
+            raw_attempts = brain_failover_chain or [(provider, model_id)]
+            attempts = sorted(
+                raw_attempts,
+                key=lambda pair: (
+                    1 if "abliterat" in pair[1].lower() else 0,
+                    0 if "instruct" in pair[1].lower() else 1,
+                ),
+            )
             plan = None
-            attempts = brain_failover_chain or [(provider, model_id)]
             for cand_prov, cand_model in attempts:
                 try:
                     c_client = orch.get_llm_client(cand_prov)
@@ -334,6 +344,7 @@ async def run_chat_story_pipeline(
                         prior_episodes=prior_episodes,
                         showrunner=active_showrunner,
                         rotation=daily_rotation,
+                        prior_dialogue_lines=prior_daily_lines,
                     )
                     provider, model_id = cand_prov, cand_model
                     llm_client = c_client
@@ -498,9 +509,9 @@ async def run_chat_story_pipeline(
                     VoiceCharacter(
                         speaker_id=speaker_ids[c.name],
                         voice_description=(
-                            f"{char_by_sid[speaker_ids[c.name]].voice_description} Speak calmly at moderate studio volume, "
-                            "clear neutral Spanish diction, steady natural pace, no shouting."
-                        ),
+                            f"{char_by_sid[speaker_ids[c.name]].voice_description[:205].rstrip()} "
+                            "Speak calmly at moderate studio volume, clear neutral Spanish diction, steady pace."
+                        )[:318],
                         language="Spanish",
                     )
                     for c in uncalibrated_chars
