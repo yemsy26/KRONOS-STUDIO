@@ -340,24 +340,39 @@ async def run_chat_story_pipeline(
             await orch.vram.prepare_for_llm(provider)
             llm_client = orch.get_llm_client(provider)
             # Always include primary `(provider, model_id)` alongside `brain_failover_chain` (which excludes primary!),
-            # and prefer official non-abliterated Instruct models first for crisp, lively 1st-person Spanish dialogue!
+            # and prioritize dedicated Spanish storytelling brains (`gemma3:12b+` -> `14b` -> non-VL `instruct` -> VL -> abliterated last)!
             seen_brains: set[tuple[str, str]] = set()
             raw_attempts: list[tuple[Literal["lmstudio", "ollama"], str]] = []
             for cand_pair in [(provider, model_id), *brain_failover_chain]:
                 if cand_pair[1] and cand_pair not in seen_brains:
                     seen_brains.add(cand_pair)
                     raw_attempts.append(cand_pair)
-            attempts = sorted(
-                raw_attempts,
-                key=lambda pair: (
-                    1 if "abliterat" in pair[1].lower() else 0,
-                    0 if "instruct" in pair[1].lower() else 1,
-                ),
-            )
+
+            def _storywriter_brain_rank(pair: tuple[str, str]) -> tuple[int, int]:
+                mid = pair[1].lower()
+                if "abliterat" in mid:
+                    return (9, 1)
+                if "gemma3" in mid and any(sz in mid for sz in ("12b", "27b", "14b")):
+                    return (0, 0)
+                if any(sz in mid for sz in ("14b", "12b", "27b", "32b")) and "-vl" not in mid:
+                    return (1, 0)
+                if "gemma3" in mid:
+                    return (2, 0)
+                if "instruct" in mid and "-vl" not in mid:
+                    return (3, 0)
+                if "instruct" in mid:
+                    return (4, 0)
+                return (5, 0)
+
+            attempts = sorted(raw_attempts, key=_storywriter_brain_rank)
             plan = None
             for cand_prov, cand_model in attempts:
+                c_client = orch.get_llm_client(cand_prov)
                 try:
-                    c_client = orch.get_llm_client(cand_prov)
+                    # Keep large storytelling brains (e.g. gemma3:12b) warm across multi-scene calls,
+                    # then unload immediately right after planning finishes!
+                    if hasattr(c_client, "__dict__"):
+                        c_client._batch_keep_alive = "3m"  # type: ignore[attr-defined]
                     await c_client.ensure_model_loaded(cand_model)
                     plan = await plan_chat_story(
                         llm_client=c_client,
@@ -378,6 +393,9 @@ async def run_chat_story_pipeline(
                 except Exception as exc:  # noqa: BLE001 - safe failover across installed brains
                     logger.debug("Chat story brain candidate %s/%s failed: %s", cand_prov, cand_model, exc)
                     continue
+                finally:
+                    if hasattr(c_client, "__dict__"):
+                        c_client._batch_keep_alive = 0  # type: ignore[attr-defined]
 
             if plan is None:
                 plan = await plan_chat_story(
@@ -1253,6 +1271,7 @@ async def run_chat_story_pipeline(
                     location=daily_rotation.ubicacion_casa,
                     hook_summary=gancho_es,
                 )
+                has_any_guest = bool(daily_rotation.include_guest or plan.invitado_quien.strip())
                 draft_ep = DailyEpisodeRecord(
                     showrunner_slug=active_showrunner.slug,
                     dia=daily_rotation.dia,
@@ -1260,9 +1279,13 @@ async def run_chat_story_pipeline(
                     protagonista_problema=daily_rotation.protagonista_slug,
                     fenomeno=daily_rotation.fenomeno,
                     ubicacion_casa=daily_rotation.ubicacion_casa,
-                    hubo_invitado=daily_rotation.include_guest,
-                    invitado_tipo=daily_rotation.guest_type if daily_rotation.include_guest else "",
-                    invitado_quien=plan.invitado_quien if daily_rotation.include_guest else "",
+                    hubo_invitado=has_any_guest,
+                    invitado_tipo=(
+                        daily_rotation.guest_type
+                        if daily_rotation.include_guest
+                        else ("familiar_o_vecino" if plan.invitado_quien.strip() else "")
+                    ),
+                    invitado_quien=plan.invitado_quien if has_any_guest else "",
                     gancho_resumen=gancho_es,
                     firma_tematica_hash=thematic_hash,
                     rol_padres_es=plan.rol_padres_es or "Reglas nocturnas de padres y tensión por no despertarlos.",

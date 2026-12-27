@@ -176,11 +176,12 @@ class OllamaClient(BaseLLMClient):
                 entry["images"] = [b64]
             ollama_messages.append(entry)
 
+        keep_alive_val: int | str = getattr(self, "_batch_keep_alive", 0)
         payload: dict[str, Any] = {
             "model": model_id,
             "messages": ollama_messages,
             "stream": False,
-            "keep_alive": 0,  # Mandatory immediate unload from VRAM/RAM after response
+            "keep_alive": keep_alive_val,  # Defaults to 0 (immediate unload); warm only during multi-scene batch before unload_all()
             "options": {
                 **({"num_gpu": 0} if self.settings.kronos_kaggle else {}),
                 "num_ctx": load_info["context_length"],

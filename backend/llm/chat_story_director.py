@@ -675,9 +675,9 @@ _NARRATOR_COMMENTARY_RE = re.compile(
 
 
 def is_valid_whatsapp_system_event(text: str) -> bool:
-    """Return True ONLY for authentic WhatsApp group notifications (never fake narrator/system banners)."""
+    """Return True ONLY for authentic WhatsApp group notifications (never fake narrator banners or `<placeholder>` text)."""
     clean = re.sub(r"\s+", " ", (text or "").strip())
-    if not clean or len(clean) > 95:
+    if not clean or len(clean) > 95 or "<" in clean or ">" in clean:
         return False
     if _FAKE_SYSTEM_META_RE.search(clean):
         return False
@@ -703,6 +703,169 @@ def is_narrator_commentary_line(text: str, cast_names: list[str] | tuple[str, ..
         ):
             return True
     return False
+
+
+def _deduplicate_episode_messages(messages: list[ChatMessageItem]) -> list[ChatMessageItem]:
+    """Hard intra-episode anti-loop filter: eliminates repeated lines & short A/B/C/D cycles cleanly."""
+    out: list[ChatMessageItem] = []
+    seen_norm: list[str] = []
+    seen_short: set[tuple[str, str]] = set()
+    recent_window: list[str] = []
+
+    for msg in messages:
+        if msg.kind == "system_event":
+            out.append(msg.model_copy(update={"index": len(out)}))
+            continue
+        norm = re.sub(r"[^a-z0-9\u00e1\u00e9\u00ed\u00f3\u00fa\u00fc\u00f1 ]+", " ", msg.text_es.lower())
+        norm = re.sub(r"\s+", " ", norm).strip()
+        if not norm:
+            continue
+        # Block exact repeat by same speaker anywhere in the episode for medium+ phrases,
+        # or within the last 12 lines for very short exclamations ("¿Qué?", "Exacto")
+        pair_key = (msg.speaker.lower(), norm)
+        if len(norm) >= 14:
+            if pair_key in seen_short:
+                continue
+            if any(difflib.SequenceMatcher(None, norm, prev).ratio() >= 0.74 for prev in seen_norm[-45:]):
+                continue
+            seen_short.add(pair_key)
+            seen_norm.append(norm)
+        else:
+            if norm in recent_window[-10:]:
+                continue
+            recent_window.append(norm)
+
+        same_prev = bool(out) and msg.kind == "message" and out[-1].kind == "message" and out[-1].speaker == msg.speaker
+        pause = 0.15 if (same_prev and msg.pause_after_s >= 0.20) else msg.pause_after_s
+        out.append(msg.model_copy(update={"index": len(out), "pause_after_s": pause}))
+    return out
+
+
+def _infer_guest_adder(guest_name: str, core_names: list[str], protagonist_name: str) -> str:
+    """Choose the common-sense friend who adds a family/neighbor guest (e.g. 'Papá de Teo' -> 'Teo')."""
+    g_low = guest_name.lower()
+    for core in core_names:
+        c_low = core.strip().lower()
+        if c_low and re.search(rf"\bde\s+{re.escape(c_low)}\b", g_low):
+            return core
+    if protagonist_name and any(c.lower() == protagonist_name.lower() for c in core_names):
+        return protagonist_name
+    return core_names[0] if core_names else "Cami"
+
+
+def _enforce_guest_entrance_and_exit(
+    messages: list[ChatMessageItem],
+    characters: list[ChatCharacterSpec],
+    *,
+    protagonist_name: str = "",
+) -> list[ChatMessageItem]:
+    """Guarantee every recurring family/neighbor guest (characters[3:]) enters with a real WhatsApp
+    'X añadió a Y' system event BEFORE speaking and exits with 'Y salió del grupo' AFTER finishing!
+    """
+    if len(characters) <= 3 or not messages:
+        return messages
+    core_names = [c.name for c in characters[:3]]
+    guest_chars = characters[3:]
+    msgs = list(messages)
+
+    for guest in guest_chars:
+        g_name = guest.name
+        g_low = g_name.lower()
+        spoken_positions = [
+            i for i, m in enumerate(msgs) if m.kind != "system_event" and m.speaker.lower() == g_low
+        ]
+        if not spoken_positions:
+            continue
+
+        first_pos = spoken_positions[0]
+        # 1) Ensure entrance pill BEFORE guest's first spoken line
+        has_entry = any(
+            m.kind == "system_event"
+            and g_low in m.text_es.lower()
+            and any(k in m.text_es.lower() for k in ("añadió", "anadio", "agregó", "agrego", "se unió", "se unio"))
+            for m in msgs[: first_pos + 1]
+        )
+        if not has_entry:
+            adder = _infer_guest_adder(g_name, core_names, protagonist_name)
+            ref_msg = msgs[first_pos]
+            entry_item = ChatMessageItem(
+                index=0,
+                kind="system_event",
+                speaker="",
+                text_es=f"{adder} añadió a {g_name}",
+                spoken_es="",
+                timestamp_label=ref_msg.timestamp_label,
+                pause_after_s=1.15,
+                block_label=ref_msg.block_label,
+            )
+            msgs.insert(first_pos, entry_item)
+
+        # Recompute guest's last spoken index after possible insertion
+        spoken_positions = [
+            i for i, m in enumerate(msgs) if m.kind != "system_event" and m.speaker.lower() == g_low
+        ]
+        last_pos = spoken_positions[-1]
+        # 2) Ensure exit pill AFTER guest's last spoken line
+        has_exit = any(
+            m.kind == "system_event"
+            and g_low in m.text_es.lower()
+            and any(k in m.text_es.lower() for k in ("salió", "salio", "eliminó", "elimino", "sacó", "saco", "abandonó"))
+            for m in msgs[last_pos:]
+        )
+        if not has_exit:
+            ref_last = msgs[last_pos]
+            exit_item = ChatMessageItem(
+                index=0,
+                kind="system_event",
+                speaker="",
+                text_es=f"{g_name} salió del grupo",
+                spoken_es="",
+                timestamp_label=ref_last.timestamp_label,
+                pause_after_s=1.15,
+                block_label=ref_last.block_label,
+            )
+            msgs.insert(last_pos + 1, exit_item)
+
+    return [m.model_copy(update={"index": idx}) for idx, m in enumerate(msgs)]
+
+
+def _build_deterministic_scene_skeleton(
+    *,
+    num_scenes: int,
+    protagonist_name: str,
+    phenomenon: str,
+    location: str,
+    supporting_names: list[str],
+) -> tuple[list[str], str, list[dict[str, Any]]]:
+    """Fallback logical scene blueprint when Stage A JSON fails, so long videos NEVER drop into a blind loop."""
+    loc_clean = location or "la casa de noche"
+    phen_clean = phenomenon or "un ruido misterioso de madrugada"
+    guest_str = ", ".join(supporting_names) if supporting_names else ""
+    facts = [
+        f"Son las 2:07 AM y {protagonist_name} está despierto en {loc_clean}.",
+        f"El suceso que inicia el susto es: {phen_clean}.",
+        "Las puertas exteriores están cerradas con seguro para no despertar a los padres.",
+        (
+            f"{guest_str} NO está en el grupo al inicio; entra cuando lo añaden para ayudar y sale del grupo antes del cierre."
+            if guest_str
+            else "Los tres amigos se comunican solo por el grupo para no hacer ruido."
+        ),
+        "Al final se descubre una explicación cotidiana, totalmente segura y graciosa.",
+    ]
+    sol = "Todo tenía una causa doméstica totalmente inofensiva y chistosa (una mascota, un familiar despistado o un objeto olvidado)."
+    templates = [
+        ("0:00-0:45 Gancho", f"{protagonist_name} avisa en ráfagas cortas del susto en {loc_clean}", "Los amigos se burlan por la hora", "Se confirma el primer detalle raro"),
+        ("0:45-2:30 Negación/Comedia", "Los amigos hacen preguntas lógicas sobre puertas y luces", "Broma sobre despertar a los papás", f"Deciden pedir ayuda{(' y añaden a ' + guest_str) if guest_str else ''}"),
+        ("2:30-5:00 Escalada/Prueba", "Ocurre un segundo ruido o pista inesperada más cerca", "Humor seco para calmar los nervios", "Descartan la explicación obvia del viento"),
+        ("5:00-8:00 Caos/Clímax", "Hacen un plan gracioso con linterna o escoba para revisar", "Alguien propone una idea ridícula pero práctica", "Se acercan a la fuente real del misterio"),
+        ("8:00-10:00 Cierre en alto", "Descubren la explicación cotidiana graciosa y segura", "Remate final riéndose del susto", f"{(guest_str + ' se despide y sale del grupo; ') if guest_str else ''}todos vuelven a dormir"),
+    ]
+    scenes: list[dict[str, Any]] = []
+    for i in range(num_scenes):
+        t_idx = min(len(templates) - 1, (i * len(templates)) // max(1, num_scenes))
+        blk, obj, joke, clue = templates[t_idx]
+        scenes.append({"num": i + 1, "bloque": blk, "objetivo": obj, "chiste_clave": joke, "dato_nuevo": clue})
+    return facts, sol, scenes
 
 
 def _split_long_bubbles_to_microbursts(messages: list[ChatMessageItem]) -> list[ChatMessageItem]:
@@ -1223,8 +1386,14 @@ async def plan_chat_story(
     showrunner_block = ""
     if showrunner is not None and rotation is not None:
         if supporting_names:
+            first_sup = supporting_names[0]
+            first_adder = _infer_guest_adder(first_sup, [c.name for c in seed_cast[:3]], rotation.protagonista_name)
             guest_line = (
-                f"Personajes secundarios hablantes HOY (ya están o entran al grupo y HABLAN con su propia personalidad): {', '.join(supporting_names)}. "
+                f"Personajes secundarios hablantes HOY: {', '.join(supporting_names)}. "
+                f"SENTIDO COMÚN OBLIGATORIO: {', '.join(supporting_names)} NO están en el grupo al principio — "
+                f"{first_adder} explica por qué lo mete (ej. 'Voy a agregar a {first_sup} para que nos ayude'), "
+                f"entra con el evento exacto `[SISTEMA] {first_adder} añadió a {first_sup}`, participa con su rol real de familia/vecino, "
+                f"y antes del final se despide y sale con `[SISTEMA] {first_sup} salió del grupo`. "
                 f"Pon '{', '.join(supporting_names)}' en `invitado_quien`."
             )
         elif rotation.include_guest:
@@ -1304,15 +1473,34 @@ async def plan_chat_story(
         # Back-compat: if a mocked test LLM returned `"messages"` directly instead of `"escenas"`, honor it immediately!
         if bp_data and isinstance(bp_data.get("messages"), list) and bp_data["messages"] and not bp_data.get("escenas"):
             data1 = bp_data
-        elif bp_data and isinstance(bp_data.get("escenas"), list) and bp_data["escenas"]:
-            data1 = bp_data
-            hechos_fijos = [str(x).strip()[:160] for x in (bp_data.get("hechos_fijos") or []) if str(x).strip()][:6]
-            solucion_final = str(bp_data.get("solucion_final_graciosa") or "").strip()[:220]
-            raw_scenes = [s for s in bp_data["escenas"] if isinstance(s, dict)][:num_scenes]
+        else:
+            # ALWAYS run Stage B Scene-by-Scene for 2+ min videos (even if Stage A JSON failed, build deterministic skeleton!)
+            if bp_data and isinstance(bp_data.get("escenas"), list) and bp_data["escenas"]:
+                data1 = bp_data
+                hechos_fijos = [str(x).strip()[:160] for x in (bp_data.get("hechos_fijos") or []) if str(x).strip()][:6]
+                solucion_final = str(bp_data.get("solucion_final_graciosa") or "").strip()[:220]
+                raw_scenes = [s for s in bp_data["escenas"] if isinstance(s, dict)][:num_scenes]
+            else:
+                hechos_fijos, solucion_final, raw_scenes = _build_deterministic_scene_skeleton(
+                    num_scenes=num_scenes,
+                    protagonist_name=c0_name,
+                    phenomenon=(rotation.fenomeno if rotation is not None else clean_prompt[:90]),
+                    location=(rotation.ubicacion_casa if rotation is not None else "la casa de noche"),
+                    supporting_names=supporting_names,
+                )
+                data1 = {
+                    "story_title_es": (
+                        f"Ep {rotation.episodio_num}: {rotation.fenomeno[:38]}"
+                        if rotation is not None
+                        else clean_prompt[:54]
+                    ),
+                    "group_name_es": "Los de Siempre",
+                    "invitado_quien": ", ".join(supporting_names)[:60],
+                }
             scene_outline = raw_scenes
 
             characters_2s = _normalize_characters(
-                bp_data.get("characters") if isinstance(bp_data.get("characters"), list) else [],
+                data1.get("characters") if isinstance(data1.get("characters"), list) else [],
                 preferred_cast=seed_cast,
                 available_voice_names=available_voice_names,
             )
@@ -1320,9 +1508,9 @@ async def plan_chat_story(
             facts_text = "\n".join(f"- {f}" for f in hechos_fijos) or "- Todos viven con sus padres y chatean de madrugada."
             max_total_photos_2s = 1 if intent.wants_photos else 0
             photos_used_2s = 0
-            seen_norm_lines: set[str] = set()
+            seen_norm_list: list[str] = []
 
-            # Stage B: Scene-by-scene plain-text micro-burst writer (zero JSON tax -> natural hilarious Spanish!)
+            # Stage B: Scene-by-scene plain-text micro-burst writer with anti-loop retry!
             for sc_idx, sc in enumerate(raw_scenes):
                 is_first_sc = sc_idx == 0
                 is_last_sc = sc_idx == len(raw_scenes) - 1
@@ -1330,13 +1518,21 @@ async def plan_chat_story(
                 sc_obj = str(sc.get("objetivo") or "").strip()[:180]
                 sc_joke = str(sc.get("chiste_clave") or "").strip()[:160]
                 sc_clue = str(sc.get("dato_nuevo") or "").strip()[:160]
+                guest_stage_hint = ""
+                if supporting_names:
+                    first_sup = supporting_names[0]
+                    first_adder = _infer_guest_adder(first_sup, [c.name for c in characters_2s[:3]], c0_name)
+                    if is_first_sc:
+                        guest_stage_hint = f"En esta escena 1, {first_sup} aún NO está en el grupo o entra recién cuando {first_adder} explica por qué lo agrega usando literalmente: `[SISTEMA] {first_adder} añadió a {first_sup}`.\n"
+                    elif is_last_sc:
+                        guest_stage_hint = f"Antes del último chiste, {first_sup} se despide y sale del grupo usando literalmente: `[SISTEMA] {first_sup} salió del grupo`.\n"
                 next_hint = (
                     f"Cierre OBLIGATORIO de esta última escena: revela la solución graciosa y segura ({solucion_final}) y cierra con remate divertido entre todos."
                     if is_last_sc
                     else f"Deja el puente perfecto para la siguiente escena ({str(raw_scenes[sc_idx + 1].get('objetivo') or '')[:110]})."
                 )
                 tail_ctx = (
-                    "Últimas burbujas de la escena anterior (continúa EXACTAMENTE desde aquí sin repetir):\n"
+                    "Últimas burbujas de la escena anterior (continúa EXACTAMENTE desde aquí con ideas 100% NUEVAS, PROHIBIDO repetir frases anteriores):\n"
                     + "\n".join(f"{m.speaker or 'SISTEMA'}: {m.text_es}" for m in two_stage_messages[-6:])
                     if two_stage_messages
                     else f"Arranca directo en el mensaje 1 con {c0_name} soltando el gancho concreto de hoy."
@@ -1352,11 +1548,11 @@ async def plan_chat_story(
                     f"HECHOS FIJOS INMUTABLES (NUNCA los contradigas):\n{facts_text}\n"
                     f"OBJETIVO DE ESTA ESCENA: {sc_obj}\n"
                     f"PISTA/DATO NUEVO: {sc_clue}\n"
-                    f"HUMOR SECO / CHISTE CLAVE: {sc_joke}\n"
-                    f"{next_hint}\n"
+                    f"HUMOR COTIDIANO CLAVE: {sc_joke}\n"
+                    f"{guest_stage_hint}{next_hint}\n"
                     f"REGLAS DE FORMATO VIRAL ({msgs_per_scene} burbujas ultracortas):\n"
                     "1. MICRO-RÁFAGAS REALES: Cada burbuja mide solo 2 a 8 palabras en español cotidiano natural. Haz ráfagas de 2 a 4 burbujas seguidas del MISMO personaje (frase corta -> detalle -> remate). PROHIBIDO inventar palabras raras, ciencia ficción ni metáforas sin sentido.\n"
-                    "2. CONVERSACIÓN 100% EN PRIMERA PERSONA: PROHIBIDO narrar en 3ª persona ('Cami intenta...', 'Teo pierde la calma...'), PROHIBIDO acotaciones entre corchetes `[...]` o paréntesis `(...)`, PROHIBIDO avisos falsos de sistema.\n"
+                    "2. CONVERSACIÓN 100% EN PRIMERA PERSONA: PROHIBIDO narrar en 3ª persona ('Cami intenta...', 'Teo pierde la calma...'), PROHIBIDO acotaciones entre corchetes `[...]` o paréntesis `(...)`, PROHIBIDO repetir frases o chistes de escenas anteriores.\n"
                     "3. Humor realista y cotidiano (sueño, comida, miedo a despertar a los papás, escoba, linterna), casi SIN emojis y en minúsculas normales de chat.\n"
                     f"4. {photo_sc_hint}\n"
                     "Escribe SOLO las líneas del chat (una por línea, sin JSON ni títulos), formato exacto:\n"
@@ -1364,23 +1560,30 @@ async def plan_chat_story(
                     f"{c0_name}: segunda burbuja corta de la ráfaga\n"
                     f"{c1_name}: respuesta corta y graciosa"
                 )
-                try:
-                    res_sc = await llm_client.chat(
-                        model_id=model_id,
-                        messages=[
-                            ChatMessageInput(role="system", content=sys_scene),
-                            ChatMessageInput(role="user", content=tail_ctx),
-                        ],
-                        temperature=0.52,
-                        max_tokens=1150,
-                        json_mode=False,
-                    )
-                    parsed_sc = _parse_plain_script_lines(res_sc.content)
-                    if not parsed_sc:
-                        j_sc = _extract_json_object(res_sc.content)
-                        if j_sc and isinstance(j_sc.get("messages"), list):
-                            parsed_sc = j_sc["messages"]
-                    if parsed_sc:
+                for attempt_sc in range(2):
+                    try:
+                        sc_prompt_user = (
+                            tail_ctx
+                            if attempt_sc == 0
+                            else f"{tail_ctx}\nIMPORTANTE: Tu intento anterior repitió frases. Escribe diálogos 100% NUEVOS avanzando la historia hacia '{sc_obj}'."
+                        )
+                        res_sc = await llm_client.chat(
+                            model_id=model_id,
+                            messages=[
+                                ChatMessageInput(role="system", content=sys_scene),
+                                ChatMessageInput(role="user", content=sc_prompt_user),
+                            ],
+                            temperature=0.52 if attempt_sc == 0 else 0.66,
+                            max_tokens=1150,
+                            json_mode=False,
+                        )
+                        parsed_sc = _parse_plain_script_lines(res_sc.content)
+                        if not parsed_sc:
+                            j_sc = _extract_json_object(res_sc.content)
+                            if j_sc and isinstance(j_sc.get("messages"), list):
+                                parsed_sc = j_sc["messages"]
+                        if not parsed_sc:
+                            continue
                         cur_clock = (
                             _advance_clock(two_stage_messages[-1].timestamp_label, 1)
                             if two_stage_messages
@@ -1393,34 +1596,49 @@ async def plan_chat_story(
                             start_clock=cur_clock,
                             allow_photos=(intent.wants_photos and photos_used_2s < max_total_photos_2s),
                             max_photos_remaining=max(0, max_total_photos_2s - photos_used_2s),
-                            max_system_events_remaining=1 if (rotation and rotation.include_guest and is_first_sc) else 0,
+                            max_system_events_remaining=2 if (supporting_names or (rotation and rotation.include_guest)) else 0,
                             genre=intent.genre,
                         )
+                        accepted_sc: list[ChatMessageItem] = []
+                        dup_hits = 0
+                        local_norms = list(seen_norm_list)
                         for m in norm_sc:
                             if m.kind != "system_event" and is_narrator_commentary_line(m.text_es, cast_names_2s):
                                 continue
-                            norm_key = re.sub(r"[^a-z0-9]+", "", m.text_es.lower())
-                            if len(norm_key) >= 12 and norm_key in seen_norm_lines:
-                                continue
-                            if norm_key:
-                                seen_norm_lines.add(norm_key)
-                            two_stage_messages.append(
-                                m.model_copy(
-                                    update={
-                                        "index": len(two_stage_messages),
-                                        "block_label": m.block_label or sc_block,
-                                    }
-                                )
-                            )
+                            norm_key = re.sub(r"[^a-z0-9\u00e1\u00e9\u00ed\u00f3\u00fa\u00fc\u00f1 ]+", " ", m.text_es.lower()).strip()
+                            if m.kind != "system_event" and len(norm_key) >= 14:
+                                if any(difflib.SequenceMatcher(None, norm_key, prev).ratio() >= 0.74 for prev in local_norms[-45:]):
+                                    dup_hits += 1
+                                    continue
+                                local_norms.append(norm_key)
+                            accepted_sc.append(m.model_copy(update={"block_label": m.block_label or sc_block}))
+
+                        # If scene looped (>30% duplicates or <6 unique lines) on attempt 0, retry once cleanly!
+                        total_cand = max(1, len(accepted_sc) + dup_hits)
+                        if attempt_sc == 0 and (len(accepted_sc) < 6 or (dup_hits / float(total_cand)) > 0.30):
+                            continue
+
+                        for m in accepted_sc:
+                            two_stage_messages.append(m.model_copy(update={"index": len(two_stage_messages)}))
                             if m.kind == "photo":
                                 photos_used_2s += 1
-                except Exception:  # noqa: BLE001 - preserve all scenes already written cleanly
-                    if not two_stage_messages:
+                            elif m.kind != "system_event":
+                                nk = re.sub(r"[^a-z0-9\u00e1\u00e9\u00ed\u00f3\u00fa\u00fc\u00f1 ]+", " ", m.text_es.lower()).strip()
+                                if len(nk) >= 14:
+                                    seen_norm_list.append(nk)
                         break
-                    continue
+                    except Exception:  # noqa: BLE001 - preserve all scenes already written cleanly
+                        if attempt_sc == 1:
+                            break
 
             if two_stage_messages:
+                two_stage_messages = _deduplicate_episode_messages(two_stage_messages)
                 two_stage_messages = _split_long_bubbles_to_microbursts(two_stage_messages)
+                two_stage_messages = _enforce_guest_entrance_and_exit(
+                    two_stage_messages,
+                    characters_2s,
+                    protagonist_name=c0_name,
+                )
                 data1["messages"] = []  # Signal handled via `two_stage_messages`
 
     # ── Single-Stage Micro-Burst Path (for short < 2 min videos OR fallback if blueprint wasn't used) ──
@@ -1588,6 +1806,14 @@ async def plan_chat_story(
                     all_messages.extend(more)
             except Exception:  # noqa: BLE001 - keep acts already generated cleanly
                 break
+        if all_messages and len(all_messages) > 12:
+            all_messages = _deduplicate_episode_messages(all_messages)
+        if all_messages and len(characters) > 3:
+            all_messages = _enforce_guest_entrance_and_exit(
+                all_messages,
+                characters,
+                protagonist_name=c0_name,
+            )
 
     if not all_messages:
         return _fallback_chat_story(
@@ -1702,15 +1928,16 @@ def evaluate_story_deterministic_issues(
         if bad_slang in full_txt:
             issues.append(f"Aparece frase artificial o de metadatos ('{bad_slang}') en el diálogo.")
 
-    # Self-mention in 3rd person: speaker must NEVER talk about themselves using their own name!
+    # Self-mention in 3rd person: speaker must NEVER talk about themselves using their own name
+    # (ignoring quoted text like reading `'No te duermas, Cami'` written by someone else!)
     for m in spoken_msgs:
         spk_low = m.speaker.strip().lower()
-        txt_low = m.text_es.lower()
+        txt_unquoted = re.sub(r"['‘’\"“”][^'‘’\"“”]{2,90}['‘’\"“”]", " ", m.text_es.lower())
         if (
             spk_low
             and len(spk_low) >= 3
-            and re.search(rf"\b{re.escape(spk_low)}\b", txt_low)
-            and not re.search(rf"\bsoy\s+{re.escape(spk_low)}\b", txt_low)
+            and re.search(rf"\b{re.escape(spk_low)}\b", txt_unquoted)
+            and not re.search(rf"\bsoy\s+{re.escape(spk_low)}\b", txt_unquoted)
         ):
             issues.append(f"{m.speaker} se menciona a sí mismo en tercera persona ('{m.text_es[:50]}').")
             break
@@ -1785,9 +2012,9 @@ async def audit_and_repair_chat_story(
         prior_dialogue_lines=prior_dialogue_lines,
     )
 
-    # Long multi-scene episodes (>= 35 bubbles, e.g. 3–10 min): clean deterministically without EVER
-    # letting a single-shot 26-line LLM repair truncate a 180-bubble episode down to 1 minute!
-    if len(plan.messages) >= 35:
+    # Long / multi-scene episodes (2+ scenes or >=35 bubbles): clean deterministically without EVER
+    # letting a single-shot 26-line LLM repair truncate a multi-scene episode down to 1 minute!
+    if len(plan.messages) >= 35 or len(plan.scene_outline) >= 2:
         cast_names_clean = [c.name for c in plan.characters]
         cleaned: list[ChatMessageItem] = []
         for m in plan.messages:
@@ -1796,6 +2023,12 @@ async def audit_and_repair_chat_story(
             if m.kind != "system_event" and is_narrator_commentary_line(m.text_es, cast_names_clean):
                 continue
             cleaned.append(m.model_copy(update={"index": len(cleaned)}))
+        cleaned = _deduplicate_episode_messages(cleaned)
+        cleaned = _enforce_guest_entrance_and_exit(
+            cleaned,
+            plan.characters,
+            protagonist_name=(rotation.protagonista_name if rotation is not None else ""),
+        )
         cleaned_plan = plan.model_copy(update={"messages": cleaned}) if len(cleaned) >= 12 else plan
         rem_det = evaluate_story_deterministic_issues(
             cleaned_plan,
