@@ -32,29 +32,60 @@ _TEEN_CHAT_EXPANSIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bpa\b", re.IGNORECASE), "para"),
     (re.compile(r"\bntp\b", re.IGNORECASE), "no te preocupes"),
     (re.compile(r"\btqm\b", re.IGNORECASE), "te quiero mucho"),
-    # Native Spanish replacements for English loanwords that can pull F5-TTS off Spanish phonetics
+    # Time suffixes that F5-TTS misreads ("dos AM" -> "dos amo"!)
+    (re.compile(r"\b(\d{1,2}|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce)\s*a\.?\s*m\.?\b", re.IGNORECASE), r"\1 de la mañana"),
+    (re.compile(r"\b(\d{1,2}|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce)\s*p\.?\s*m\.?\b", re.IGNORECASE), r"\1 de la noche"),
+    # English/chat slang & acronyms that trigger English phoneme glitches in F5-TTS-Spanish
+    (re.compile(r"\bomg\b", re.IGNORECASE), "dios mío"),
+    (re.compile(r"\b(?:ok|okay)\b", re.IGNORECASE), "bueno"),
+    (re.compile(r"\bwtf\b", re.IGNORECASE), "qué locura"),
+    (re.compile(r"\b(?:lol|lmao)\b", re.IGNORECASE), "qué risa"),
+    (re.compile(r"\bdm\b", re.IGNORECASE), "mensaje"),
+    (re.compile(r"\bbro\b", re.IGNORECASE), "hermano"),
+    (re.compile(r"\bcreepy\b", re.IGNORECASE), "raro"),
+    (re.compile(r"\bfake\b", re.IGNORECASE), "falso"),
+    (re.compile(r"\bonline\b", re.IGNORECASE), "en línea"),
+    (re.compile(r"\bwhatsapp\b", re.IGNORECASE), "guasap"),
+    (re.compile(r"\btiktok\b", re.IGNORECASE), "tic toc"),
+    (re.compile(r"\blike\b", re.IGNORECASE), "me gusta"),
+    (re.compile(r"\bac\b"), "aire acondicionado"),
     (re.compile(r"\blinks?\b", re.IGNORECASE), "enlace"),
     (re.compile(r"\bwi-?fi\b", re.IGNORECASE), "internet"),
     (re.compile(r"\bchat\b", re.IGNORECASE), "grupo"),
     (re.compile(r"\bscreenshots?\b", re.IGNORECASE), "captura"),
     (re.compile(r"\bcloset\b", re.IGNORECASE), "armario"),
     (re.compile(r"\bflash\b", re.IGNORECASE), "luz"),
+    # Prevent F5-TTS English 'Qu -> Kw' prior on sentence-initial 'Quizás' ("Kwisás" -> "Tal vez")
+    (re.compile(r"\bquiz[aá]s?\b", re.IGNORECASE), "tal vez"),
 )
+
+# Stretched chat laughter ('jajajaja', 'jejeje', 'hahaha') that F5-TTS garbles as 'yajajaja'
+_CHAT_LAUGH_RE = re.compile(r"\b(?:[jh][aeio]){2,}[jh]?\b", re.IGNORECASE)
+# Any letter repeated 3+ times ('Daleeee', 'decimeeee', 'másss', 'Nooooo', 'Rasguñoss') -> clean Spanish word
+_STRETCHED_LETTER_RE = re.compile(r"([A-Za-zÁÉÍÓÚÜÑáéíóúüñ])\1{2,}")
+_TRAILING_DOUBLE_S_RE = re.compile(r"([a-záéíóúüñ])ss+\b", re.IGNORECASE)
 
 
 def sanitize_spanish_dialogue_for_f5(text: str) -> str:
-    """Clean casual Spanish WhatsApp/chat text so F5-TTS articulates every word cleanly without clipping.
+    """Clean casual Spanish WhatsApp/chat text so F5-TTS articulates every word cleanly without clipping or English glitches.
 
-    - Expands casual teen WhatsApp shorthand ('q', 'xfa', 'xq', 'tb') into full Spanish words for TTS
-      without altering the on-screen WhatsApp bubble text.
-    - Converts ALL-CAPS shouting ('CORRE YA') to natural case so F5-TTS never screams or spells letters.
-    - Replaces ellipsis ('...', '…') with gentle comma pauses and collapses '!!!'/'???'/'?!'.
-    - Converts harsh '!' to '.' so loud emphasis never distorts vocal folds.
-    - Restores missing opening '¿' on Spanish questions so pitch contour stays natural.
+    - Collapses stretched chat letters ('Daleeee'->'Dale', 'másss'->'más', 'Nooooo'->'No').
+    - Normalizes stretched laughs ('jajajaja' -> 'Ja, ja,') so F5-TTS never reads 'yajajaja'.
+    - Expands casual shorthand ('q', 'xfa', 'xq') and English chat acronyms ('OMG', 'OK', 'AM', 'WTF', 'online')
+      into pure natural Spanish phonetics without changing the on-screen WhatsApp bubble.
+    - Restores missing opening '¿' on EVERY question clause (even multi-clause lines like '¿Dibujado?, ¿qué onda?')
+      so F5-TTS uses proper Spanish intonation and never fires English 'Qu -> Kw'.
+    - Inserts gentle breath pauses between run-on clauses so words never slam together without rest.
     """
     out = (text or "").strip()
     if not out:
         return ""
+    # 1) Normalize stretched chat laughs before collapsing letters
+    out = _CHAT_LAUGH_RE.sub("Ja, ja,", out)
+    # 2) Collapse 3+ repeated characters ('Daleeee'->'Dale', 'másss'->'más', 'Nooooo'->'No')
+    out = _STRETCHED_LETTER_RE.sub(r"\1", out)
+    out = _TRAILING_DOUBLE_S_RE.sub(r"\1s", out)
+    # 3) Expand Spanish shorthand + English/time abbreviations
     for pat, repl in _TEEN_CHAT_EXPANSIONS:
         out = pat.sub(repl, out)
     out = out.replace("…", ", ")
@@ -70,14 +101,34 @@ def sanitize_spanish_dialogue_for_f5(text: str) -> str:
         return tok.lower() if tok.isupper() and len(tok) >= 3 else tok
 
     out = re.sub(r"\b[A-ZÁÉÍÓÚÜÑ]{3,}\b", _calm_caps, out)
+    # Restore missing opening '¿' on EVERY question clause (e.g. "Dibujado? Qué onda?" -> "¿Dibujado?, ¿qué onda?")
+    if "?" in out:
+        segs = out.split("?")
+        rebuilt: list[str] = []
+        for idx_s, seg in enumerate(segs[:-1]):
+            s_clean = seg.strip(" ,.")
+            if not s_clean:
+                continue
+            if "¿" not in s_clean:
+                # Lowercase initial 'Qu'/'C' inside secondary question clauses so 'Qué' is never read as 'Kwe'
+                if idx_s > 0 and s_clean[:2] in ("Qu", "QU"):
+                    s_clean = s_clean[0].lower() + s_clean[1:]
+                s_clean = f"¿{s_clean}"
+            rebuilt.append(f"{s_clean}?")
+        tail = segs[-1].strip(" ,")
+        out = ", ".join(rebuilt) + (f" {tail}" if tail else "")
+    # Gentle breath comma after leading Spanish interjections / vocatives if missing
+    out = re.sub(
+        r"^(Oigan|Chicos|Oye|Espera|Esperen|Mira|Miren|Cállate|Tranquilo|Tranquila|Calma|Bueno|Dale)\s+(?=[A-Za-zÁÉÍÓÚÜÑáéíóúüñ])",
+        r"\1, ",
+        out,
+        flags=re.IGNORECASE,
+    )
     out = re.sub(r"\s*,\s*,+", ", ", out)
     out = re.sub(r"\s*\.\s*\.+", ".", out)
     out = re.sub(r"\s+", " ", out).strip(" ,")
     if out and out[0].islower():
         out = out[0].upper() + out[1:]
-    # Restore missing opening '¿' on single questions for authentic Spanish intonation
-    if out.endswith("?") and "¿" not in out:
-        out = f"¿{out}"
     return out
 
 
@@ -264,7 +315,7 @@ async def verify_tts_lines_intelligibility_offline(
     runtime_python: Path,
     language: str = "es",
     min_similarity: float = 0.62,
-    timeout_sec: float = 90.0,
+    timeout_sec: float | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Batch-verify synthesized Spanish WAV clips on CPU via local faster-whisper (0 VRAM).
 
@@ -274,6 +325,11 @@ async def verify_tts_lines_intelligibility_offline(
     valid = [(idx, p, txt) for idx, p, txt in items if p.exists() and p.stat().st_size > 1024 and txt.strip()]
     if not valid or not runtime_python.exists():
         return {}
+    effective_timeout = (
+        float(timeout_sec)
+        if timeout_sec is not None
+        else max(120.0, len(valid) * 1.15 + 45.0)
+    )
 
     manifest = [{"idx": idx, "wav": str(p.resolve()), "expected": txt} for idx, p, txt in valid]
     script = (
@@ -318,7 +374,7 @@ async def verify_tts_lines_intelligibility_offline(
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+            await asyncio.wait_for(proc.communicate(), timeout=effective_timeout)
         except TimeoutError:
             proc.kill()
             await proc.wait()

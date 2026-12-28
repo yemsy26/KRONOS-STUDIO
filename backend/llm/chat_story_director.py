@@ -741,6 +741,91 @@ def _deduplicate_episode_messages(messages: list[ChatMessageItem]) -> list[ChatM
     return out
 
 
+def _build_family_and_distance_rules(
+    characters: list[ChatCharacterSpec],
+    protagonist_name: str = "",
+) -> str:
+    """Build strict spatial-distance (WhatsApp common sense) and family-ownership rules for prompts."""
+    core_names = [c.name for c in characters[:3]]
+    core_csv = ", ".join(core_names) if core_names else "Cami, Teo, Luqui"
+    lines = [
+        (
+            f"DISTANCIA REAL DE WHATSAPP (OBLIGATORIO): {core_csv} viven en CASAS SEPARADAS con sus propios padres; "
+            "NUNCA están en la misma habitación ni sentados al lado usando el celular (no tendría lógica). "
+            "Siempre chatean a distancia desde sus casas; si un amigo va hacia la casa del protagonista por el misterio, "
+            "escribe desde la calle, en camino o afuera de la puerta manteniendo distancia. "
+            "Solo si un padre/familiar vive en la misma casa que su hijo, chatean por estar en cuartos o pisos separados sin hacer ruido."
+        )
+    ]
+    for guest in characters[3:]:
+        g_name = guest.name
+        g_low = g_name.lower()
+        owner = _infer_guest_adder(g_name, core_names, protagonist_name)
+        others = [c for c in core_names if c.lower() != owner.lower()]
+        others_csv = " y ".join(others) if others else "los demás amigos"
+        if "papá de" in g_low or "papa de" in g_low:
+            lines.append(
+                f"PARENTESCO ESTRICTO: {g_name} (Señor Roberto) es ÚNICAMENTE el papá de {owner} (NO es papá de {others_csv}). "
+                f"SOLO {owner} le dice 'papá' o 'mi papá' (NUNCA digas 'el papá de {owner}' cuando habla {owner}). "
+                f"{others_csv} SIEMPRE le dicen 'Señor Roberto' o 'tu papá' (JAMÁS le digan 'papá' ni 'mi papá')."
+            )
+        elif "mamá de" in g_low or "mama de" in g_low:
+            lines.append(
+                f"PARENTESCO ESTRICTO: {g_name} (Señora Elena) es ÚNICAMENTE la mamá de {owner} (NO es mamá de {others_csv}). "
+                f"SOLO {owner} le dice 'mamá' o 'mi mamá' (NUNCA digas 'la mamá de {owner}' cuando habla {owner}). "
+                f"{others_csv} SIEMPRE le dicen 'Señora Elena' o 'tu mamá' (JAMÁS le digan 'mamá' ni 'mi mamá')."
+            )
+        else:
+            lines.append(
+                f"PARENTESCO ESTRICTO: {g_name} es familiar/conocido cercano de {owner} (NO de todos por igual). "
+                f"{others_csv} siempre lo/la llaman '{g_name}' o 'tu familiar', nunca como si fuera pariente propio."
+            )
+    return "\n".join(lines) + "\n"
+
+
+def _fix_family_ownership_slips(
+    messages: list[ChatMessageItem],
+    characters: list[ChatCharacterSpec],
+) -> list[ChatMessageItem]:
+    """Deterministically clean obvious parent-reference slips (e.g. Teo saying 'el papá de Teo' -> 'mi papá')."""
+    if len(characters) <= 3 or not messages:
+        return messages
+    core_names = [c.name for c in characters[:3]]
+    guest_ownership: list[tuple[str, str, str]] = []  # (guest_name, owner_name, polite_title)
+    for g in characters[3:]:
+        g_low = g.name.lower()
+        owner = _infer_guest_adder(g.name, core_names, core_names[0] if core_names else "")
+        if "papá de" in g_low or "papa de" in g_low:
+            guest_ownership.append((g.name, owner, "Señor Roberto"))
+        elif "mamá de" in g_low or "mama de" in g_low:
+            guest_ownership.append((g.name, owner, "Señora Elena"))
+
+    if not guest_ownership:
+        return messages
+
+    out: list[ChatMessageItem] = []
+    for msg in messages:
+        if msg.kind == "system_event":
+            out.append(msg)
+            continue
+        txt = msg.text_es
+        spk_low = msg.speaker.strip().lower()
+        for g_name, owner, _polite in guest_ownership:
+            if spk_low == owner.lower():
+                # Owner must NEVER refer to their own parent in 3rd person ("al papá de Teo" -> "a mi papá")
+                g_esc = re.escape(g_name)
+                txt = re.sub(rf"\b(?:al|el)\s+{g_esc}\b", lambda m: "a mi papá" if m.group(0).lower().startswith("al") else "mi papá", txt, flags=re.IGNORECASE)
+                txt = re.sub(rf"\b(?:a\s+la|la)\s+{g_esc}\b", lambda m: "a mi mamá" if m.group(0).lower().startswith("a ") else "mi mamá", txt, flags=re.IGNORECASE)
+                # Direct vocative by owner ("Papá de Teo, ¿estás ahí?" -> "Papá, ¿estás ahí?")
+                short_rel = "Papá" if "pap" in g_name.lower() else "Mamá"
+                txt = re.sub(rf"\b{g_esc}\b", short_rel, txt, flags=re.IGNORECASE)
+        if txt != msg.text_es:
+            out.append(msg.model_copy(update={"text_es": txt, "spoken_es": strip_emojis_for_tts(txt) or txt}))
+        else:
+            out.append(msg)
+    return out
+
+
 def _infer_guest_adder(guest_name: str, core_names: list[str], protagonist_name: str) -> str:
     """Choose the common-sense friend who adds a family/neighbor guest (e.g. 'Papá de Teo' -> 'Teo')."""
     g_low = guest_name.lower()
@@ -842,13 +927,13 @@ def _build_deterministic_scene_skeleton(
     phen_clean = phenomenon or "un ruido misterioso de madrugada"
     guest_str = ", ".join(supporting_names) if supporting_names else ""
     facts = [
-        f"Son las 2:07 AM y {protagonist_name} está despierto en {loc_clean}.",
-        f"El suceso que inicia el susto es: {phen_clean}.",
-        "Las puertas exteriores están cerradas con seguro para no despertar a los padres.",
+        "Son las 2:07 AM; cada uno de los 3 amigos está a distancia en SU PROPIA CASA (nunca juntos en el mismo cuarto).",
+        f"{protagonist_name} está despierto en {loc_clean} cuando ocurre: {phen_clean}.",
+        "Las puertas exteriores están cerradas con seguro; si un amigo va a ayudar, chatea desde la calle o afuera.",
         (
-            f"{guest_str} NO está en el grupo al inicio; entra cuando lo añaden para ayudar y sale del grupo antes del cierre."
+            f"{guest_str} NO está en el grupo al inicio; entra cuando lo añaden, solo su familiar directo le dice papá/mamá (los otros lo llaman por su nombre/señor), y sale del grupo antes del cierre."
             if guest_str
-            else "Los tres amigos se comunican solo por el grupo para no hacer ruido."
+            else "Los tres amigos se comunican solo por WhatsApp a distancia para no despertar a sus padres."
         ),
         "Al final se descubre una explicación cotidiana, totalmente segura y graciosa.",
     ]
@@ -1420,6 +1505,7 @@ async def plan_chat_story(
     other_names = [c.name for c in seed_cast if c.name != c0_name]
     c1_name = other_names[0] if other_names else seed_cast[-1].name
     c2_name = other_names[1] if len(other_names) >= 2 else c1_name
+    family_distance_rules = _build_family_and_distance_rules(seed_cast, protagonist_name=c0_name)
     daily_keys = (
         '"rol_padres_es":"...", "estado_grupo_es":"...", "invitado_quien":"", "gancho_resumen_es":"...", '
         if (showrunner is not None and rotation is not None)
@@ -1442,7 +1528,7 @@ async def plan_chat_story(
         sys_blueprint = (
             f"Eres el showrunner de una serie viral de historias de WhatsApp en español latino (género: {intent.genre}, estilo terror suave + comedia seca).\n"
             f"Planifica la HOJA MAESTRA LÓGICA de un episodio completo de {num_scenes} escenas (~{round(intent.target_duration_s / 60.0)} min).\n"
-            f"{continuity_block}{showrunner_block}"
+            f"{continuity_block}{showrunner_block}{family_distance_rules}"
             f"ELENCO DEL EPISODIO (usa TODOS estos personajes con su personalidad exacta):\n{cast_lines}\n"
             "REGLAS DE LÓGICA INQUEBRANTABLE:\n"
             "1. Define 5 `hechos_fijos` físicos concretos, cotidianos e inmutables (dónde está cada personaje, puertas/llaves/luces, por qué están despiertos o solos) para que el episodio NUNCA se contradiga.\n"
@@ -1545,13 +1631,14 @@ async def plan_chat_story(
                 sys_scene = (
                     f"Eres guionista experto de historias virales de WhatsApp en español latino. ESCENA {sc_idx + 1} de {len(raw_scenes)} ({sc_block}).\n"
                     f"PERSONAJES EXACTOS (usa SOLO estos nombres exactos y respeta su personalidad):\n{cast_lines}\n"
+                    f"{family_distance_rules}"
                     f"HECHOS FIJOS INMUTABLES (NUNCA los contradigas):\n{facts_text}\n"
                     f"OBJETIVO DE ESTA ESCENA: {sc_obj}\n"
                     f"PISTA/DATO NUEVO: {sc_clue}\n"
                     f"HUMOR COTIDIANO CLAVE: {sc_joke}\n"
                     f"{guest_stage_hint}{next_hint}\n"
                     f"REGLAS DE FORMATO VIRAL ({msgs_per_scene} burbujas ultracortas):\n"
-                    "1. MICRO-RÁFAGAS REALES: Cada burbuja mide solo 2 a 8 palabras en español cotidiano natural. Haz ráfagas de 2 a 4 burbujas seguidas del MISMO personaje (frase corta -> detalle -> remate). PROHIBIDO inventar palabras raras, ciencia ficción ni metáforas sin sentido.\n"
+                    "1. MICRO-RÁFAGAS REALES: Cada burbuja mide solo 2 a 8 palabras en español latino neutro (tuteo: 'tú', 'dime', 'manda'; NO mezcles voseo 'vos/sos' ni siglas en inglés como 'OMG', 'OK', 'AM', 'WTF', ni letras repetidas como 'Daleeee', 'másss'). Haz ráfagas de 2 a 4 burbujas seguidas del MISMO personaje.\n"
                     "2. CONVERSACIÓN 100% EN PRIMERA PERSONA: PROHIBIDO narrar en 3ª persona ('Cami intenta...', 'Teo pierde la calma...'), PROHIBIDO acotaciones entre corchetes `[...]` o paréntesis `(...)`, PROHIBIDO repetir frases o chistes de escenas anteriores.\n"
                     "3. Humor realista y cotidiano (sueño, comida, miedo a despertar a los papás, escoba, linterna), casi SIN emojis y en minúsculas normales de chat.\n"
                     f"4. {photo_sc_hint}\n"
@@ -1632,6 +1719,7 @@ async def plan_chat_story(
                             break
 
             if two_stage_messages:
+                two_stage_messages = _fix_family_ownership_slips(two_stage_messages, characters_2s)
                 two_stage_messages = _deduplicate_episode_messages(two_stage_messages)
                 two_stage_messages = _split_long_bubbles_to_microbursts(two_stage_messages)
                 two_stage_messages = _enforce_guest_entrance_and_exit(
@@ -1646,10 +1734,10 @@ async def plan_chat_story(
         sys_act1 = (
             f"Eres un guionista experto de historias virales de WhatsApp en español latino (género: {intent.genre}, estilo terror suave + comedia seca).\n"
             f"ACTO 1 de {num_acts}. Inventa una historia 100% NUEVA y chistosa con {msgs_per_act} burbujas ultracortas de WhatsApp.\n"
-            f"{continuity_block}{showrunner_block}"
+            f"{continuity_block}{showrunner_block}{family_distance_rules}"
             f"PERSONAJES DEL GRUPO (TODOS deben participar con su personalidad):\n{cast_lines}\n"
             "REGLAS OBLIGATORIAS (CUMPLE TODAS):\n"
-            "1. MICRO-RÁFAGAS EN PRIMERA PERSONA: Cada `text_es` mide solo 2 a 10 palabras en español latino natural. Haz ráfagas de 2 a 3 burbujas seguidas del mismo hablante (ej. frase corta -> detalle -> remate) con casi CERO emojis y minúsculas normales de chat.\n"
+            "1. MICRO-RÁFAGAS EN PRIMERA PERSONA: Cada `text_es` mide solo 2 a 10 palabras en español latino neutro (tuteo: 'tú', 'dime', 'manda'; evita 'OMG', 'OK', 'AM', 'WTF' y letras alargadas como 'Daleeee'). Haz ráfagas de 2 a 3 burbujas seguidas del mismo hablante con casi CERO emojis.\n"
             "2. PROHIBIDO NARRAR EN TERCERA PERSONA: JAMÁS escribas descripciones como 'Cami intenta razonar', 'Teo pierde la calma', 'La voz de Cami tiembla' ni 'El sistema interrumpe'.\n"
             "3. DEDUCCIÓN LÓGICA + TERROR SUAVE CON SOLUCIÓN: Empieza directo con un problema concreto -> los amigos/familia hacen preguntas lógicas, bromas secas en el pico de tensión y uno ofrece ayudar -> NUNCA pasa nada grave y al final todo se soluciona con una explicación lógica y graciosa.\n"
             "4. MENSAJES LIMPIOS: Casi todo `kind:\"message\"`, máximo 1 `kind:\"voice_note\"` corto (cero corchetes `[...]` ni paréntesis `(...)`). NO inventes `system_event` salvo entrada/salida real ('X añadió a Y').\n"
@@ -2023,6 +2111,7 @@ async def audit_and_repair_chat_story(
             if m.kind != "system_event" and is_narrator_commentary_line(m.text_es, cast_names_clean):
                 continue
             cleaned.append(m.model_copy(update={"index": len(cleaned)}))
+        cleaned = _fix_family_ownership_slips(cleaned, plan.characters)
         cleaned = _deduplicate_episode_messages(cleaned)
         cleaned = _enforce_guest_entrance_and_exit(
             cleaned,

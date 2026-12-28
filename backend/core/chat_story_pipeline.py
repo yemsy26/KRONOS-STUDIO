@@ -779,7 +779,8 @@ async def run_chat_story_pipeline(
                         min_similarity=0.60,
                     )
                     if qc_res:
-                        failed_idxs = [i for i, r in qc_res.items() if not r.get("passed")][:8]
+                        max_retries = 18 if len(qc_res) >= 80 else 8
+                        failed_idxs = [i for i, r in qc_res.items() if not r.get("passed")][:max_retries]
                         retried_ok = 0
                         if failed_idxs and orch.tts_client.detect_capabilities().get("available"):
                             retry_dir = tts_dir / "qc_retry"

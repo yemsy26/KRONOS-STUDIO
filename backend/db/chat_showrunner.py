@@ -414,9 +414,9 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
                     "clean circular avatar composition, no text"
                 ),
                 voice_description=(
-                    "Warm clear natural 18-year-old Latin American Spanish teen girl voice, smooth natural mezzo "
-                    "conversational female register (never shrill, never squeaky high-pitched, steady clean studio resonance), "
-                    "witty friendly sarcastic cadence, crisp studio microphone."
+                    "Natural charismatic 19-year-old Latin American Spanish teen female student voice, "
+                    "warm relaxed witty conversational tone, clear organic human voice without shrillness, "
+                    "crisp quiet studio mic."
                 ),
             ),
             ShowrunnerCastMember(
