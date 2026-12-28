@@ -146,10 +146,14 @@ def open_path_in_file_manager(
 
     if sys.platform.startswith("win"):
         if select_file and target.is_file():
-            # Pass exact single string argument for Windows Explorer `/select,<path>`
-            subprocess.Popen(["explorer.exe", f"/select,{target}"])
+            # Pass raw Windows command string (`explorer.exe /select,"<path>"`) — passing a list causes
+            # Python's list2cmdline to quote BEFORE `/select,` whenever the path has spaces (e.g. `KRONOS STUDIO`),
+            # which makes Windows Explorer ignore `/select` and open Documents/Home instead!
+            win_target = os.path.normpath(str(target)).replace('"', "")
+            subprocess.Popen(f'explorer.exe /select,"{win_target}"')
         else:
-            subprocess.Popen(["explorer.exe", str(folder)])
+            win_folder = os.path.normpath(str(folder)).replace('"', "")
+            subprocess.Popen(f'explorer.exe "{win_folder}"')
     elif sys.platform == "darwin":
         args = ["open", "-R", str(target)] if (select_file and target.is_file()) else ["open", str(folder)]
         subprocess.Popen(args)

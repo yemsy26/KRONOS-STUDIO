@@ -168,3 +168,31 @@ def test_open_folder_delete_asset_and_legacy_reorganize_endpoints(
         assert gen_after["output_asset_id"] is None
         assert "thumbnail_asset_id" not in gen_after["params"]
         assert os.environ.get("KRONOS_DISABLE_OS_OPEN") == "1"
+
+
+def test_windows_explorer_select_handles_spaces_in_path(tmp_path: Path, monkeypatch) -> None:
+    """Ensure paths containing spaces (like 'KRONOS STUDIO') pass raw `explorer.exe /select,\"...\"`."""
+    from backend.core import output_organizer
+
+    data_dir = tmp_path / "KRONOS STUDIO" / "data"
+    vid = data_dir / "outputs" / "2026-12-27" / "historias_chat" / "1839_demo.mp4"
+    vid.parent.mkdir(parents=True, exist_ok=True)
+    vid.write_bytes(b"MP4")
+
+    monkeypatch.delenv("KRONOS_DISABLE_OS_OPEN", raising=False)
+    monkeypatch.setattr(output_organizer.sys, "platform", "win32")
+    captured: list[object] = []
+
+    def _fake_popen(cmd, *args, **kwargs):
+        captured.append(cmd)
+
+    monkeypatch.setattr(output_organizer.subprocess, "Popen", _fake_popen)
+    res = output_organizer.open_path_in_file_manager(data_dir=data_dir, target_path=vid, select_file=True)
+    assert res["opened"] is True
+    assert len(captured) == 1
+    cmd_str = captured[0]
+    assert isinstance(cmd_str, str)
+    assert cmd_str.startswith('explorer.exe /select,"')
+    assert "KRONOS STUDIO" in cmd_str
+    assert cmd_str.endswith('.mp4"')
+
