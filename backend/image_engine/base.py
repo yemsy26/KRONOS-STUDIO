@@ -5,12 +5,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
 from backend.db.database import utc_now_iso
-from backend.llm.base import PromptPlan
+
+if TYPE_CHECKING:
+    from backend.llm.base import PromptPlan
 
 
 class MediaEngineError(RuntimeError):

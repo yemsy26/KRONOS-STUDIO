@@ -1103,6 +1103,7 @@ async def run_chat_story_pipeline(
                 f"Renderizando chat estilo WhatsApp ({len(plan.messages)} mensajes · {plan.aspect_ratio} · 0 VRAM)...",
             )
             silent_mp4 = work_dir / "chat_story_silent.mp4"
+            hero_backdrop = next((p for p in photo_paths.values() if p is not None and p.exists()), None)
             render_info = await asyncio.to_thread(
                 render_chat_story_video,
                 messages=plan.messages,
@@ -1116,6 +1117,10 @@ async def run_chat_story_pipeline(
                 layout_mode=plan.layout_mode,
                 fps=30,
                 photo_paths=photo_paths,
+                story_title_es=plan.story_title_es,
+                genre=plan.genre,
+                part_number=plan.part_number,
+                backdrop_photo_path=hero_backdrop,
             )
             await end_stage(
                 st_render,
@@ -1225,19 +1230,27 @@ async def run_chat_story_pipeline(
                     ext=".png",
                     suffix="portada",
                 )
-                lead_char = plan.characters[0]
+                first_spoken_msg = next(
+                    (m for m in plan.messages if m.kind != "system_event" and m.speaker),
+                    plan.messages[0],
+                )
+                lead_char = next(
+                    (c for c in plan.characters if c.name.lower() == first_spoken_msg.speaker.lower()),
+                    plan.characters[0],
+                )
                 hero_photo = next((p for p in photo_paths.values() if p is not None and p.exists()), None)
                 await asyncio.to_thread(
                     render_chat_story_thumbnail,
                     output_path=cand_thumb,
                     title_es=plan.story_title_es,
-                    hook_quote_es=plan.hook_quote_es or plan.messages[0].text_es,
+                    hook_quote_es=first_spoken_msg.text_es or plan.hook_quote_es,
                     speaker=lead_char,
                     avatar_path=avatar_paths.get(lead_char.slug),
                     hero_photo_path=hero_photo,
                     genre=plan.genre,
                     part_number=plan.part_number,
                     aspect_ratio=plan.aspect_ratio,
+                    timestamp_label=first_spoken_msg.timestamp_label,
                 )
                 if cand_thumb.exists() and cand_thumb.stat().st_size > 512:
                     t_sha = hashlib.sha256(cand_thumb.read_bytes()).hexdigest()

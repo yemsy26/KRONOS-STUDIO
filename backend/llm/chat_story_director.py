@@ -741,6 +741,69 @@ def _deduplicate_episode_messages(messages: list[ChatMessageItem]) -> list[ChatM
     return out
 
 
+_FB_OPENING_SOFTENERS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bme\s+van\s+a\s+matar\b", re.IGNORECASE), "me van a castigar"),
+    (re.compile(r"\bme\s+va\s+a\s+matar\b", re.IGNORECASE), "me va a regañar"),
+    (re.compile(r"\bmatarme\b", re.IGNORECASE), "castigarme"),
+    (re.compile(r"\bmaldici[oó]n\b", re.IGNORECASE), "rayos"),
+    (re.compile(r"\bdiablos\b", re.IGNORECASE), "rayos"),
+    (re.compile(r"\bidiotas?\b", re.IGNORECASE), "exagerados"),
+    (re.compile(r"\best[uú]pid[oa]s?\b", re.IGNORECASE), "ridículos"),
+    (re.compile(r"\bimb[eé]cil(?:es)?\b", re.IGNORECASE), "despistados"),
+)
+
+_SLEEPY_GOODBYE_RE = re.compile(
+    r"\b(buenas\s+noches|a\s+dormir|a\s+descansar|descansen|que\s+duerman|"
+    r"nos\s+vemos\s+mañana|hasta\s+mañana|infusi[oó]n\s+de\s+manzanilla|dulces\s+sueños|me\s+voy\s+a\s+dormir)\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_word_title(text: str, max_chars: int = 58) -> str:
+    """Keep episode titles clean on word boundaries (never cut mid-word like '...DETRÁS DEL' or 'empañad')."""
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if len(clean) <= max_chars:
+        return clean
+    cut = clean[: max_chars + 1].rsplit(" ", 1)[0].rstrip(" ,.:;-–—")
+    # Also strip dangling Spanish prepositions/articles at the very end ("...DETRÁS DEL" -> "...DETRÁS")
+    cut = re.sub(r"\s+(?:de|del|la|el|en|por|con|un|una|que|para|a)$", "", cut, flags=re.IGNORECASE).strip()
+    return cut if len(cut) >= 10 else clean[:max_chars].rstrip()
+
+
+def _soften_opening_for_fb_safety(messages: list[ChatMessageItem], *, opening_window: int = 14) -> list[ChatMessageItem]:
+    """Keep the first ~30 seconds (Facebook advertiser-suitability scan window) free of harsh triggers."""
+    out: list[ChatMessageItem] = []
+    spoken_seen = 0
+    for msg in messages:
+        if msg.kind == "system_event" or spoken_seen >= opening_window:
+            out.append(msg)
+            continue
+        spoken_seen += 1
+        txt = msg.text_es
+        for pat, repl in _FB_OPENING_SOFTENERS:
+            txt = pat.sub(repl, txt)
+        if txt != msg.text_es:
+            out.append(msg.model_copy(update={"text_es": txt, "spoken_es": strip_emojis_for_tts(txt) or txt}))
+        else:
+            out.append(msg)
+    return out
+
+
+def _trim_trailing_goodbye_bloat(messages: list[ChatMessageItem]) -> list[ChatMessageItem]:
+    """Keep endings punchy for high Facebook retention: trim excessive 'buenas noches / descansen' drag (>3 tail lines)."""
+    if len(messages) < 16:
+        return messages
+    # Inspect the last 10 messages; if >= 4 sleepy goodbye filler lines pile up at the very end, keep max 2!
+    tail_start = max(0, len(messages) - 10)
+    tail = messages[tail_start:]
+    goodbye_idxs = [i for i, m in enumerate(tail) if m.kind != "system_event" and _SLEEPY_GOODBYE_RE.search(m.text_es)]
+    if len(goodbye_idxs) < 4:
+        return messages
+    drop_set = set(goodbye_idxs[2:])  # Keep the first 2 natural closing lines + any system_event exit!
+    trimmed = [*messages[:tail_start], *(m for i, m in enumerate(tail) if i not in drop_set)]
+    return [m.model_copy(update={"index": k}) for k, m in enumerate(trimmed)]
+
+
 def _build_family_and_distance_rules(
     characters: list[ChatCharacterSpec],
     protagonist_name: str = "",
@@ -1576,9 +1639,9 @@ async def plan_chat_story(
                 )
                 data1 = {
                     "story_title_es": (
-                        f"Ep {rotation.episodio_num}: {rotation.fenomeno[:38]}"
+                        _clean_word_title(f"Ep {rotation.episodio_num}: {rotation.fenomeno}", max_chars=54)
                         if rotation is not None
-                        else clean_prompt[:54]
+                        else _clean_word_title(clean_prompt, max_chars=54)
                     ),
                     "group_name_es": "Los de Siempre",
                     "invitado_quien": ", ".join(supporting_names)[:60],
@@ -1615,7 +1678,7 @@ async def plan_chat_story(
                     else:
                         guest_stage_hint = f"{first_sup} YA está dentro del grupo desde antes: NO vuelvas a decir 'añado a {first_sup}' ni lo vuelvas a agregar.\n"
                 next_hint = (
-                    f"Cierre OBLIGATORIO de esta última escena: revela la solución graciosa y segura ({solucion_final}) y cierra con remate divertido entre todos."
+                    f"Cierre OBLIGATORIO y ÁGIL de esta última escena: revela la solución graciosa y segura ({solucion_final}) y cierra en MÁXIMO 2–3 burbujas con un remate divertido (PROHIBIDO alargar con despedidas largas de 'buenas noches / a dormir / descansen')."
                     if is_last_sc
                     else f"Deja el puente perfecto para la siguiente escena ({str(raw_scenes[sc_idx + 1].get('objetivo') or '')[:110]})."
                 )
@@ -1623,7 +1686,11 @@ async def plan_chat_story(
                     "Últimas burbujas de la escena anterior (continúa EXACTAMENTE desde aquí con ideas 100% NUEVAS, PROHIBIDO repetir frases anteriores):\n"
                     + "\n".join(f"{m.speaker or 'SISTEMA'}: {m.text_es}" for m in two_stage_messages[-6:])
                     if two_stage_messages
-                    else f"Arranca directo en el mensaje 1 con {c0_name} soltando el gancho concreto de hoy."
+                    else (
+                        f"GANCHO EN 3 SEGUNDOS (CRÍTICO): Arranca en el mensaje 1 y 2 con {c0_name} soltando un hecho concreto e irresistible en ráfaga "
+                        "(PROHIBIDO empezar con saludos flojos como '¿Escucharon eso?', 'Hola chicos' o '¿Están despiertos?'). "
+                        "Evita palabras bruscas ('matar', 'maldición', 'idiotas') en los primeros mensajes."
+                    )
                 )
                 photo_sc_hint = (
                     "Opcional: puedes poner máximo 1 línea `[FOTO: <descripción en inglés de rincón vacío sin personas ni texto>] Nombre: texto` si suma a la pista."
@@ -1722,6 +1789,7 @@ async def plan_chat_story(
 
             if two_stage_messages:
                 two_stage_messages = _fix_family_ownership_slips(two_stage_messages, characters_2s)
+                two_stage_messages = _soften_opening_for_fb_safety(two_stage_messages)
                 two_stage_messages = _deduplicate_episode_messages(two_stage_messages)
                 two_stage_messages = _split_long_bubbles_to_microbursts(two_stage_messages)
                 two_stage_messages = _enforce_guest_entrance_and_exit(
@@ -1729,6 +1797,7 @@ async def plan_chat_story(
                     characters_2s,
                     protagonist_name=c0_name,
                 )
+                two_stage_messages = _trim_trailing_goodbye_bloat(two_stage_messages)
                 data1["messages"] = []  # Signal handled via `two_stage_messages`
 
     # ── Single-Stage Micro-Burst Path (for short < 2 min videos OR fallback if blueprint wasn't used) ──
@@ -1896,6 +1965,8 @@ async def plan_chat_story(
                     all_messages.extend(more)
             except Exception:  # noqa: BLE001 - keep acts already generated cleanly
                 break
+        if all_messages:
+            all_messages = _soften_opening_for_fb_safety(all_messages)
         if all_messages and len(all_messages) > 12:
             all_messages = _deduplicate_episode_messages(all_messages)
         if all_messages and len(characters) > 3:
@@ -1904,6 +1975,8 @@ async def plan_chat_story(
                 characters,
                 protagonist_name=c0_name,
             )
+        if all_messages:
+            all_messages = _trim_trailing_goodbye_bloat(all_messages)
 
     if not all_messages:
         return _fallback_chat_story(
@@ -1924,7 +1997,7 @@ async def plan_chat_story(
             else "light playful background rhythm, soft studio volume, no vocals"
         )
 
-    story_title = str(data1.get("story_title_es") or "Historia de Chat").strip()[:64]
+    story_title = _clean_word_title(str(data1.get("story_title_es") or "Historia de Chat"), max_chars=58)
     series_slug = (
         showrunner.slug
         if showrunner is not None

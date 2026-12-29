@@ -12,6 +12,7 @@ Renders authentic WhatsApp chat bubbles with:
 from __future__ import annotations
 
 import math
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Literal
@@ -547,6 +548,57 @@ def _draw_system_pill(
     )
 
 
+def _build_atmospheric_backdrop_frame(
+    *,
+    width: int,
+    height: int,
+    genre: str,
+    phase: float,
+    hero_bg_rgba: Image.Image | None = None,
+) -> Image.Image:
+    """Render a sleek dark atmospheric backdrop with gentle glow drift (0 VRAM, zero dead black void)."""
+    palettes = {
+        "horror": ((12, 10, 18), (68, 20, 34), (24, 38, 62)),
+        "suspense": ((9, 13, 24), (22, 54, 92), (42, 24, 68)),
+        "comedy": ((10, 20, 18), (22, 74, 58), (24, 48, 72)),
+        "drama": ((18, 10, 22), (72, 24, 56), (30, 24, 58)),
+        "mystery": ((12, 10, 26), (48, 28, 86), (20, 48, 72)),
+    }
+    base_rgb, glow1_rgb, glow2_rgb = palettes.get(genre, ((10, 14, 24), (26, 56, 88), (38, 26, 66)))
+
+    if hero_bg_rgba is not None:
+        # Subtle slow pan/zoom feel across the dimmed blurred room atmosphere
+        canvas = hero_bg_rgba.copy()
+    else:
+        # Render fast low-res gradient + drifting dual ambient glows and upscale smoothly (~2ms!)
+        gw, gh = 180, 320 if height > width else 100
+        low = Image.new("RGBA", (gw, gh), (*base_rgb, 255))
+        ld = ImageDraw.Draw(low)
+        # Gentle sinusoidal drift across episode timeline
+        cx1 = int(gw * (0.28 + 0.16 * math.sin(phase * math.tau)))
+        cy1 = int(gh * (0.22 + 0.08 * math.cos(phase * math.tau)))
+        r1 = int(gw * 0.72)
+        ld.ellipse((cx1 - r1, cy1 - r1, cx1 + r1, cy1 + r1), fill=(*glow1_rgb, 115))
+
+        cx2 = int(gw * (0.74 - 0.14 * math.cos(phase * math.tau * 0.8)))
+        cy2 = int(gh * (0.78 - 0.07 * math.sin(phase * math.tau * 0.8)))
+        r2 = int(gw * 0.68)
+        ld.ellipse((cx2 - r2, cy2 - r2, cx2 + r2, cy2 + r2), fill=(*glow2_rgb, 105))
+        low = low.filter(ImageFilter.GaussianBlur(radius=28))
+        canvas = low.resize((width, height), Image.Resampling.BILINEAR)
+
+    return canvas
+
+
+def _truncate_clean_words(text: str, max_chars: int = 58) -> str:
+    """Truncate text cleanly on a word boundary so titles NEVER cut mid-word."""
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if len(clean) <= max_chars:
+        return clean
+    cut = clean[: max_chars + 1].rsplit(" ", 1)[0].rstrip(" ,.:;-–—")
+    return cut if len(cut) >= max(8, max_chars // 2) else clean[:max_chars].rstrip()
+
+
 def render_chat_story_video(
     *,
     messages: list[ChatMessageItem],
@@ -560,6 +612,10 @@ def render_chat_story_video(
     layout_mode: Literal["viral_strip", "full_chat"] = "viral_strip",
     fps: int = 30,
     photo_paths: dict[int, Path | None] | None = None,
+    story_title_es: str = "",
+    genre: str = "suspense",
+    part_number: int = 1,
+    backdrop_photo_path: Path | None = None,
 ) -> dict[str, Any]:
     """Render a 1080p WhatsApp viral chat story MP4 (0 VRAM) synced to exact per-message durations."""
     if not messages:
@@ -604,14 +660,48 @@ def render_chat_story_video(
         if m.kind == "photo"
     }
 
-    # Pre-render reusable WhatsApp doodle tile
+    # Pre-render reusable WhatsApp doodle tile + optional dimmed blurred room atmosphere (0 VRAM)
     doodle_bg = _build_whatsapp_doodle_tile(strip_w, height)
+    hero_bg_rgba: Image.Image | None = None
+    if backdrop_photo_path is not None and backdrop_photo_path.exists():
+        try:
+            with Image.open(backdrop_photo_path) as im_bg:
+                bg_fit = ImageOps.fit(
+                    ImageOps.exif_transpose(im_bg).convert("RGB"),
+                    (width, height),
+                    method=Image.Resampling.LANCZOS,
+                )
+                bg_blur = bg_fit.filter(ImageFilter.GaussianBlur(radius=22)).convert("RGBA")
+                dim_ov = Image.new("RGBA", (width, height), (8, 11, 18, 212))
+                hero_bg_rgba = Image.alpha_composite(bg_blur, dim_ov)
+        except OSError:
+            hero_bg_rgba = None
+
+    badge_font = _load_font(_FONT_BOLD_CANDIDATES, int(23 * scale))
+    ep_title_font = _load_font(_FONT_BOLD_CANDIDATES, int(34 * scale))
+    status_font = _load_font(_FONT_REG_CANDIDATES, int(23 * scale))
+    clean_ep_title = _truncate_clean_words(story_title_es or group_name_es, max_chars=48)
+    total_msgs_f = float(max(1, len(messages)))
+
+    # Cache 12 smooth atmospheric backdrop frames across the episode (ultra-fast even for 10-min videos!)
+    n_bg_keyframes = 12
+    cached_backdrops: list[Image.Image] = [
+        _build_atmospheric_backdrop_frame(
+            width=width,
+            height=height,
+            genre=genre,
+            phase=kf / float(n_bg_keyframes),
+            hero_bg_rgba=hero_bg_rgba,
+        )
+        for kf in range(n_bg_keyframes)
+    ]
+
     frames_dir = work_dir / "chat_frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
 
     # Track visible bubble stack per beat:
-    # - In `viral_strip` mode (exact @whatsupmike.ig look): stack up to 3 consecutive messages from
-    #   the same speaker; when speaker changes or a system_event fires, start a fresh crisp strip!
+    # - In `viral_strip` mode: stack up to 4 consecutive micro-bursts from the same speaker;
+    #   when speaker changes or a system_event fires, start a fresh crisp strip over the living backdrop!
     # - In `full_chat` mode: show a rolling window of the latest 5–6 messages inside a full phone UI.
     visible_window: list[ChatMessageItem] = []
     concat_entries: list[tuple[Path, float]] = []
@@ -623,8 +713,11 @@ def render_chat_story_video(
         window: list[ChatMessageItem],
         *,
         anim_progress: float,
+        msg_idx: int = 0,
+        next_speaker_name: str = "",
     ) -> Image.Image:
-        frame = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+        bg_kf_idx = int((msg_idx / total_msgs_f) * n_bg_keyframes) % n_bg_keyframes
+        frame = cached_backdrops[bg_kf_idx].copy() if layout_mode == "viral_strip" else Image.new("RGBA", (width, height), (0, 0, 0, 255))
         if layout_mode == "full_chat":
             strip_img = doodle_bg.copy().convert("RGBA")
             # WhatsApp classic teal header bar
@@ -770,7 +863,76 @@ def render_chat_story_video(
             cur_y += heights[j] + gap_y
 
         band_y0 = (height - band_h) // 2
+        # Soft accent borders + crisp glassmorphic HUD composited via transparent RGBA layer
+        hud_ov = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        fd = ImageDraw.Draw(hud_ov)
+        accent_map = {
+            "horror": (224, 72, 86),
+            "suspense": (64, 178, 240),
+            "comedy": (56, 206, 152),
+            "drama": (236, 118, 178),
+            "mystery": (162, 134, 246),
+        }
+        acc_rgb = accent_map.get(genre, (64, 178, 240))
+        fd.rectangle((strip_x0, max(0, band_y0 - 4), strip_x0 + strip_w, band_y0), fill=(*acc_rgb, 185))
+        fd.rectangle((strip_x0, band_y0 + band_h, strip_x0 + strip_w, min(height, band_y0 + band_h + 4)), fill=(*acc_rgb, 135))
         frame.alpha_composite(band, (strip_x0, band_y0))
+
+        # Top clean original series header (positioned cleanly in FB/Reels safe area above the chat strip!)
+        if is_portrait and band_y0 > 240:
+            ep_badge = f"EPISODIO {part_number} · FICCIÓN EN CHAT" if part_number >= 1 else "HISTORIA DE FICCIÓN"
+            bb_k = fd.textbbox((0, 0), ep_badge, font=badge_font)
+            kw, kh = bb_k[2] - bb_k[0], bb_k[3] - bb_k[1]
+            kx0 = (width - (kw + 48)) // 2
+            ky0 = max(148, min(band_y0 - 185, 255))
+            fd.rounded_rectangle(
+                (kx0, ky0, kx0 + kw + 48, ky0 + kh + 22),
+                radius=20,
+                fill=(12, 16, 26, 175),
+                outline=(*acc_rgb, 220),
+                width=2,
+            )
+            fd.text((kx0 + 24 - bb_k[0], ky0 + 11 - bb_k[1]), ep_badge, font=badge_font, fill=(246, 249, 255, 255))
+
+            title_y = ky0 + kh + 38
+            bb_t = fd.textbbox((0, 0), clean_ep_title, font=ep_title_font)
+            tw = bb_t[2] - bb_t[0]
+            tx = (width - tw) // 2
+            fd.text((tx + 2, title_y + 2), clean_ep_title, font=ep_title_font, fill=(0, 0, 0, 180))
+            fd.text((tx, title_y), clean_ep_title, font=ep_title_font, fill=(248, 250, 255, 250))
+
+            # Sleek thin story-progress bar under title
+            bar_w = int(width * 0.52)
+            bar_x0 = (width - bar_w) // 2
+            bar_y0 = title_y + (bb_t[3] - bb_t[1]) + 24
+            prog_frac = min(1.0, max(0.03, (msg_idx + 1) / total_msgs_f))
+            fd.rounded_rectangle((bar_x0, bar_y0, bar_x0 + bar_w, bar_y0 + 7), radius=4, fill=(255, 255, 255, 48))
+            fd.rounded_rectangle((bar_x0, bar_y0, bar_x0 + max(14, int(bar_w * prog_frac)), bar_y0 + 7), radius=4, fill=(*acc_rgb, 240))
+
+        # Bottom live typing/group status pill (safely above Facebook Reels caption zone!)
+        bot_space = height - (band_y0 + band_h)
+        if is_portrait and bot_space > 200:
+            dots = "." * ((msg_idx % 3) + 1)
+            status_txt = (
+                f"{next_speaker_name} está escribiendo{dots}"
+                if next_speaker_name
+                else f"{group_name_es} · Historia original de ficción"
+            )
+            bb_s = fd.textbbox((0, 0), status_txt, font=status_font)
+            sw, sh = bb_s[2] - bb_s[0], bb_s[3] - bb_s[1]
+            sx0 = (width - (sw + 48)) // 2
+            sy0 = min(height - 320, band_y0 + band_h + 42)
+            fd.rounded_rectangle(
+                (sx0, sy0, sx0 + sw + 48, sy0 + sh + 22),
+                radius=20,
+                fill=(12, 16, 26, 168),
+                outline=(255, 255, 255, 64),
+                width=1,
+            )
+            fd.text((sx0 + 24 - bb_s[0], sy0 + 11 - bb_s[1]), status_txt, font=status_font, fill=(228, 236, 246, 245))
+
+        frame.alpha_composite(hud_ov)
+
         return frame.convert("RGB")
 
     for idx, msg in enumerate(messages):
@@ -789,18 +951,22 @@ def render_chat_story_video(
         else:
             visible_window = [*visible_window, msg][-6:]
 
+        next_spk = ""
+        if idx + 1 < len(messages) and messages[idx + 1].kind != "system_event":
+            next_spk = messages[idx + 1].speaker
+
         # Smooth 5-frame pop-in animation (~0.17s) + crisp hold frame for exact spoken duration
         anim_total_s = 0.0
         for step_i in range(pop_steps):
             prog = (step_i + 1) / float(pop_steps + 1)
-            pop_img = _compose_frame(visible_window, anim_progress=prog)
+            pop_img = _compose_frame(visible_window, anim_progress=prog, msg_idx=idx, next_speaker_name=next_spk)
             pop_path = frames_dir / f"m{idx:04d}_p{step_i}.png"
             pop_img.save(pop_path, compress_level=1)
             concat_entries.append((pop_path, pop_frame_s))
             anim_total_s += pop_frame_s
 
         hold_s = max(0.20, dur_s - anim_total_s)
-        hold_img = _compose_frame(visible_window, anim_progress=1.0)
+        hold_img = _compose_frame(visible_window, anim_progress=1.0, msg_idx=idx, next_speaker_name=next_spk)
         hold_path = frames_dir / f"m{idx:04d}_hold.png"
         hold_img.save(hold_path, compress_level=1)
         concat_entries.append((hold_path, hold_s))
@@ -871,8 +1037,9 @@ def render_chat_story_thumbnail(
     genre: str = "suspense",
     part_number: int = 1,
     aspect_ratio: Literal["9:16", "16:9"] = "9:16",
+    timestamp_label: str = "02:07",
 ) -> Path:
-    """Render a high-CTR 0-VRAM YouTube/TikTok PNG cover for a WhatsApp Chat Story."""
+    """Render a high-CTR, Facebook-brand-safe 0-VRAM PNG cover for a Chat Story."""
     is_portrait = aspect_ratio == "9:16"
     w, h = (1080, 1920) if is_portrait else (1280, 720)
 
@@ -894,38 +1061,50 @@ def render_chat_story_thumbnail(
                 dark_ov = Image.new("RGBA", (w, h), (*bg_dark, 178))
                 canvas = Image.alpha_composite(bg.convert("RGBA"), dark_ov)
         except OSError:
-            canvas = Image.new("RGBA", (w, h), (*bg_dark, 255))
+            canvas = _build_atmospheric_backdrop_frame(width=w, height=h, genre=genre, phase=0.15)
     else:
-        canvas = Image.new("RGBA", (w, h), (*bg_dark, 255))
+        canvas = _build_atmospheric_backdrop_frame(width=w, height=h, genre=genre, phase=0.15)
 
-    d = ImageDraw.Draw(canvas)
-    # Top accent bar + kicker badge
+    cover_ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(cover_ov)
+    # Original fiction brand-safe kicker badge (NEVER uses trademarked "WhatsApp" brand name!)
     kicker_map = {
-        "horror": "TERROR EN WHATSAPP",
-        "suspense": "SUSPENSO EN WHATSAPP",
-        "comedy": "COMEDIA EN WHATSAPP",
-        "drama": "DRAMA EN WHATSAPP",
-        "mystery": "MISTERIO EN WHATSAPP",
+        "horror": "TERROR SUAVE · FICCIÓN",
+        "suspense": "MISTERIO EN CHAT · FICCIÓN",
+        "comedy": "COMEDIA EN CHAT · FICCIÓN",
+        "drama": "HISTORIA EN CHAT · FICCIÓN",
+        "mystery": "MISTERIO NOCTURNO · FICCIÓN",
     }
     kicker = (
-        f"PARTE {part_number} · {kicker_map.get(genre, 'HISTORIA EN CHAT')}"
+        f"EPISODIO {part_number} · {kicker_map.get(genre, 'HISTORIA EN CHAT')}"
         if part_number >= 2
-        else kicker_map.get(genre, "HISTORIA EN WHATSAPP")
+        else kicker_map.get(genre, "HISTORIA EN CHAT · FICCIÓN")
     )
-    k_font = _load_font(_FONT_BOLD_CANDIDATES, 32 if is_portrait else 28)
+    k_font = _load_font(_FONT_BOLD_CANDIDATES, 31 if is_portrait else 27)
     k_bb = d.textbbox((0, 0), kicker, font=k_font)
     kw, kh = k_bb[2] - k_bb[0], k_bb[3] - k_bb[1]
     pad_kx, pad_ky = 32, 14
     kx0 = (w - (kw + pad_kx * 2)) // 2
-    ky0 = int(h * (0.14 if is_portrait else 0.09))
+    ky0 = int(h * (0.14 if is_portrait else 0.08))
     d.rounded_rectangle((kx0, ky0, kx0 + kw + pad_kx * 2, ky0 + kh + pad_ky * 2), radius=24, fill=(*accent_rgb, 245))
     d.text((kx0 + pad_kx - k_bb[0], ky0 + pad_ky - k_bb[1]), kicker, font=k_font, fill=(10, 14, 20, 255))
 
-    # Big bold title
-    t_font = _load_font(_FONT_BOLD_CANDIDATES, 76 if is_portrait else 64)
-    title_lines = _wrap_mixed_text(d, title_es.upper(), max_width=int(w * 0.86), text_font=t_font, emoji_font=None)[:2]
-    ty = ky0 + kh + pad_ky * 2 + (46 if is_portrait else 28)
-    t_line_h = int((76 if is_portrait else 64) * 1.18)
+    # Big bold title with adaptive sizing (up to 3 full lines -> NEVER cuts off words!)
+    clean_title_up = _truncate_clean_words(title_es, max_chars=72).upper()
+    chosen_sz = 72 if is_portrait else 60
+    t_font = _load_font(_FONT_BOLD_CANDIDATES, chosen_sz)
+    title_lines = _wrap_mixed_text(d, clean_title_up, max_width=int(w * 0.86), text_font=t_font, emoji_font=None)
+    if len(title_lines) > 3:
+        chosen_sz = 56 if is_portrait else 48
+        t_font = _load_font(_FONT_BOLD_CANDIDATES, chosen_sz)
+        title_lines = _wrap_mixed_text(d, clean_title_up, max_width=int(w * 0.88), text_font=t_font, emoji_font=None)[:3]
+    elif len(title_lines) == 3:
+        chosen_sz = 62 if is_portrait else 52
+        t_font = _load_font(_FONT_BOLD_CANDIDATES, chosen_sz)
+        title_lines = _wrap_mixed_text(d, clean_title_up, max_width=int(w * 0.88), text_font=t_font, emoji_font=None)[:3]
+
+    ty = ky0 + kh + pad_ky * 2 + (42 if is_portrait else 24)
+    t_line_h = int(chosen_sz * 1.18)
     for tl in title_lines:
         bb = d.textbbox((0, 0), tl, font=t_font)
         tw = bb[2] - bb[0]
@@ -933,14 +1112,21 @@ def render_chat_story_thumbnail(
         d.text((tx + 4, ty + 4), tl, font=t_font, fill=(0, 0, 0, 190))
         d.text((tx, ty), tl, font=t_font, fill=(255, 255, 255, 255))
         ty += t_line_h
+    canvas.alpha_composite(cover_ov)
 
-    # Foreground viral WhatsApp teaser bubble
+    # Foreground viral teaser chat bubble using the EXACT opening speaker & real clock timestamp
     strip_w = int(w * (0.94 if is_portrait else 0.82))
     strip_h = 330 if is_portrait else 255
     band = _build_whatsapp_doodle_tile(strip_w, strip_h).convert("RGBA")
     av_sz = 108 if is_portrait else 92
     av_img = _make_circular_avatar(avatar_path, name=speaker.name, color_hex=speaker.name_color_hex, size=av_sz)
-    teaser_msg = ChatMessageItem(index=0, kind="message", speaker=speaker.name, text_es=hook_quote_es, timestamp_label="20:00")
+    teaser_msg = ChatMessageItem(
+        index=0,
+        kind="message",
+        speaker=speaker.name,
+        text_es=hook_quote_es,
+        timestamp_label=timestamp_label or "02:07",
+    )
     nf = _load_font(_FONT_BOLD_CANDIDATES, 30 if is_portrait else 26)
     tf = _load_font(_FONT_REG_CANDIDATES, 42 if is_portrait else 36)
     ef = _load_font(_FONT_EMOJI_CANDIDATES, 40 if is_portrait else 34)
