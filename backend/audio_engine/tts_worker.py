@@ -226,24 +226,41 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
                 ref_wav, ref_txt = ref
                 try:
                     repair = bool(job.get("repair"))
+                    repair_attempt = int(job.get("repair_attempt") or (1 if repair else 0))
                     fast_batch = bool(job.get("fast_batch_mode"))
                     ref_dur = float(sf.info(str(ref_wav)).duration)
                     duration = spanish_duration(text, ref_dur, repair)
-                    if fast_batch and duration is None:
-                        # Guard ONLY ultra-short 1–4 word Spanish chat bursts (so 5–7 word lines don't get slow-mo stretched!)
+                    if fast_batch or repair:
+                        # Prevent F5-TTS flow-matching alignment collapse ("scrambled mixed-voices burst")
+                        # whenever a fast reference WAV or inner punctuation (`,` / `.` / `?`) would compress
+                        # the generated mel frames below natural Spanish speaking + pause duration!
                         toks = [w for w in text.split() if any(ch.isalpha() for ch in w)]
                         letters = sum(sum(1 for ch in w if ch.isalpha()) for w in toks)
-                        if len(toks) <= 4 or ref_dur < 4.0:
-                            duration = round(ref_dur + max(0.95, len(toks) / 3.05, letters / 15.2), 3)
+                        inner_commas = text[:-1].count(",")
+                        inner_breaks = text[:-1].count(".") + text[:-1].count("?")
+                        pause_pad = inner_commas * 0.18 + inner_breaks * 0.28 + (0.22 if repair else 0.0)
+                        rate_tok = 2.55 if repair else 2.85
+                        rate_chr = 13.0 if repair else 14.2
+                        min_gen_s = max(0.95, len(toks) / rate_tok + pause_pad, letters / rate_chr + pause_pad)
+                        eff_speed = 0.90 if repair else 0.95
+                        ref_bytes = max(1, len(ref_txt.encode("utf-8")))
+                        gen_bytes = max(1, len(text.encode("utf-8")))
+                        est_default_s = (gen_bytes / float(ref_bytes)) * ref_dur / eff_speed
+                        if repair or est_default_s < min_gen_s or len(toks) <= 4 or ref_dur < 4.0:
+                            floor_dur = round(ref_dur + min_gen_s, 3)
+                            duration = max(duration or 0.0, floor_dur)
+                    seed_tag = f"{sid}_{item.get('repair_seed', item['index'])}" + (
+                        f"_repair{repair_attempt}" if repair_attempt > 0 else ""
+                    )
                     wav, sr, _spec = f5_model.infer(
                         ref_file=str(ref_wav),
                         ref_text=ref_txt,
                         gen_text=text,
                         file_wave=str(out_wav),
-                        nfe_step=36 if fast_batch else 32,
-                        cfg_strength=1.90 if fast_batch else 2.0,
-                        speed=0.95 if fast_batch else 1.0,
-                        seed=_speaker_seed(f"{sid}_{item.get('repair_seed', item['index'])}" + ("_repair" if repair else "")),
+                        nfe_step=40 if repair else (36 if fast_batch else 32),
+                        cfg_strength=2.10 if repair else (1.90 if fast_batch else 2.0),
+                        speed=0.90 if repair else (0.95 if fast_batch else 1.0),
+                        seed=_speaker_seed(seed_tag),
                         fix_duration=duration,
                     )
                     wav = _trim_edge_silence(wav, int(sr))

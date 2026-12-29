@@ -48,6 +48,11 @@ def test_spanish_f5_phonetic_hygiene_fixes_am_laughs_stretched_letters_and_quest
     s7 = sanitize_spanish_dialogue_for_f5("Cállate Luqui no es gracioso")
     assert s7.startswith("Cállate, Luqui")
 
+    # Pure `!!!!` must become `.`, NEVER a `?` question!
+    s8 = sanitize_spanish_dialogue_for_f5("No es un fantasma!!!! Es algo real")
+    assert "¿" not in s8 and "?" not in s8
+    assert "No es un fantasma. Es algo real" in s8
+
 
 def test_family_ownership_and_spatial_distance_rules_and_cleanup() -> None:
     chars = [

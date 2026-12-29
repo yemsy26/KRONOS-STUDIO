@@ -776,19 +776,26 @@ async def run_chat_story_pipeline(
                         items=qc_items,
                         runtime_python=orch.settings.comfyui_python,
                         language="es",
-                        min_similarity=0.60,
+                        min_similarity=0.72,
                     )
                     if qc_res:
-                        max_retries = 18 if len(qc_res) >= 80 else 8
-                        failed_idxs = [i for i, r in qc_res.items() if not r.get("passed")][:max_retries]
+                        max_retries = 36 if len(qc_res) >= 80 else 12
+                        # Prioritize WORST-similarity / garbled lines first (not index order!) across up to 2 repair seeds!
                         retried_ok = 0
-                        if failed_idxs and orch.tts_client.detect_capabilities().get("available"):
-                            retry_dir = tts_dir / "qc_retry"
+                        for repair_pass in (1, 2):
+                            cap = max_retries if repair_pass == 1 else min(10, max_retries)
+                            failed_sorted = sorted(
+                                [i for i, r in qc_res.items() if not r.get("passed")],
+                                key=lambda idx_f: float(qc_res.get(idx_f, {}).get("similarity", 0.0)),
+                            )[:cap]
+                            if not failed_sorted or not orch.tts_client.detect_capabilities().get("available"):
+                                break
+                            retry_dir = tts_dir / f"qc_retry_p{repair_pass}"
                             retry_dir.mkdir(parents=True, exist_ok=True)
                             retry_lines: list[DialogueLine] = []
-                            for rk, orig_i in enumerate(failed_idxs):
+                            for rk, orig_i in enumerate(failed_sorted):
                                 prev_ln = synth_by_msg_idx[orig_i]
-                                # Simplify inner periods into soft commas so F5-TTS never swallows syllables
+                                # Simplify inner periods into soft commas so F5-TTS never collapses mid-line
                                 calm_retry = prev_ln.text.replace(". ", ", ").strip()
                                 retry_lines.append(
                                     DialogueLine(
@@ -810,6 +817,7 @@ async def run_chat_story_pipeline(
                                         output_dir=retry_dir,
                                         voice_references=voice_refs,
                                         fast_batch_mode=True,
+                                        repair_attempt=repair_pass,
                                     )
                                 except TypeError:
                                     retry_out = await orch.tts_client.synthesize_script(
@@ -823,28 +831,29 @@ async def run_chat_story_pipeline(
                                         voice_references=voice_refs,
                                     )
                                 retry_qc_items = [
-                                    (failed_idxs[r_ln.index], r_ln.wav_path, r_ln.text)
+                                    (failed_sorted[r_ln.index], r_ln.wav_path, r_ln.text)
                                     for r_ln in retry_out
-                                    if 0 <= r_ln.index < len(failed_idxs) and r_ln.wav_path.exists()
+                                    if 0 <= r_ln.index < len(failed_sorted) and r_ln.wav_path.exists()
                                 ]
                                 retry_qc = await verify_tts_lines_intelligibility_offline(
                                     items=retry_qc_items,
                                     runtime_python=orch.settings.comfyui_python,
                                     language="es",
-                                    min_similarity=0.60,
+                                    min_similarity=0.72,
                                 )
                                 for r_ln in retry_out:
-                                    if 0 <= r_ln.index < len(failed_idxs):
-                                        orig_i = failed_idxs[r_ln.index]
+                                    if 0 <= r_ln.index < len(failed_sorted):
+                                        orig_i = failed_sorted[r_ln.index]
                                         old_sim = float(qc_res.get(orig_i, {}).get("similarity", 0.0))
                                         new_sim = float(retry_qc.get(orig_i, {}).get("similarity", old_sim + 0.05))
-                                        if new_sim >= old_sim and r_ln.wav_path.exists() and r_ln.duration_s > 0.25:
+                                        if new_sim > old_sim and r_ln.wav_path.exists() and r_ln.duration_s > 0.25:
                                             synth_by_msg_idx[orig_i] = r_ln
                                             if orig_i in retry_qc:
                                                 qc_res[orig_i] = retry_qc[orig_i]
                                             retried_ok += 1
                             except RuntimeError as exc:
-                                logger.debug("Audio QC retry skipped safely: %s", exc)
+                                logger.debug("Audio QC retry pass %d skipped safely: %s", repair_pass, exc)
+                                break
 
                         sims = [float(r.get("similarity", 1.0)) for r in qc_res.values()]
                         audio_qc_report = {

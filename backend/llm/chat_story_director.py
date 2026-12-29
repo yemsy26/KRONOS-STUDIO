@@ -1612,6 +1612,8 @@ async def plan_chat_story(
                         guest_stage_hint = f"En esta escena 1, {first_sup} aún NO está en el grupo o entra recién cuando {first_adder} explica por qué lo agrega usando literalmente: `[SISTEMA] {first_adder} añadió a {first_sup}`.\n"
                     elif is_last_sc:
                         guest_stage_hint = f"Antes del último chiste, {first_sup} se despide y sale del grupo usando literalmente: `[SISTEMA] {first_sup} salió del grupo`.\n"
+                    else:
+                        guest_stage_hint = f"{first_sup} YA está dentro del grupo desde antes: NO vuelvas a decir 'añado a {first_sup}' ni lo vuelvas a agregar.\n"
                 next_hint = (
                     f"Cierre OBLIGATORIO de esta última escena: revela la solución graciosa y segura ({solucion_final}) y cierra con remate divertido entre todos."
                     if is_last_sc

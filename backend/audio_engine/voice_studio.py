@@ -90,8 +90,9 @@ def sanitize_spanish_dialogue_for_f5(text: str) -> str:
         out = pat.sub(repl, out)
     out = out.replace("…", ", ")
     out = re.sub(r"\.{2,}", ", ", out)
-    out = re.sub(r"[?!]{2,}", "?", out)
+    # Collapse pure `!!!` to `.` BEFORE collapsing mixed `?!` / `!?` to `?` so `!!!!` never turns into `?`!
     out = re.sub(r"!{2,}", ".", out)
+    out = re.sub(r"[?!]{2,}", "?", out)
     out = re.sub(r"\?{2,}", "?", out)
     # Replace exclamation marks with calm periods so F5-TTS keeps smooth studio headroom
     out = out.replace("¡", "").replace("!", ".")
