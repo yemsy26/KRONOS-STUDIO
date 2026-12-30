@@ -578,7 +578,7 @@ async def run_hybrid_series_pipeline(
                             script=audio_script,
                             output_dir=tts_dir,
                             voice_references=voice_refs,
-                            fast_batch_mode=False,
+                            fast_batch_mode=True,
                             prefer_qwen_clone=True,
                         )
                     except TypeError:
@@ -588,7 +588,7 @@ async def run_hybrid_series_pipeline(
                             voice_references=voice_refs,
                         )
                 except RuntimeError:
-                    # 3-tier resilient per-beat synthesis fallback: NEVER leave a beat silent!
+                    # 3-tier resilient per-beat synthesis fallback: NEVER leave a beat silent or swap speaker voice!
                     synthesized = []
                     for idx_b, line_spec in enumerate(tts_lines_spec):
                         single_dir = tts_dir / f"beat_{idx_b:02d}"
@@ -599,8 +599,8 @@ async def run_hybrid_series_pipeline(
                             (clean_txt, voice_refs),
                             (simple_txt, voice_refs),
                         ]
-                        if voice_refs:
-                            # Final safety net: Qwen3-TTS VoiceDesign with same voice_description
+                        if voice_refs and active_named_voice is None:
+                            # Only drop refs for ad-hoc unnamed narrators; NEVER swap a named character's voice!
                             attempts.append((simple_txt, {}))
                         for attempt_idx, (cand_txt, cand_refs) in enumerate(attempts):
                             att_dir = single_dir / f"try_{attempt_idx}"
@@ -619,11 +619,20 @@ async def run_hybrid_series_pipeline(
                                 music_prompt=plan.music_prompt_en,
                             )
                             try:
-                                one = await orch.tts_client.synthesize_script(
-                                    script=single_script,
-                                    output_dir=att_dir,
-                                    voice_references=cand_refs,
-                                )
+                                try:
+                                    one = await orch.tts_client.synthesize_script(
+                                        script=single_script,
+                                        output_dir=att_dir,
+                                        voice_references=cand_refs,
+                                        fast_batch_mode=True,
+                                        prefer_qwen_clone=True,
+                                    )
+                                except TypeError:
+                                    one = await orch.tts_client.synthesize_script(
+                                        script=single_script,
+                                        output_dir=att_dir,
+                                        voice_references=cand_refs,
+                                    )
                                 if one:
                                     synthesized.append(one[0].model_copy(update={"index": idx_b}))
                                     if not voice_refs and one[0].engine == "qwen3_tts_voicedesign":
@@ -715,7 +724,7 @@ async def run_hybrid_series_pipeline(
                                         ),
                                         output_dir=retry_dir,
                                         voice_references=voice_refs,
-                                        fast_batch_mode=False,
+                                        fast_batch_mode=True,
                                         repair_attempt=repair_pass,
                                         prefer_qwen_clone=True,
                                     )

@@ -1109,7 +1109,7 @@ async def plan_series_episode(
         b.index = idx_i
 
     if wants_presenter and beats_out:
-        if beats_out[0].kind != "hero_video":
+        if beats_out[0].kind != "hero_video" or not intent.include_hero_hook:
             beats_out[0].kind = "presenter_full"
             beats_out[0].show_pip_presenter = False
         if len(beats_out) >= 3:
