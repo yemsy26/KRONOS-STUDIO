@@ -2091,7 +2091,14 @@ def resolve_autonomous_route(
     source_scene_prompt: str | None = None,
     known_entity_names: tuple[str, ...] = (),
     creative_format: Literal[
-        "auto", "image", "social_photo", "cine_video", "series_tutorial", "chat_story", "viral_challenge"
+        "auto",
+        "image",
+        "social_photo",
+        "avatar_studio",
+        "cine_video",
+        "series_tutorial",
+        "chat_story",
+        "viral_challenge",
     ] = "auto",
 ) -> AutonomousRouteDecision:
     """Autonomously pick modality, LLM/VLM brain, and render engine with zero conflicts."""
@@ -2182,7 +2189,7 @@ def resolve_autonomous_route(
     )
     if input_is_video:
         modality: Literal["image", "video"] = "video"
-    elif has_mask or creative_format in ("image", "social_photo") or wants_social_photo:
+    elif has_mask or creative_format in ("image", "social_photo", "avatar_studio") or wants_social_photo:
         modality = "image"
     elif (explicit_video_requested and video_ready) or wants_video_by_text:
         modality = "video"

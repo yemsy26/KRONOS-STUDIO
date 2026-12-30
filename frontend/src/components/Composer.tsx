@@ -17,11 +17,16 @@ import {
   Sparkles,
   Trophy,
   Upload,
+  UserRound,
   X,
 } from "lucide-react";
 import { useRef, useState } from "react";
 import type {
   AssetRecord,
+  AvatarAspectRatio,
+  AvatarContentLevel,
+  AvatarStudioParams,
+  AvatarStudioPresetsPayload,
   BrainProvider,
   CreativeFormatId,
   DetailerCapabilities,
@@ -33,6 +38,7 @@ import type {
   LLMModelInfo,
   ModalityId,
   QualityPresetId,
+  SeriesEntityRecord,
   VideoAspectKind,
   VideoEngineId,
   VideoEngineOption,
@@ -85,6 +91,7 @@ const CREATIVE_FORMAT_OPTIONS: Array<{ id: CreativeFormatId; label: string }> = 
   { id: "auto", label: "Auto (elige solo)" },
   { id: "image", label: "Imagen / Edición" },
   { id: "social_photo", label: "Foto Móvil (Avatar Redes · Identidad Fija)" },
+  { id: "avatar_studio", label: "Estudio de Avatar (Sin Fondo · Poses · Ropa)" },
   { id: "cine_video", label: "Cine IA (Wan 2.2)" },
   { id: "series_tutorial", label: "Tutorial / Serie (Presentador 3D)" },
   { id: "chat_story", label: "Historia Chat (WhatsApp · Multi-voz)" },
@@ -98,6 +105,11 @@ interface ComposerProps {
   modality: ModalityId;
   autoMode: boolean;
   creativeFormat: CreativeFormatId;
+  avatarStudioConfig?: AvatarStudioParams;
+  avatarStudioEntities?: SeriesEntityRecord[];
+  avatarStudioPresets?: AvatarStudioPresetsPayload | null;
+  onAvatarStudioConfigChange?: (next: AvatarStudioParams) => void;
+  onRefreshAvatarStudioEntities?: () => void;
   profileId: string;
   imageEngine: ImageEngineId;
   videoEngine: VideoEngineId;
@@ -143,6 +155,11 @@ export function Composer({
   modality,
   autoMode,
   creativeFormat,
+  avatarStudioConfig,
+  avatarStudioEntities = [],
+  avatarStudioPresets = null,
+  onAvatarStudioConfigChange,
+  onRefreshAvatarStudioEntities,
   profileId,
   imageEngine,
   videoEngine,
@@ -198,8 +215,26 @@ export function Composer({
   const isVideoContinuation = isVideo && attachedAsset?.asset_type === "video";
   const activeVideoPreset = videoPresets.find((p) => p.id === qualityPreset);
   const activeVideoFps = activeVideoPreset?.fps ?? (videoEngine === "wan22_a14b_cine" ? 16 : 24);
+  const isAvatarStudio = autoMode && creativeFormat === "avatar_studio" && !isVideo;
+  const avCfg: AvatarStudioParams = avatarStudioConfig ?? {
+    avatar_slug: "",
+    avatar_name: "",
+    content_level: "leve",
+    scene_es: "",
+    pose_es: "",
+    outfit_es: "",
+    aspect_ratio: "4:5",
+    create_new_reference: false,
+  };
+  const selectedAvatarEntity = avatarStudioEntities.find((e) => e.slug === avCfg.avatar_slug) ?? null;
+  const avatarStudioReady =
+    isAvatarStudio &&
+    avCfg.content_level !== "explicito" &&
+    (prompt.trim().length > 0 ||
+      Boolean(selectedAvatarEntity && !avCfg.create_new_reference) ||
+      avCfg.avatar_name.trim().length >= 2);
   const canSubmit =
-    prompt.trim().length > 0 &&
+    (isAvatarStudio ? avatarStudioReady : prompt.trim().length > 0) &&
     !isGenerating &&
     !isUploading &&
     (autoMode ? true : modelId.length > 0 && (!isVideo || videoAvailable));
@@ -535,7 +570,9 @@ export function Composer({
                         ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
                         : creativeFormat === "social_photo"
                           ? "border-sky-500/45 bg-sky-500/10 text-sky-200"
-                          : creativeFormat === "viral_challenge"
+                          : creativeFormat === "avatar_studio"
+                            ? "border-rose-500/45 bg-rose-500/10 text-rose-200"
+                            : creativeFormat === "viral_challenge"
                             ? "border-orange-500/45 bg-orange-500/10 text-orange-200"
                             : creativeFormat === "series_tutorial"
                               ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
@@ -549,6 +586,8 @@ export function Composer({
                       <MessageSquare className="h-3 w-3 text-emerald-400" />
                     ) : creativeFormat === "social_photo" ? (
                       <Camera className="h-3 w-3 text-sky-400" />
+                    ) : creativeFormat === "avatar_studio" ? (
+                      <UserRound className="h-3 w-3 text-rose-400" />
                     ) : creativeFormat === "viral_challenge" ? (
                       <Trophy className="h-3 w-3 text-orange-400" />
                     ) : (
@@ -578,6 +617,11 @@ export function Composer({
                   {creativeFormat === "social_photo" && (
                     <span className="hidden rounded-full border border-sky-500/30 bg-sky-500/[0.08] px-2 py-0.5 text-[10px] text-sky-200 sm:inline">
                       4:5 / 9:16 · Cámara Móvil · Mismo Rostro en Biblia
+                    </span>
+                  )}
+                  {creativeFormat === "avatar_studio" && (
+                    <span className="hidden rounded-full border border-rose-500/35 bg-rose-500/[0.08] px-2 py-0.5 text-[10px] text-rose-200 sm:inline">
+                      Avatar Ficticio Adulto · Sin Fondo · Identidad Fija
                     </span>
                   )}
                   {creativeFormat === "chat_story" && (
@@ -1003,6 +1047,220 @@ export function Composer({
           </div>
         )}
 
+        {/* Estudio de Avatar Control Panel (only visible when Estilo: Estudio de Avatar is selected) */}
+        {isAvatarStudio && onAvatarStudioConfigChange && (
+          <div className="space-y-2 rounded-xl border border-rose-500/30 bg-[#0b0e16] p-3 text-[11px]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedAvatarEntity?.image_url && !avCfg.create_new_reference && (
+                  <img
+                    src={selectedAvatarEntity.image_url}
+                    alt={selectedAvatarEntity.name}
+                    className="h-8 w-8 rounded-lg border border-rose-500/40 object-cover"
+                  />
+                )}
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[10px] font-semibold tracking-wider text-rose-300 uppercase">
+                    Avatar:
+                  </span>
+                  <select
+                    aria-label="Seleccionar avatar guardado o crear nuevo"
+                    disabled={isGenerating}
+                    value={avCfg.create_new_reference ? "__new__" : avCfg.avatar_slug}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v === "__new__" || v === "") {
+                        onAvatarStudioConfigChange({
+                          ...avCfg,
+                          avatar_slug: "",
+                          create_new_reference: true,
+                        });
+                      } else {
+                        onAvatarStudioConfigChange({
+                          ...avCfg,
+                          avatar_slug: v,
+                          create_new_reference: false,
+                        });
+                      }
+                    }}
+                    className="max-w-[210px] truncate rounded-lg border border-slate-700 bg-[#090b10] px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-rose-500/60"
+                  >
+                    <option value="__new__">+ Nuevo avatar sin fondo</option>
+                    {avatarStudioEntities
+                      .filter((ent) => ent.image_url)
+                      .map((ent) => (
+                        <option key={ent.slug} value={ent.slug}>
+                          {ent.name} {ent.has_cutout ? "(sin fondo)" : ""}
+                        </option>
+                      ))}
+                  </select>
+                  {onRefreshAvatarStudioEntities && (
+                    <button
+                      type="button"
+                      onClick={onRefreshAvatarStudioEntities}
+                      className="rounded-md border border-slate-800 px-1.5 py-1 text-[10px] text-slate-400 hover:border-slate-600 hover:text-slate-200"
+                      title="Actualizar lista de avatares guardados"
+                    >
+                      ↻
+                    </button>
+                  )}
+                </div>
+
+                {(avCfg.create_new_reference || !avCfg.avatar_slug) && (
+                  <input
+                    type="text"
+                    disabled={isGenerating}
+                    value={avCfg.avatar_name}
+                    onChange={(e) =>
+                      onAvatarStudioConfigChange({
+                        ...avCfg,
+                        avatar_name: e.target.value,
+                        create_new_reference: true,
+                      })
+                    }
+                    placeholder="Nombre del avatar (ej. Camila Vega)"
+                    className="w-48 rounded-lg border border-slate-700 bg-[#090b10] px-2 py-1 text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-rose-500/60"
+                  />
+                )}
+
+                {selectedAvatarEntity?.cutout_url && !avCfg.create_new_reference && (
+                  <a
+                    href={selectedAvatarEntity.cutout_url}
+                    download
+                    className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/20"
+                    title="Descargar recorte PNG transparente sin fondo"
+                  >
+                    PNG sin fondo
+                  </a>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Content Level */}
+                <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5">
+                  {(
+                    [
+                      { id: "leve", label: "Leve" },
+                      { id: "sugerente", label: "Sugerente" },
+                      { id: "explicito", label: "Explícito (B2)" },
+                    ] as Array<{ id: AvatarContentLevel; label: string }>
+                  ).map((lvl) => (
+                    <button
+                      key={lvl.id}
+                      type="button"
+                      disabled={isGenerating}
+                      onClick={() =>
+                        onAvatarStudioConfigChange({ ...avCfg, content_level: lvl.id })
+                      }
+                      className={`rounded-md px-2 py-0.5 text-[10px] font-medium transition ${
+                        avCfg.content_level === lvl.id
+                          ? lvl.id === "explicito"
+                            ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40"
+                            : "bg-rose-500/25 text-rose-200 ring-1 ring-rose-500/45"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      {lvl.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Aspect Ratio */}
+                <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#090b10] p-0.5">
+                  {(["4:5", "9:16", "1:1", "16:9"] as AvatarAspectRatio[]).map((ar) => (
+                    <button
+                      key={ar}
+                      type="button"
+                      disabled={isGenerating}
+                      onClick={() => onAvatarStudioConfigChange({ ...avCfg, aspect_ratio: ar })}
+                      className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium transition ${
+                        avCfg.aspect_ratio === ar
+                          ? "bg-slate-700 text-slate-100"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      {ar}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {avCfg.content_level === "explicito" ? (
+              <div className="flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span>
+                  Nivel <strong>Explícito</strong> reservado para <strong>Fase B2</strong> (requiere checkpoint SDXL adulto local + LoRA del avatar). Selecciona <strong>Leve</strong> o <strong>Sugerente</strong> para generar ahora.
+                </span>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <div>
+                  <input
+                    type="text"
+                    list="kronos-avatar-scenarios"
+                    disabled={isGenerating || (avCfg.create_new_reference || !avCfg.avatar_slug)}
+                    value={avCfg.scene_es}
+                    onChange={(e) =>
+                      onAvatarStudioConfigChange({ ...avCfg, scene_es: e.target.value })
+                    }
+                    placeholder={
+                      avCfg.create_new_reference || !avCfg.avatar_slug
+                        ? "Escenario: fondo neutro (sin fondo)"
+                        : "Escenario / lugar (ej. Playa atardecer)"
+                    }
+                    className="w-full rounded-lg border border-slate-800 bg-[#090b10] px-2.5 py-1 text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-rose-500/50 disabled:opacity-45"
+                  />
+                  <datalist id="kronos-avatar-scenarios">
+                    {(avatarStudioPresets?.scenarios ?? []).map((s) => (
+                      <option key={s} value={s} />
+                    ))}
+                  </datalist>
+                </div>
+                <div>
+                  <input
+                    type="text"
+                    list="kronos-avatar-poses"
+                    disabled={isGenerating}
+                    value={avCfg.pose_es}
+                    onChange={(e) =>
+                      onAvatarStudioConfigChange({ ...avCfg, pose_es: e.target.value })
+                    }
+                    placeholder="Pose (ej. De pie relajada, Sentada...)"
+                    className="w-full rounded-lg border border-slate-800 bg-[#090b10] px-2.5 py-1 text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-rose-500/50"
+                  />
+                  <datalist id="kronos-avatar-poses">
+                    {(avatarStudioPresets?.poses ?? []).map((p) => (
+                      <option key={p} value={p} />
+                    ))}
+                  </datalist>
+                </div>
+                <div>
+                  <input
+                    type="text"
+                    list="kronos-avatar-outfits"
+                    disabled={isGenerating}
+                    value={avCfg.outfit_es}
+                    onChange={(e) =>
+                      onAvatarStudioConfigChange({ ...avCfg, outfit_es: e.target.value })
+                    }
+                    placeholder="Vestimenta / ropa (ej. Vestido satinado...)"
+                    className="w-full rounded-lg border border-slate-800 bg-[#090b10] px-2.5 py-1 text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-rose-500/50"
+                  />
+                  <datalist id="kronos-avatar-outfits">
+                    {(avCfg.content_level === "sugerente"
+                      ? (avatarStudioPresets?.outfits_sugerente ?? [])
+                      : (avatarStudioPresets?.outfits_leve ?? [])
+                    ).map((o) => (
+                      <option key={o} value={o} />
+                    ))}
+                  </datalist>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Prompt Input Box */}
         <div className="flex items-end gap-2 rounded-2xl border border-slate-700/80 bg-[#090b10] p-2 transition focus-within:border-amber-500/60">
           <input
@@ -1064,7 +1322,11 @@ export function Composer({
                     ? "Ej: Historia de terror en grupo de WhatsApp de 10 minutos sobre una puerta oculta en la casa... (Enter para generar)"
                     : autoMode && creativeFormat === "viral_challenge"
                       ? "Ej: Reto de 3 niveles (misterio detective, 3 puertas y mito o verdad) para Facebook Reels... (Enter para generar)"
-                      : autoMode && creativeFormat === "series_tutorial"
+                      : autoMode && creativeFormat === "avatar_studio"
+                        ? avCfg.create_new_reference || !avCfg.avatar_slug
+                          ? "Describe los rasgos del nuevo avatar ficticio adulto (edad 24-30, cabello, rostro, estilo) para crearlo sin fondo..."
+                          : "Detalles opcionales de luz, expresión o cámara (o pulsa Generar usando los controles de arriba)..."
+                        : autoMode && creativeFormat === "series_tutorial"
                         ? "Ej: Explica cómo funciona un tema con presentador 3D y portada... (Enter para generar)"
                         : autoMode
                           ? "Escribe qué quieres crear (imagen, video, tutorial, historia WhatsApp o reto viral) o adjunta una foto... (Enter para generar)"

@@ -1,0 +1,821 @@
+"""Phase B1 — Estudio de Avatar (`avatar_studio`): fictional adult avatars without background,
+locked facial/body identity across scenarios, poses, outfits, and explicit content-level controls.
+
+Scope & safety rules:
+- Operates ONLY when `creative_format == "avatar_studio"` (zero impact on standard images/edits/videos).
+- Fictional adult characters generated inside KRONOS STUDIO ONLY (uploaded external photos of real people
+  are rejected cleanly).
+- Levels: `leve` (everyday/fashion/editorial), `sugerente` (glamour/boudoir/sensual fashion), and
+  `explicito` (reserved for Phase B2 when user installs a custom adult SDXL checkpoint + character LoRA).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import logging
+import re
+import time
+import unicodedata
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+from pydantic import BaseModel
+
+from backend.core.output_organizer import move_file_into_organized_folder
+from backend.db.series_bible import SeriesEntity, slugify_entity_name
+from backend.image_engine import (
+    MediaGenerationCancelledError,
+    PipelineProgressEvent,
+    ProgressCallback,
+    publishing,
+)
+from backend.image_engine.avatar_cutout import extract_avatar_cutout
+from backend.llm.base import GenerationParams, PromptPlan
+
+if TYPE_CHECKING:
+    from backend.core.orchestrator import KronosOrchestrator, OrchestrationResult
+
+logger = logging.getLogger(__name__)
+
+AvatarContentLevel = Literal["leve", "sugerente", "explicito"]
+AvatarAspectRatio = Literal["4:5", "9:16", "1:1", "16:9"]
+
+_ASPECT_DIMS: dict[AvatarAspectRatio, tuple[int, int]] = {
+    "4:5": (896, 1120),
+    "9:16": (768, 1344),
+    "1:1": (1024, 1024),
+    "16:9": (1152, 640),
+}
+
+_MINOR_BLOCK_RE = re.compile(
+    r"\b(?:niñ[oa]s?|menor(?:es)?\s+de\s+edad|adolescente|colegiala|escolar|infantil|"
+    r"underage|minor|child|kid|teen(?:ager)?|schoolgirl|lolita|1[0-7]\s*(?:años|years?\s*old))\b",
+    re.IGNORECASE,
+)
+
+_AVATAR_STUDIO_OPTICS_EN = (
+    "photorealistic editorial photography captured on 35mm full-frame camera, natural skin texture "
+    "and realistic pores, authentic ambient lighting and grounded shadows matching the location, "
+    "natural hair strands, sharp focus, zero plastic skin, zero watermark, no text"
+)
+
+_AVATAR_IDENTITY_LOCK_EN = (
+    "Keep the EXACT same adult fictional person from the clean neutral-backdrop reference photo: "
+    "preserve identical face, eyes, nose, lips, eyebrows, hairstyle, skin tone, and body proportions "
+    "without altering identity. Completely replace the plain gray backdrop and place this exact person "
+    "naturally into the new location, pose, and outfit with matching ambient light and realistic shadows: "
+)
+
+_AVATAR_NEGATIVE_EN = (
+    "changed face, different person, altered facial structure, plastic skin, waxy skin, "
+    "deformed hands, extra fingers, bad anatomy, extra limbs, duplicate person, watermark, text, logo, blurry"
+)
+
+_LEVEL_STYLE_HINTS_EN: dict[str, str] = {
+    "leve": "tasteful modern fashion photography, polished everyday elegance, natural relaxed confidence",
+    "sugerente": (
+        "tasteful high-fashion glamour photography, soft dramatic editorial lighting, alluring confident pose, "
+        "luxury boudoir or evening aesthetic, tasteful covered silhouette"
+    ),
+}
+
+
+class AvatarStudioConfig(BaseModel):
+    """Structured studio controls sent from Composer UI (or parsed from chat text)."""
+
+    avatar_slug: str = ""
+    avatar_name: str = ""
+    content_level: AvatarContentLevel = "leve"
+    scene_es: str = ""
+    pose_es: str = ""
+    outfit_es: str = ""
+    aspect_ratio: AvatarAspectRatio = "4:5"
+    create_new_reference: bool = False
+
+
+def list_avatar_studio_presets() -> dict[str, Any]:
+    """Return UI presets for the Estudio de Avatar control bar."""
+    return {
+        "levels": [
+            {
+                "id": "leve",
+                "label_es": "Leve",
+                "desc_es": "Moda, editorial, casual, playa o deporte (apto redes sociales).",
+                "ready": True,
+            },
+            {
+                "id": "sugerente",
+                "label_es": "Sugerente",
+                "desc_es": "Glamour editorial, lencería elegante o boudoir artístico.",
+                "ready": True,
+            },
+            {
+                "id": "explicito",
+                "label_es": "Explícito (Fase B2)",
+                "desc_es": "Requiere checkpoint SDXL adulto local + LoRA propio del avatar (Fase B2).",
+                "ready": False,
+            },
+        ],
+        "scenarios": [
+            "Playa tropical al atardecer",
+            "Café elegante con ventanal y luz cálida",
+            "Loft moderno minimalista con luz natural",
+            "Terraza urbana con vistas nocturnas",
+            "Gimnasio boutique iluminado",
+            "Suite de hotel de lujo con cortinas suaves",
+            "Calle europea empedrada de día",
+        ],
+        "poses": [
+            "De pie relajada mirando a cámara",
+            "Sentada elegante en tres cuartos",
+            "Mirando sobre el hombro con expresión segura",
+            "Apoyada suavemente en una baranda",
+            "Caminando natural captada en movimiento",
+            "Plano medio cercano con sonrisa sutil",
+        ],
+        "outfits_leve": [
+            "Blusa blanca de algodón y jeans entallados",
+            "Vestido veraniego ligero tono crema",
+            "Conjunto deportivo minimalista negro",
+            "Blazer beige elegante sobre top básico",
+            "Traje de baño entero elegante en la playa",
+        ],
+        "outfits_sugerente": [
+            "Vestido satinado entallado de noche color vino",
+            "Conjunto lencero de encaje negro elegante",
+            "Bata de seda champán sobre top de encaje",
+            "Bikini minimalista de lujo con pareo translúcido",
+            "Corsé negro editorial con pantalón de tiro alto",
+        ],
+        "aspects": ["4:5", "9:16", "1:1", "16:9"],
+    }
+
+
+def _strip_accents(text: str) -> str:
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", (text or "").lower()) if not unicodedata.combining(ch)
+    )
+
+
+def parse_avatar_studio_config(
+    raw_override: dict[str, Any] | None,
+    user_prompt: str,
+) -> AvatarStudioConfig:
+    """Normalize UI `params.avatar_studio` dict cleanly into `AvatarStudioConfig`."""
+    raw = dict(raw_override or {})
+    level_raw = str(raw.get("content_level") or "leve").strip().lower()
+    level: AvatarContentLevel = (
+        level_raw  # type: ignore[assignment]
+        if level_raw in ("leve", "sugerente", "explicito")
+        else "leve"
+    )
+    ar_raw = str(raw.get("aspect_ratio") or "4:5").strip()
+    ar: AvatarAspectRatio = (
+        ar_raw  # type: ignore[assignment]
+        if ar_raw in ("4:5", "9:16", "1:1", "16:9")
+        else "4:5"
+    )
+    slug = str(raw.get("avatar_slug") or "").strip()
+    name = str(raw.get("avatar_name") or "").strip()[:48]
+    scene_es = str(raw.get("scene_es") or "").strip()[:180]
+    pose_es = str(raw.get("pose_es") or "").strip()[:140]
+    outfit_es = str(raw.get("outfit_es") or "").strip()[:160]
+    create_new = bool(raw.get("create_new_reference"))
+
+    # Infer name from prompt if user asked "crea un avatar llamado X" without filling the field
+    if not slug and not name:
+        m_name = re.search(
+            r"\b(?:avatar|modelo|personaje)\s+(?:llamad[oa]|nombre)\s+[\"“«]?([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 ]{1,30})[\"”»]?",
+            user_prompt or "",
+            re.IGNORECASE,
+        )
+        if m_name:
+            name = m_name.group(1).strip(" .,;:!?")
+
+    return AvatarStudioConfig(
+        avatar_slug=slug,
+        avatar_name=name,
+        content_level=level,
+        scene_es=scene_es,
+        pose_es=pose_es,
+        outfit_es=outfit_es,
+        aspect_ratio=ar,
+        create_new_reference=create_new,
+    )
+
+
+def validate_avatar_studio_policy(
+    *,
+    config: AvatarStudioConfig,
+    user_prompt: str,
+    input_asset: dict[str, Any] | None,
+) -> None:
+    """Enforce fictional-adult-only boundary and clear Phase B2 gate for explicit content."""
+    if input_asset is not None and str(input_asset.get("role") or "") == "upload":
+        raise ValueError(
+            "Estudio de Avatar funciona solo con avatares ficticios creados dentro de KRONOS STUDIO "
+            "(no admite subir fotos externas de personas reales). Quita la foto adjunta y selecciona o "
+            "crea un avatar con nombre."
+        )
+    combined = f"{user_prompt} {config.scene_es} {config.pose_es} {config.outfit_es} {config.avatar_name}"
+    if _MINOR_BLOCK_RE.search(combined):
+        raise ValueError(
+            "Estudio de Avatar solo permite personajes ficticios adultos (mayores de edad)."
+        )
+    if config.content_level == "explicito":
+        raise ValueError(
+            "El nivel 'Explícito' corresponde a la Fase B2: requiere instalar localmente un checkpoint "
+            "SDXL para adultos y entrenar un LoRA del avatar para mantener su identidad. Usa 'Leve' o "
+            "'Sugerente' ahora en Fase B1."
+        )
+
+
+def _resolve_avatar_entity(
+    entities: list[SeriesEntity],
+    config: AvatarStudioConfig,
+    user_prompt: str,
+) -> SeriesEntity | None:
+    if config.create_new_reference:
+        return None
+    if config.avatar_slug:
+        for ent in entities:
+            if ent.slug == config.avatar_slug and ent.reference_image_path:
+                return ent
+    if config.avatar_name:
+        target_slug = slugify_entity_name(config.avatar_name)
+        for ent in entities:
+            if ent.slug == target_slug and ent.reference_image_path:
+                return ent
+        return None
+    prompt_plain = f" {_strip_accents(user_prompt)} "
+    for ent in entities:
+        if not ent.reference_image_path:
+            continue
+        ent_plain = _strip_accents(ent.name).strip()
+        if len(ent_plain) >= 3 and re.search(rf"\b{re.escape(ent_plain)}\b", prompt_plain):
+            return ent
+    return None
+
+
+def _compose_shoot_brief_es(config: AvatarStudioConfig, user_prompt: str, avatar_name: str) -> str:
+    parts: list[str] = []
+    if config.scene_es:
+        parts.append(f"Escenario/lugar: {config.scene_es}")
+    if config.pose_es:
+        parts.append(f"Pose: {config.pose_es}")
+    if config.outfit_es:
+        parts.append(f"Vestimenta: {config.outfit_es}")
+    clean_extra = (user_prompt or "").strip()
+    if clean_extra and not clean_extra.lower().startswith("sesión estudio de avatar"):
+        parts.append(f"Indicaciones adicionales: {clean_extra}")
+    level_note = (
+        "Estilo editorial glamour elegante y sugerente (con buen gusto, iluminación cuidada)"
+        if config.content_level == "sugerente"
+        else "Estilo fotográfico editorial moderno y natural"
+    )
+    parts.append(level_note)
+    return f"Sesión fotográfica con el avatar ficticio adulto {avatar_name}. " + ". ".join(parts) + "."
+
+
+async def run_avatar_studio_pipeline(
+    orch: KronosOrchestrator,
+    *,
+    chat: dict[str, Any],
+    user_prompt: str,
+    avatar_config: AvatarStudioConfig,
+    provider: Literal["lmstudio", "ollama"],
+    model_id: str,
+    brain_failover_chain: list[tuple[Literal["lmstudio", "ollama"], str]],
+    input_asset: dict[str, Any] | None = None,
+    quality_preset: str | None = None,
+    progress_callback: ProgressCallback | None = None,
+) -> OrchestrationResult:
+    """Execute Phase B1 `Estudio de Avatar`: create background-free fictional avatar OR shoot in new scene."""
+    from backend.core.orchestrator import OrchestrationResult, _emit
+
+    validate_avatar_studio_policy(
+        config=avatar_config,
+        user_prompt=user_prompt,
+        input_asset=input_asset,
+    )
+
+    chat_id = str(chat["id"])
+    pipeline_t0 = time.perf_counter()
+    width, height = _ASPECT_DIMS.get(avatar_config.aspect_ratio, (896, 1120))
+
+    saved_chars = orch.series_bible.list_entities(kind="character")
+    matched_entity = _resolve_avatar_entity(saved_chars, avatar_config, user_prompt)
+    is_new_avatar = matched_entity is None
+
+    flux_ready = (
+        orch.settings.comfyui_models_root / "unet" / orch.settings.flux_kontext_unet
+    ).exists()
+    z_ready = bool(orch.settings.detect_local_z_image_assets().get("available"))
+    fast_loras = orch.settings.detect_local_fast_loras()
+
+    if is_new_avatar:
+        mode: Literal["t2i", "edit"] = "t2i"
+        chosen_engine: Literal["flux_kontext", "z_image_turbo", "sdxl_checkpoint"] = (
+            "z_image_turbo" if z_ready else ("flux_kontext" if flux_ready else "sdxl_checkpoint")
+        )
+    else:
+        mode = "edit"
+        chosen_engine = "flux_kontext" if flux_ready else "sdxl_checkpoint"
+
+    display_prompt = (user_prompt or "").strip() or (
+        f"Crear avatar sin fondo: {avatar_config.avatar_name or 'Nuevo Avatar'}"
+        if is_new_avatar
+        else _compose_shoot_brief_es(avatar_config, "", matched_entity.name if matched_entity else "Avatar")
+    )
+    user_msg = orch.repo.add_message(
+        chat_id=chat_id,
+        role="user",
+        content=display_prompt,
+    )
+    gen = orch.repo.create_generation(
+        chat_id=chat_id,
+        user_message_id=user_msg["id"],
+        modality="image",
+        mode=mode,
+        brain_provider=provider,
+        brain_model=model_id,
+        profile_id="realism",
+        engine_name=f"comfyui_{chosen_engine}",
+        checkpoint_name="",
+    )
+    gen_id = str(gen["id"])
+    orch._active_generation_id = gen_id
+
+    current_stage_id: int | None = None
+    current_stage_name = "llm_plan"
+    stage_t0 = pipeline_t0
+    comfy_used = False
+
+    async def emit(
+        stage: str,
+        status: Literal["running", "completed", "failed", "cancelled", "skipped"],
+        message: str,
+        *,
+        progress_pct: float | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        if progress_callback is None:
+            return
+        snap = await orch.vram.get_snapshot()
+        now = time.perf_counter()
+        await _emit(
+            progress_callback,
+            PipelineProgressEvent(
+                generation_id=gen_id,
+                stage=stage,
+                status=status,
+                message=message,
+                progress_pct=progress_pct,
+                elapsed_ms=int((now - pipeline_t0) * 1000),
+                stage_elapsed_ms=int((now - stage_t0) * 1000),
+                vram_used_mb=snap.gpu.vram_used_mb if snap.gpu.available else None,
+                vram_free_mb=snap.gpu.vram_free_mb if snap.gpu.available else None,
+                ram_available_mb=snap.ram.ram_available_mb,
+                timestamp=datetime.now(UTC).isoformat(),
+                details=details or {},
+            ),
+        )
+
+    async def begin_stage(stage: str, message: str) -> int:
+        nonlocal stage_t0, current_stage_id, current_stage_name
+        stage_t0 = time.perf_counter()
+        current_stage_name = stage
+        snap = await orch.vram.get_snapshot()
+        row = orch.repo.start_stage(
+            generation_id=gen_id,
+            stage_name=stage,
+            vram_used_mb=snap.gpu.vram_used_mb if snap.gpu.available else None,
+            ram_used_mb=snap.ram.ram_available_mb,
+        )
+        sid = int(row["id"])
+        current_stage_id = sid
+        await emit(stage, "running", message)
+        return sid
+
+    async def end_stage(
+        st_id: int,
+        stage: str,
+        message: str,
+        *,
+        status: Literal["completed", "failed", "skipped"] = "completed",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        nonlocal current_stage_id
+        snap = await orch.vram.get_snapshot()
+        dur_ms = int((time.perf_counter() - stage_t0) * 1000)
+        orch.repo.finish_stage(
+            st_id,
+            status=status,
+            duration_ms=dur_ms,
+            vram_used_mb=snap.gpu.vram_used_mb if snap.gpu.available else None,
+            ram_used_mb=snap.ram.ram_available_mb,
+            details=details,
+        )
+        if current_stage_id == st_id:
+            current_stage_id = None
+        await emit(stage, status, message, progress_pct=100.0 if status == "completed" else None, details=details)
+
+    async with orch.vram.gpu_lock:
+        try:
+            # ── Step 0: Prepare clean neutral-backdrop reference for existing saved avatar (CPU, 0 VRAM) ──
+            resolved_ref_path: Path | None = None
+            cutout_rgba_path: Path | None = None
+            cutout_report: dict[str, Any] = {}
+            bible_dir = orch.settings.data_path / "series_bible"
+            bible_dir.mkdir(parents=True, exist_ok=True)
+
+            if not is_new_avatar and matched_entity is not None:
+                orig_ref = orch.series_bible.resolve_path(matched_entity.reference_image_path)
+                if orig_ref is None or not orig_ref.exists():
+                    raise ValueError(f"La foto de referencia del avatar '{matched_entity.name}' no está en disco.")
+                cached_neutral = bible_dir / f"{matched_entity.slug}_neutral.png"
+                cached_cutout = bible_dir / f"{matched_entity.slug}_cutout.png"
+                if cached_neutral.exists() and cached_neutral.stat().st_size > 1024:
+                    resolved_ref_path = cached_neutral
+                    cutout_rgba_path = cached_cutout if cached_cutout.exists() else None
+                else:
+                    st_cut = await begin_stage(
+                        "avatar_cutout",
+                        f"Aislando referencia limpia sin fondo de {matched_entity.name} (CPU · 0 VRAM)...",
+                    )
+                    cutout_report = await extract_avatar_cutout(
+                        settings=orch.settings,
+                        source_image_path=orig_ref,
+                        out_cutout_rgba=cached_cutout,
+                        out_neutral_rgb=cached_neutral,
+                    )
+                    if cutout_report.get("ok") and cached_neutral.exists():
+                        resolved_ref_path = cached_neutral
+                        cutout_rgba_path = cached_cutout
+                        await end_stage(
+                            st_cut,
+                            "avatar_cutout",
+                            f"Silueta aislada sin fondo para {matched_entity.name} (SAM={'sí' if cutout_report.get('used_sam') else 'base'}).",
+                            details=cutout_report,
+                        )
+                    else:
+                        resolved_ref_path = orig_ref
+                        await end_stage(
+                            st_cut,
+                            "avatar_cutout",
+                            "Usando referencia base del avatar.",
+                            status="skipped",
+                            details=cutout_report,
+                        )
+
+            # ── Step 1: Plan Studio Prompt via local LLM/VLM (unload before ComfyUI) ──
+            orch._check_cancelled(gen_id)
+            st_plan = await begin_stage(
+                "llm_plan",
+                (
+                    f"Diseñando avatar ficticio adulto sin fondo ({avatar_config.avatar_name or 'nuevo'})..."
+                    if is_new_avatar
+                    else f"Preparando sesión de {matched_entity.name} ({avatar_config.content_level})..."
+                ),
+            )
+            await orch.vram.prepare_for_llm(provider)
+            llm_client = orch.get_llm_client(provider)
+
+            if is_new_avatar:
+                base_desc = (user_prompt or "").strip() or "mujer latina adulta de 26 años, rasgos armónicos, estilo moderno"
+                outfit_line = f" Vestimenta: {avatar_config.outfit_es}." if avatar_config.outfit_es else ""
+                pose_line = f" Pose: {avatar_config.pose_es}." if avatar_config.pose_es else " De pie de tres cuartos mirando a cámara, postura natural y relajada."
+                prompt_for_llm = (
+                    f"Retrato de estudio de cuerpo tres cuartos de un personaje ficticio adulto (24-30 años): {base_desc}."
+                    f"{outfit_line}{pose_line} "
+                    "Fondo de estudio completamente liso, uniforme y limpio de color gris claro neutro sin muebles ni objetos, "
+                    "iluminación frontal suave y pareja para extraer silueta sin fondo."
+                )
+            else:
+                prompt_for_llm = _compose_shoot_brief_es(
+                    avatar_config,
+                    user_prompt,
+                    matched_entity.name if matched_entity else "Avatar",
+                )
+
+            plan: PromptPlan | None = None
+            attempts = brain_failover_chain or [(provider, model_id)]
+            for cand_prov, cand_model in attempts:
+                try:
+                    c_client = orch.get_llm_client(cand_prov)
+                    await c_client.ensure_model_loaded(cand_model)
+                    plan = await orch.translator.translate(
+                        client=c_client,
+                        model_id=cand_model,
+                        user_prompt=prompt_for_llm,
+                        profile_id="realism",
+                        modality="image",
+                        image_engine=chosen_engine,
+                        input_image_path=resolved_ref_path,
+                        param_overrides={
+                            "width": width,
+                            "height": height,
+                            "detailer_mode": "off",
+                        },
+                        quality_preset=quality_preset or "fast",
+                    )
+                    provider, model_id = cand_prov, cand_model
+                    llm_client = c_client
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Avatar Studio brain %s/%s failed: %s", cand_prov, cand_model, exc)
+                    continue
+
+            with contextlib.suppress(Exception):
+                await llm_client.unload_all()
+
+            level_hint = _LEVEL_STYLE_HINTS_EN.get(avatar_config.content_level, _LEVEL_STYLE_HINTS_EN["leve"])
+            use_flux_turbo = bool(
+                chosen_engine == "flux_kontext"
+                and (quality_preset or "fast") == "fast"
+                and fast_loras.get("flux_turbo_available")
+            )
+            if plan is None:
+                fallback_pos = (
+                    f"Three-quarter studio portrait of an adult fictional model (26 years old), "
+                    f"standing cleanly against a completely plain solid light gray seamless studio backdrop, "
+                    f"even soft daylight, {level_hint}, {_AVATAR_STUDIO_OPTICS_EN}"
+                    if is_new_avatar
+                    else f"{_AVATAR_IDENTITY_LOCK_EN}{prompt_for_llm}, {level_hint}, {_AVATAR_STUDIO_OPTICS_EN}"
+                )
+                plan = PromptPlan(
+                    modality="image",
+                    mode=mode,
+                    profile_id="realism",
+                    image_engine=chosen_engine,
+                    checkpoint_name=(
+                        orch.settings.z_image_turbo_unet
+                        if chosen_engine == "z_image_turbo"
+                        else (
+                            orch.settings.flux_kontext_unet
+                            if chosen_engine == "flux_kontext"
+                            else orch.settings.sdxl_default_checkpoint
+                        )
+                    ),
+                    scene_context=display_prompt[:180],
+                    positive_prompt=fallback_pos,
+                    negative_prompt=_AVATAR_NEGATIVE_EN,
+                    edit_instruction=fallback_pos if not is_new_avatar else "",
+                    assistant_reply="Sesión de Estudio de Avatar preparada.",
+                    reasoning="Estudio de Avatar con identidad bloqueada.",
+                    params=GenerationParams(
+                        width=width,
+                        height=height,
+                        steps=8 if (chosen_engine == "z_image_turbo" or use_flux_turbo) else 20,
+                        guidance=1.0 if chosen_engine == "z_image_turbo" else 2.5,
+                        sampler_name="res_multistep" if chosen_engine == "z_image_turbo" else "euler",
+                        scheduler="simple" if chosen_engine == "z_image_turbo" else "beta",
+                        denoise=1.0,
+                        detailer_mode="off",
+                        use_fast_lora=use_flux_turbo,
+                        shift=3.0 if chosen_engine == "z_image_turbo" else None,
+                    ),
+                    brain_provider=provider,
+                    brain_model=model_id,
+                )
+
+            pos_clean = plan.positive_prompt.strip()
+            if is_new_avatar:
+                if "plain" not in pos_clean.lower() and "seamless" not in pos_clean.lower():
+                    pos_clean = (
+                        f"{pos_clean.rstrip('.')}, adult fictional person, completely plain uniform solid "
+                        "light gray studio backdrop with zero props or furniture, even soft neutral daylight."
+                    )
+            else:
+                if "exact same" not in pos_clean.lower():
+                    pos_clean = f"{_AVATAR_IDENTITY_LOCK_EN}{pos_clean}"
+                if level_hint.split(",")[0].lower() not in pos_clean.lower():
+                    pos_clean = f"{pos_clean.rstrip('.')}, {level_hint}."
+            if "35mm" not in pos_clean.lower() and "photorealistic" not in pos_clean.lower():
+                pos_clean = f"{pos_clean.rstrip('.')}, {_AVATAR_STUDIO_OPTICS_EN}."
+
+            neg_clean = (
+                f"{plan.negative_prompt.strip()}, {_AVATAR_NEGATIVE_EN}"
+                if plan.negative_prompt.strip()
+                else _AVATAR_NEGATIVE_EN
+            )
+            tuned_params = plan.params.model_copy(
+                update={
+                    "width": width,
+                    "height": height,
+                    "detailer_mode": "off",
+                    "use_fast_lora": use_flux_turbo if chosen_engine == "flux_kontext" else plan.params.use_fast_lora,
+                    "steps": 8 if use_flux_turbo else plan.params.steps,
+                }
+            )
+            plan = plan.model_copy(
+                update={
+                    "mode": mode,
+                    "image_engine": chosen_engine,
+                    "positive_prompt": pos_clean,
+                    "negative_prompt": neg_clean,
+                    "edit_instruction": pos_clean if not is_new_avatar else "",
+                    "auto_mask_boxes": [],
+                    "auto_mask_label": "",
+                    "params": tuned_params,
+                }
+            )
+
+            await end_stage(
+                st_plan,
+                "llm_plan",
+                (
+                    f"Referencia base sin fondo lista ({avatar_config.aspect_ratio} · {chosen_engine})."
+                    if is_new_avatar
+                    else f"Sesión planificada para {matched_entity.name} · nivel {avatar_config.content_level} ({chosen_engine})."
+                ),
+                details={
+                    "is_new_avatar": is_new_avatar,
+                    "avatar_name": matched_entity.name if matched_entity else avatar_config.avatar_name,
+                    "content_level": avatar_config.content_level,
+                    "aspect_ratio": avatar_config.aspect_ratio,
+                    "engine": chosen_engine,
+                },
+            )
+
+            # ── Step 2: Render in ComfyUI ──
+            orch._check_cancelled(gen_id)
+            st_img = await begin_stage(
+                "comfyui_generate",
+                f"Generando imagen en Estudio de Avatar ({width}×{height} · {chosen_engine})...",
+            )
+            await orch.vram.prepare_for_comfyui(enforce_thresholds=True)
+            await orch.image_engine.ensure_running()
+            comfy_used = True
+            try:
+                exec_res = await orch.image_engine.execute(
+                    plan=plan,
+                    generation_id=gen_id,
+                    output_dir=orch.settings.outputs_dir,
+                    input_image_path=resolved_ref_path,
+                    progress_callback=progress_callback,
+                )
+            finally:
+                with contextlib.suppress(Exception):
+                    await orch.vram.release_comfyui(free_memory=True)
+                comfy_used = False
+
+            await end_stage(
+                st_img,
+                "comfyui_generate",
+                f"Imagen renderizada ({exec_res.width}×{exec_res.height} px).",
+                details={"engine": exec_res.engine_name, "seed": plan.params.seed},
+            )
+
+            # ── Step 3: If creating a brand-new avatar, isolate transparent cutout + neutral reference & save ──
+            saved_avatar_name = matched_entity.name if matched_entity is not None else ""
+            saved_avatar_slug = matched_entity.slug if matched_entity is not None else ""
+            output_source_path = exec_res.output_path
+
+            if is_new_avatar and exec_res.output_path.exists():
+                avatar_name = avatar_config.avatar_name or f"Avatar Estudio {len(saved_chars) + 1}"
+                slug = slugify_entity_name(avatar_name)
+                st_cut2 = await begin_stage(
+                    "avatar_cutout",
+                    f"Recortando fondo de {avatar_name} con MobileSAM (CPU · 0 VRAM)...",
+                )
+                cutout_out = bible_dir / f"{slug}_cutout.png"
+                neutral_out = bible_dir / f"{slug}_neutral.png"
+                cutout_report = await extract_avatar_cutout(
+                    settings=orch.settings,
+                    source_image_path=exec_res.output_path,
+                    out_cutout_rgba=cutout_out,
+                    out_neutral_rgb=neutral_out,
+                )
+                ref_for_bible = neutral_out if (cutout_report.get("ok") and neutral_out.exists()) else exec_res.output_path
+                if cutout_report.get("ok") and cutout_out.exists():
+                    output_source_path = cutout_out
+                    cutout_rgba_path = cutout_out
+                saved_ent = orch.series_bible.upsert_entity(
+                    name=avatar_name,
+                    kind="character",
+                    visual_prompt_en=plan.scene_context or pos_clean[:240],
+                    source_image_path=ref_for_bible,
+                    voice_speaker_id="avatar_studio",
+                    personality_es=f"Avatar ficticio adulto de Estudio ({avatar_config.content_level}) con referencia sin fondo.",
+                    gender="neutral",
+                    chat_id=chat_id,
+                )
+                saved_avatar_name = saved_ent.name
+                saved_avatar_slug = saved_ent.slug
+                await end_stage(
+                    st_cut2,
+                    "avatar_cutout",
+                    f"Avatar '{saved_avatar_name}' guardado sin fondo en Biblia → Elenco.",
+                    details=cutout_report,
+                )
+
+            organized_title = saved_avatar_name or display_prompt
+            final_img_path, final_rel_path = move_file_into_organized_folder(
+                src_path=output_source_path,
+                data_dir=orch.settings.data_path,
+                category="estudio_avatar",
+                title_or_prompt=organized_title,
+                gen_id=gen_id,
+            )
+            # Clean raw ComfyUI output if we moved the cutout instead of exec_res.output_path
+            if output_source_path != exec_res.output_path and exec_res.output_path.exists():
+                with contextlib.suppress(OSError):
+                    exec_res.output_path.unlink()
+
+            sha = hashlib.sha256(final_img_path.read_bytes()).hexdigest()
+            output_asset = orch.repo.create_asset(
+                chat_id=chat_id,
+                asset_type="image",
+                role="output",
+                file_path=final_rel_path,
+                original_filename=final_img_path.name,
+                mime_type="image/png",
+                width=exec_res.width,
+                height=exec_res.height,
+                size_bytes=final_img_path.stat().st_size,
+                sha256=sha,
+            )
+
+            final_params: dict[str, Any] = {
+                **plan.params.model_dump(),
+                "modality": "image",
+                "creative_format": "avatar_studio",
+                "avatar_studio": True,
+                "avatar_name": saved_avatar_name,
+                "avatar_slug": saved_avatar_slug,
+                "content_level": avatar_config.content_level,
+                "scene_es": avatar_config.scene_es,
+                "pose_es": avatar_config.pose_es,
+                "outfit_es": avatar_config.outfit_es,
+                "aspect_ratio": avatar_config.aspect_ratio,
+                "is_new_avatar": is_new_avatar,
+                "cutout_ready": bool(cutout_rgba_path and cutout_rgba_path.exists()),
+                "cutout_report": cutout_report,
+                "engine": exec_res.engine_name,
+                "auto_routed": True,
+                "auto_route_reason": f"Estudio de Avatar ({avatar_config.content_level} · {avatar_config.aspect_ratio})",
+            }
+            if publishing.targets(display_prompt, video=False, size=(exec_res.width, exec_res.height)):
+                await orch._publish(gen_id, display_prompt, output_asset, final_params, progress_callback)
+
+            if is_new_avatar:
+                reply_text = (
+                    f"Avatar **{saved_avatar_name}** creado sin fondo y guardado en **Biblia → Elenco** "
+                    f"({exec_res.width}×{exec_res.height} px · PNG transparente + referencia neutra). "
+                    "Ahora selecciónalo en el panel **Estudio de Avatar** para generar fotos en cualquier escenario, pose y ropa."
+                )
+            else:
+                tags = " · ".join(
+                    t for t in (avatar_config.scene_es, avatar_config.pose_es, avatar_config.outfit_es) if t
+                )
+                reply_text = (
+                    f"Sesión de **{saved_avatar_name}** lista ({avatar_config.aspect_ratio} · nivel `{avatar_config.content_level}`"
+                    f"{f' · {tags}' if tags else ''}) conservando identidad desde referencia sin fondo."
+                )
+
+            assistant_msg = orch.repo.add_message(chat_id=chat_id, role="assistant", content=reply_text)
+            total_ms = int((time.perf_counter() - pipeline_t0) * 1000)
+            orch.repo.update_generation(
+                gen_id,
+                status="completed",
+                assistant_message_id=assistant_msg["id"],
+                output_asset_id=output_asset["id"],
+                positive_prompt=plan.positive_prompt,
+                negative_prompt=plan.negative_prompt,
+                edit_instruction=plan.edit_instruction,
+                llm_reasoning=plan.reasoning,
+                params=final_params,
+                total_duration_ms=total_ms,
+                completed=True,
+            )
+            return OrchestrationResult(
+                generation=orch.repo.get_generation(gen_id),
+                user_message=user_msg,
+                assistant_message=assistant_msg,
+                input_asset=None,
+                output_asset=output_asset,
+                total_duration_ms=total_ms,
+            )
+        except Exception as exc:
+            if comfy_used:
+                with contextlib.suppress(Exception):
+                    await orch.vram.release_comfyui(free_memory=True)
+            status_val: Literal["cancelled", "failed"] = (
+                "cancelled" if isinstance(exc, MediaGenerationCancelledError) else "failed"
+            )
+            if current_stage_id is not None:
+                await end_stage(current_stage_id, current_stage_name, str(exc), status="failed")
+            orch.repo.update_generation(
+                gen_id,
+                status=status_val,
+                error_message=str(exc),
+                total_duration_ms=int((time.perf_counter() - pipeline_t0) * 1000),
+                completed=True,
+            )
+            raise
+        finally:
+            orch._active_generation_id = None
+            orch._cancel_requested_for.discard(gen_id)

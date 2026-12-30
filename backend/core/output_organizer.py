@@ -28,6 +28,7 @@ OutputCategory = Literal[
     "series_tutoriales",
     "videos_cine",
     "fotos_movil",
+    "estudio_avatar",
     "imagenes",
 ]
 

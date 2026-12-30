@@ -49,6 +49,10 @@ from backend.audio_engine.staging import (
 )
 from backend.audio_engine.timeline import DialogueTooLong, PreparedAudio, fit_dialogue, wan_frames
 from backend.config import Settings, get_settings
+from backend.core.avatar_studio_pipeline import (
+    parse_avatar_studio_config,
+    run_avatar_studio_pipeline,
+)
 from backend.core.challenge_pipeline import run_viral_challenge_pipeline
 from backend.core.chat_story_pipeline import run_chat_story_pipeline
 from backend.core.output_organizer import (
@@ -2432,6 +2436,30 @@ class KronosOrchestrator:
             is_continuation = True
 
         is_video = modality == "video"
+        if (
+            creative_format == "avatar_studio"
+            and not input_is_video
+            and mask_asset_id is None
+            and not self.settings.kronos_kaggle
+        ):
+            raw_av_cfg = effective_overrides.get("avatar_studio")
+            avatar_cfg = parse_avatar_studio_config(
+                raw_av_cfg if isinstance(raw_av_cfg, dict) else None,
+                user_prompt,
+            )
+            return await run_avatar_studio_pipeline(
+                self,
+                chat=chat,
+                user_prompt=user_prompt,
+                avatar_config=avatar_cfg,
+                provider=provider,
+                model_id=model_id,
+                brain_failover_chain=brain_failover_chain,
+                input_asset=input_asset,
+                quality_preset=quality_preset,
+                progress_callback=progress_callback,
+            )
+
         if (
             not input_is_video
             and mask_asset_id is None

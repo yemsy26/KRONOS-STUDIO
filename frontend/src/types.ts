@@ -4,10 +4,33 @@ export type CreativeFormatId =
   | "auto"
   | "image"
   | "social_photo"
+  | "avatar_studio"
   | "cine_video"
   | "series_tutorial"
   | "chat_story"
   | "viral_challenge";
+export type AvatarContentLevel = "leve" | "sugerente" | "explicito";
+export type AvatarAspectRatio = "4:5" | "9:16" | "1:1" | "16:9";
+
+export interface AvatarStudioParams {
+  avatar_slug: string;
+  avatar_name: string;
+  content_level: AvatarContentLevel;
+  scene_es: string;
+  pose_es: string;
+  outfit_es: string;
+  aspect_ratio: AvatarAspectRatio;
+  create_new_reference: boolean;
+}
+
+export interface AvatarStudioPresetsPayload {
+  levels: Array<{ id: AvatarContentLevel; label_es: string; desc_es: string; ready: boolean }>;
+  scenarios: string[];
+  poses: string[];
+  outfits_leve: string[];
+  outfits_sugerente: string[];
+  aspects: AvatarAspectRatio[];
+}
 export type ImageEngineId = "z_image_turbo" | "flux_kontext" | "sdxl_checkpoint";
 export type VideoEngineId = "wan22_ti2v_5b" | "wan22_a14b_cine";
 export type VideoAspectKind = "landscape" | "portrait" | "square";
@@ -330,6 +353,7 @@ export interface GenerationParamsOverride {
   shift?: number;
   aspect_ratio?: VideoAspectKind;
   use_fast_lora?: boolean;
+  avatar_studio?: AvatarStudioParams;
 }
 
 export interface SeriesEntityRecord {
@@ -353,6 +377,8 @@ export interface SeriesEntityRecord {
   created_at: string;
   updated_at: string;
   image_url: string | null;
+  has_cutout?: boolean;
+  cutout_url?: string | null;
   has_presenter_loop: boolean;
   linked_voice_slug: string | null;
   episodes_count?: number;

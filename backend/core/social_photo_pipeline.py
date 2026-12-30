@@ -107,7 +107,14 @@ def detect_social_photo_request(
     raw = (user_prompt or "").strip()
     if input_is_video or has_mask:
         return SocialPhotoIntent(enabled=False)
-    if force_format in ("cine_video", "series_tutorial", "chat_story", "viral_challenge", "image"):
+    if force_format in (
+        "cine_video",
+        "series_tutorial",
+        "chat_story",
+        "viral_challenge",
+        "image",
+        "avatar_studio",
+    ):
         return SocialPhotoIntent(enabled=False)
 
     explicit = force_format == "social_photo"

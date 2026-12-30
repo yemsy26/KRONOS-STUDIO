@@ -210,6 +210,9 @@ export const api = {
   getCreatorPresets: async (): Promise<import("./types").CreatorPresetsPayload> => {
     return requestJson<import("./types").CreatorPresetsPayload>("/api/series/creator-presets");
   },
+  getAvatarStudioPresets: async (): Promise<import("./types").AvatarStudioPresetsPayload> => {
+    return requestJson<import("./types").AvatarStudioPresetsPayload>("/api/series/avatar-studio-presets");
+  },
   deleteSeriesEntity: (slug: string) =>
     requestJson<{ deleted: boolean; slug: string }>(
       `/api/series/entities/${encodeURIComponent(slug)}`,

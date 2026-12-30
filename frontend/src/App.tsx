@@ -10,6 +10,8 @@ import { StudioHeader } from "./components/StudioHeader";
 import type {
   ActiveJobRef,
   AssetRecord,
+  AvatarStudioParams,
+  AvatarStudioPresetsPayload,
   BrainProvider,
   ChatSummary,
   ChatThread,
@@ -24,6 +26,7 @@ import type {
   ModelsResponse,
   PipelineProgressEvent,
   QualityPresetId,
+  SeriesEntityRecord,
   SystemStatus,
   TelemetryPayload,
   VideoEngineId,
@@ -48,6 +51,7 @@ function readStoredCreativeFormat(): CreativeFormatId {
       val === "auto" ||
       val === "image" ||
       val === "social_photo" ||
+      val === "avatar_studio" ||
       val === "cine_video" ||
       val === "series_tutorial" ||
       val === "chat_story" ||
@@ -165,6 +169,38 @@ export function App() {
   const [modality, setModality] = useState<ModalityId>(readStoredModality);
   const [autoMode, setAutoMode] = useState<boolean>(readStoredAutoMode);
   const [creativeFormat, setCreativeFormat] = useState<CreativeFormatId>(readStoredCreativeFormat);
+  const [avatarStudioEntities, setAvatarStudioEntities] = useState<SeriesEntityRecord[]>([]);
+  const [avatarStudioPresets, setAvatarStudioPresets] = useState<AvatarStudioPresetsPayload | null>(null);
+  const [avatarStudioConfig, setAvatarStudioConfig] = useState<AvatarStudioParams>({
+    avatar_slug: "",
+    avatar_name: "",
+    content_level: "leve",
+    scene_es: "",
+    pose_es: "",
+    outfit_es: "",
+    aspect_ratio: "4:5",
+    create_new_reference: false,
+  });
+
+  const refreshAvatarStudioEntities = useCallback(async () => {
+    try {
+      const ents = await api.listSeriesEntities();
+      setAvatarStudioEntities(ents.filter((e) => e.kind === "character"));
+    } catch {
+      // ignore non-fatal list errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (creativeFormat !== "avatar_studio") return;
+    void refreshAvatarStudioEntities();
+    if (!avatarStudioPresets) {
+      void api
+        .getAvatarStudioPresets()
+        .then((p) => setAvatarStudioPresets(p))
+        .catch(() => undefined);
+    }
+  }, [creativeFormat, avatarStudioPresets, refreshAvatarStudioEntities]);
   const [manualProfileId, setManualProfileId] = useState<string>(readStoredManualProfile);
   const [imageEngine, setImageEngine] = useState<ImageEngineId>(readStoredEngine);
   const [videoEngine, setVideoEngine] = useState<VideoEngineId>(readStoredVideoEngine);
@@ -617,11 +653,32 @@ export function App() {
   };
 
   const handleSubmitGeneration = async () => {
-    if (!activeChatId || !prompt.trim()) return;
+    if (!activeChatId) return;
+    const isAvatarStudio =
+      autoMode && !animateLocked && attachedAsset?.asset_type !== "video" && creativeFormat === "avatar_studio";
+    if (!isAvatarStudio && !prompt.trim()) return;
     setNotice(null);
-    const currentPrompt = prompt.trim();
-    const currentAsset = attachedAsset;
-    const currentMask = maskAsset;
+
+    let currentPrompt = prompt.trim();
+    if (isAvatarStudio && !currentPrompt) {
+      const picked = avatarStudioEntities.find((e) => e.slug === avatarStudioConfig.avatar_slug);
+      if (picked && !avatarStudioConfig.create_new_reference) {
+        const bits = [
+          avatarStudioConfig.scene_es,
+          avatarStudioConfig.pose_es,
+          avatarStudioConfig.outfit_es,
+        ].filter(Boolean);
+        currentPrompt =
+          bits.length > 0
+            ? `Sesión Estudio de Avatar con ${picked.name}: ${bits.join(", ")}`
+            : `Sesión Estudio de Avatar con ${picked.name}`;
+      } else {
+        const nm = avatarStudioConfig.avatar_name.trim() || "Nuevo Avatar";
+        currentPrompt = `Crear avatar ficticio adulto sin fondo llamado ${nm}`;
+      }
+    }
+    const currentAsset = isAvatarStudio ? null : attachedAsset;
+    const currentMask = isAvatarStudio ? null : maskAsset;
 
     try {
       const effectiveModality: ModalityId = autoMode
@@ -639,7 +696,9 @@ export function App() {
       const mergedParams: GenerationParamsOverride = autoMode
         ? effectiveModality === "video"
           ? {}
-          : { detailer_mode: "auto" }
+          : isAvatarStudio
+            ? { detailer_mode: "off", avatar_studio: avatarStudioConfig }
+            : { detailer_mode: "auto" }
         : effectiveModality === "video"
           ? {
               ...(paramsOverride.aspect_ratio && currentAsset?.asset_type !== "video"
@@ -668,7 +727,9 @@ export function App() {
           effectiveFormat === "series_tutorial" ||
           effectiveFormat === "cine_video"
             ? "video"
-            : effectiveFormat === "image" || effectiveFormat === "social_photo"
+            : effectiveFormat === "image" ||
+                effectiveFormat === "social_photo" ||
+                effectiveFormat === "avatar_studio"
               ? "image"
               : effectiveModality,
         image_engine: imageEngine,
@@ -918,6 +979,11 @@ export function App() {
           modality={autoMode ? (animateLocked || attachedAsset?.asset_type === "video" ? "video" : "image") : modality}
           autoMode={autoMode}
           creativeFormat={creativeFormat}
+          avatarStudioConfig={avatarStudioConfig}
+          avatarStudioEntities={avatarStudioEntities}
+          avatarStudioPresets={avatarStudioPresets}
+          onAvatarStudioConfigChange={setAvatarStudioConfig}
+          onRefreshAvatarStudioEntities={() => void refreshAvatarStudioEntities()}
           profileId={profileId}
           imageEngine={imageEngine}
           videoEngine={videoEngine}

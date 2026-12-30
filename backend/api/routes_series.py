@@ -18,6 +18,7 @@ from backend.audio_engine.voice_studio import (
     prepare_voice_sample_wav,
     transcribe_voice_sample_offline,
 )
+from backend.core.avatar_studio_pipeline import list_avatar_studio_presets
 from backend.db.chat_showrunner import (
     ChatSeriesShowrunner,
     ShowrunnerCastMember,
@@ -89,6 +90,9 @@ def _serialize_entity(container: ContainerDep, ent: SeriesEntity) -> dict[str, A
     ep_count = len(container.series_bible.list_episodes_by_presenter(ent.slug)) if ent.kind == "character" else 0
     data = ent.model_dump()
     data["image_url"] = f"/api/series/entities/{ent.slug}/image" if ref_path is not None else None
+    cutout_path = container.settings.data_path / "series_bible" / f"{ent.slug}_cutout.png"
+    data["has_cutout"] = cutout_path.exists()
+    data["cutout_url"] = f"/api/series/entities/{ent.slug}/cutout" if cutout_path.exists() else None
     data["has_presenter_loop"] = loop_path is not None
     data["linked_voice_slug"] = linked_voice or None
     data["episodes_count"] = ep_count
@@ -109,6 +113,12 @@ def _serialize_entity(container: ContainerDep, ent: SeriesEntity) -> dict[str, A
 async def get_creator_persona_presets() -> dict[str, Any]:
     """Return personality archetypes, Ditto-safe smartphone scenarios, and platform presets for Creator Personas."""
     return list_creator_presets_payload()
+
+
+@router.get("/avatar-studio-presets")
+async def get_avatar_studio_presets() -> dict[str, Any]:
+    """Return Estudio de Avatar presets (levels, scenarios, poses, outfits, aspect ratios)."""
+    return list_avatar_studio_presets()
 
 
 def _serialize_voice(container: ContainerDep, voice: SeriesVoice) -> dict[str, Any]:
@@ -141,6 +151,18 @@ async def get_series_entity_image(slug: str, container: ContainerDep) -> FileRes
     if path is None or not path.exists():
         raise HTTPException(status_code=404, detail="Imagen de referencia no encontrada en disco.")
     return FileResponse(path)
+
+
+@router.get("/entities/{slug}/cutout")
+async def get_series_entity_cutout(slug: str, container: ContainerDep) -> FileResponse:
+    """Serve the transparent background-free PNG cutout for an Estudio de Avatar entity."""
+    ent = container.series_bible.get_by_slug(slug)
+    if ent is None:
+        raise HTTPException(status_code=404, detail="Entidad no encontrada en la Biblia de Serie.")
+    path = container.settings.data_path / "series_bible" / f"{ent.slug}_cutout.png"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Recorte sin fondo no disponible aún.")
+    return FileResponse(path, media_type="image/png", filename=f"{ent.slug}_sin_fondo.png")
 
 
 @router.patch("/entities/{slug}/voice")

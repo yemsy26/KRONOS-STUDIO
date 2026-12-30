@@ -38,6 +38,7 @@ class GenerateParamsInput(BaseModel):
     shift: float | None = Field(default=None, ge=1.0, le=20.0)
     aspect_ratio: Literal["landscape", "portrait", "square"] | None = None
     use_fast_lora: bool | None = None
+    avatar_studio: dict[str, Any] | None = None
 
 
 class GenerateRequest(BaseModel):
