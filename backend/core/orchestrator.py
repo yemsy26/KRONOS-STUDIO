@@ -98,6 +98,13 @@ from backend.image_engine.continuity import (
     retry_strategy,
     reuse_character,
 )
+from backend.image_engine.edit_guard import (
+    build_guarded_mask,
+    classify_edit_target,
+    lock_unmasked_pixels,
+    looks_like_image_edit_command,
+    match_original_canvas,
+)
 from backend.image_engine.mask_utils import temporary_auto_mask
 from backend.image_engine.presenter_engine import create_presenter_studio_loop
 from backend.image_engine.upscale_client import (
@@ -2248,6 +2255,27 @@ class KronosOrchestrator:
                     progress_callback=progress_callback,
                 )
 
+        # Implicit edit target: "agrégale una blusa" without an attachment edits the chat's last image
+        # instead of silently generating a brand-new (different) person from scratch.
+        if (
+            input_asset is None
+            and not mask_asset_id
+            and modality == "image"
+            and creative_format in ("auto", "image")
+            and looks_like_image_edit_command(user_prompt)
+        ):
+            latest_img = self.repo.get_latest_chat_output_asset(chat_id, "image")
+            if latest_img is not None:
+                cand_img_path = self.resolve_asset_path(latest_img)
+                if cand_img_path.exists():
+                    input_asset = latest_img
+                    input_asset_id = str(latest_img["id"])
+                    input_image_path = cand_img_path
+                    implicit_lineage = self.repo.get_asset_scene_lineage(input_asset_id)
+                    origin_gen = implicit_lineage["origin_generation"]
+                    if implicit_lineage["combined_scene_prompt"]:
+                        source_scene_prompt = str(implicit_lineage["combined_scene_prompt"])
+
         if not mask_asset_id and publishing.export_only(user_prompt):
             return await self._export_existing(chat, user_prompt, input_asset, progress_callback)
 
@@ -4143,13 +4171,25 @@ class KronosOrchestrator:
                     plan.negative_prompt += ", dry clothing, dry hair, stationary water beads"
                 guide_plan(plan, scene)
                 # Upgrade unmasked localized edits cleanly to surgical SDXL Masked Inpainting
-                # whenever the VLM returned verified bounding boxes and an SDXL checkpoint is installed.
+                # ONLY for tiny localized anatomy/accessory fixes or SDXL-routed edits — NEVER hijack
+                # FLUX.1 Kontext clothing (`top`/`bottom`) edits into SDXL T2I crop inpainting!
                 used_auto_mask = False
+                edit_guard_report: dict[str, Any] = {}
+                edit_target = (
+                    classify_edit_target(user_prompt, plan.auto_mask_label)
+                    if (not is_video and plan.mode == "edit")
+                    else "other"
+                )
+                allow_sdxl_auto_mask_upgrade = not (
+                    effective_image_engine == "flux_kontext"
+                    and edit_target in ("top", "bottom")
+                )
                 if (
                     not is_video
                     and plan.mode == "edit"
                     and mask_image_path is None
                     and plan.auto_mask_boxes
+                    and allow_sdxl_auto_mask_upgrade
                     and effective_input_image_path is not None
                     and self.settings.list_local_sdxl_checkpoints()
                 ):
@@ -4185,6 +4225,17 @@ class KronosOrchestrator:
                         plan.params.hires_polish = False
                     effective_image_engine = "sdxl_checkpoint"
                     resolved_checkpoint = target_sdxl_ckpt
+
+                # CRITICAL FACE LOCK: never run FaceDetailer over an UNMASKED face during a masked
+                # garment/object/anatomy edit (otherwise FaceDetailer re-paints the untouched face with
+                # the garment prompt, mutating the subject's identity!).
+                if (
+                    not is_video
+                    and plan.mode == "edit"
+                    and (used_auto_mask or mask_image_path is not None)
+                    and classify_edit_target(user_prompt, plan.auto_mask_label) != "head"
+                ):
+                    plan.params.detailer_mode = "off"
 
                 initial_params = plan.params.model_dump()
                 initial_params["modality"] = modality
@@ -4364,13 +4415,32 @@ class KronosOrchestrator:
                     if used_auto_mask and effective_input_image_path is not None:
                         with Image.open(effective_input_image_path) as src_img_meta:
                             src_size = src_img_meta.size
-                        effective_mask_path = mask_stack.enter_context(
-                            temporary_auto_mask(
-                                plan.auto_mask_boxes,
-                                image_size=src_size,
-                                temp_dir=self.settings.temp_dir,
+                        # Face-safe subject mask (SAM + face detector); VLM boxes are only a rough hint
+                        guard_mask_file = self.settings.temp_dir / f"kronos_guardmask_{gen_id[:10]}.png"
+                        try:
+                            edit_guard_report = (
+                                await build_guarded_mask(
+                                    self.settings,
+                                    effective_input_image_path,
+                                    plan.auto_mask_boxes,
+                                    kind=classify_edit_target(user_prompt, plan.auto_mask_label),
+                                    out_path=guard_mask_file,
+                                )
+                                or {}
                             )
-                        )
+                        except (OSError, ValueError):
+                            edit_guard_report = {}
+                        if edit_guard_report.get("ok") and guard_mask_file.exists():
+                            effective_mask_path = guard_mask_file
+                            mask_stack.callback(guard_mask_file.unlink, missing_ok=True)
+                        else:
+                            effective_mask_path = mask_stack.enter_context(
+                                temporary_auto_mask(
+                                    plan.auto_mask_boxes,
+                                    image_size=src_size,
+                                    temp_dir=self.settings.temp_dir,
+                                )
+                            )
                     exec_result = await self.image_engine.execute(
                         plan=plan,
                         generation_id=gen_id,
@@ -4379,6 +4449,27 @@ class KronosOrchestrator:
                         mask_image_path=effective_mask_path,
                         progress_callback=forward_comfy_progress,
                     )
+                    if (
+                        not is_video
+                        and plan.mode == "edit"
+                        and effective_input_image_path is not None
+                        and exec_result.output_path.exists()
+                    ):
+                        with contextlib.suppress(Exception):
+                            if used_auto_mask and effective_mask_path is not None:
+                                # Pixel lock: everything outside the mask is the untouched original
+                                edit_guard_report["pixel_lock"] = await asyncio.to_thread(
+                                    lock_unmasked_pixels,
+                                    effective_input_image_path,
+                                    exec_result.output_path,
+                                    effective_mask_path,
+                                )
+                            elif plan.image_engine == "flux_kontext" and effective_mask_path is None:
+                                edit_guard_report["canvas_restored"] = await asyncio.to_thread(
+                                    match_original_canvas,
+                                    effective_input_image_path,
+                                    exec_result.output_path,
+                                )
 
                 # ── Stage 5b: Video Realism QC Gate + Self-Correction Retry + Cinematic Finish ─
                 qc_metrics = VideoQCMetrics()
@@ -4843,6 +4934,8 @@ class KronosOrchestrator:
                         )
                     )
                     final_params["masked_inpaint"] = (mask_image_path is not None) or used_auto_mask
+                    if edit_guard_report:
+                        final_params["edit_guard"] = edit_guard_report
                     if used_auto_mask:
                         final_params["auto_masked"] = True
                         final_params["auto_mask_boxes"] = plan.auto_mask_boxes

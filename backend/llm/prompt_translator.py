@@ -30,6 +30,7 @@ from backend.core.profiles import (
     snap_video_dimension,
     snap_video_frames,
 )
+from backend.image_engine.edit_guard import classify_edit_target
 from backend.image_engine.mask_utils import validate_auto_mask_boxes
 from backend.llm.agent_guard import (
     AUTO_PROFILE_ID,
@@ -1260,11 +1261,25 @@ class PromptTranslator:
                 else "FLUX.1 Kontext Dev"
             )
         )
+        edit_target = (
+            classify_edit_target(intent.normalized_prompt if intent else "")
+            if mode == "edit"
+            else "other"
+        )
+        # FLUX.1 Kontext Dev preserves faces, hair occlusion, and scenery natively for clothing edits
+        # (SDXL T2I cropped inpainting hallucinates extra heads/props inside large garment boxes).
+        # Reserve VLM auto-masking for tiny surgical anatomy/accessory fixes or SDXL-only edits.
+        skip_automask_for_kontext_garment = (
+            image_engine == "flux_kontext"
+            and edit_target in ("top", "bottom")
+            and not (intent is not None and intent.wants_nude_or_undress)
+        )
         allow_auto_mask = (
             mode == "edit"
             and not has_mask
             and has_vision
             and not is_global_image_edit(intent.normalized_prompt if intent else "")
+            and not skip_automask_for_kontext_garment
         )
         if mode == "edit" and has_mask:
             mode_instructions = (
@@ -1286,8 +1301,10 @@ class PromptTranslator:
         elif mode == "edit":
             kontext_preservation = (
                 "- FLUX.1 KONTEXT PRESERVATION SYNTAX: Begin `positive_prompt` with explicit preservation "
-                "('Keep the exact same subject, identity, pose, and all unedited elements completely unchanged; "
-                "ONLY ...') followed strictly by the requested addition/modification.\n"
+                "('Keep the exact same subject, face, identity, hair, pose, lighting, background, and all "
+                "unedited elements completely unchanged; ONLY ...') followed strictly by the requested "
+                "garment/object addition or modification (natural folds, shadows, and hair draping naturally "
+                "over any new clothing).\n"
                 if image_engine == "flux_kontext"
                 else ""
             )
@@ -1910,6 +1927,12 @@ class PromptTranslator:
                 messages.append(ChatMessageInput(role=role, content=content[:800]))
 
         user_instruction = llm_prompt_text
+        if mode == "edit" and has_vision:
+            user_instruction += (
+                "\n[Visual anchor: inspect the attached image directly for the subject's real gender, face, "
+                "pose, clothing, and setting — ignore any ambiguous pronoun from translation; apply ONLY "
+                "the exact requested edit while keeping face, identity, hair, framing, and background untouched.]"
+            )
         if is_video_keyframe:
             user_instruction += (
                 "\n[System note: this is a clean opening keyframe for video animation. "
@@ -2570,11 +2593,18 @@ class PromptTranslator:
         auto_mask_boxes: list[list[int]] = []
         auto_mask_label = ""
         is_auto_masked = False
+        parsed_edit_target = classify_edit_target(user_prompt) if mode == "edit" else "other"
+        skip_kontext_garment_automask = (
+            image_engine == "flux_kontext"
+            and parsed_edit_target in ("top", "bottom")
+            and not intent.wants_nude_or_undress
+        )
         if (
             mode == "edit"
             and not has_mask
             and has_vision
             and not is_global_image_edit(user_prompt)
+            and not skip_kontext_garment_automask
         ):
             raw_boxes = raw_obj.get("edit_region_boxes") or raw_obj.get("boxes")
             raw_region_prompt = str(
@@ -2746,7 +2776,7 @@ class PromptTranslator:
                 extra_neg_guards.extend(SINGLE_SUBJECT_NEGATIVE_GUARDS)
             if effective_has_mask and not any(k in lowered_user for k in ("cara", "rostro", "cabeza", "pelo", "cabello", "ojos", "face", "head", "hair")):
                 extra_neg_guards.extend(
-                    ("extra head", "second face", "miniature person", "double head", "duplicate face")
+                    ("extra head", "second face", "miniature person", "double head", "duplicate face", "floating head", "pillow")
                 )
         if anatomy_plan.apply_foot_negative:
             extra_neg_guards.extend(SDXL_FOOT_NEGATIVE_GUARDS)

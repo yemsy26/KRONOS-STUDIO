@@ -421,7 +421,8 @@ class VRAMManager:
         ram_ok = snapshot.ram.ram_available_mb >= self.settings.ram_min_free_mb_for_comfy
 
         # Auto-recover from cached SDXL/FLUX models sitting in ComfyUI CPU RAM after light Ollama runs
-        if enforce_thresholds and not ram_ok:
+        # (also when VRAM is short: a previous SDXL/FLUX run often leaves weights resident in ComfyUI)
+        if enforce_thresholds and (not ram_ok or not vram_ok):
             await self.release_comfyui(free_memory=True)
             await asyncio.sleep(0.5)
             snapshot = await self.get_snapshot()

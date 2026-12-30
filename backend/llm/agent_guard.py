@@ -30,6 +30,10 @@ TYPO_CORRECTIONS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"\boptimo\s+prime\b", re.IGNORECASE), "Optimus Prime", "optimo prime -> Optimus Prime"),
     (re.compile(r"\btranforme\b", re.IGNORECASE), "Transformer", "tranforme -> Transformer"),
     (re.compile(r"\btranformer\b", re.IGNORECASE), "Transformer", "tranformer -> Transformer"),
+    (re.compile(r"\b(?:cenos|zenos|senios|ceno)\b", re.IGNORECASE), "senos", "cenos -> senos"),
+    (re.compile(r"\bmantenen\b", re.IGNORECASE), "mantén", "mantenen -> mantén"),
+    (re.compile(r"\bagregale\b", re.IGNORECASE), "agrégale", "agregale -> agrégale"),
+    (re.compile(r"\bdemas\b", re.IGNORECASE), "demás", "demas -> demás"),
     (re.compile(r"\bbot\s+esponja\b", re.IGNORECASE), "Bob Esponja", "bot esponja -> Bob Esponja"),
     (re.compile(r"\bbob\s+esponga\b", re.IGNORECASE), "Bob Esponja", "bob esponga -> Bob Esponja"),
     (re.compile(r"\bbobsponja\b", re.IGNORECASE), "Bob Esponja", "bobsponja -> Bob Esponja"),
@@ -183,6 +187,11 @@ SAFE_KNOWN_WORDS: frozenset[str] = frozenset(
 )
 
 WORD_TOKEN_RE = re.compile(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+")
+# Body/garment words that must never be "fuzzy-corrected" into unrelated vocabulary
+SAFE_KNOWN_WORDS = frozenset(
+    SAFE_KNOWN_WORDS
+    | {"senos", "seno", "pecho", "pechos", "busto", "torso", "agrégale", "agregale", "mantén", "manten", "brasier", "sujetador", "sudadera", "leggins", "calzas"}
+)
 VOCAB_LIST = sorted(SPANISH_VISUAL_VOCAB)
 
 
@@ -2250,7 +2259,10 @@ def resolve_autonomous_route(
         reason = f"Auto: SDXL Inpainting local (máscara bloqueada) + {brain_model}"
     elif has_input_image:
         targets_non_yolo_fix = any(cue in f" {low} " for cue in NON_YOLO_BODY_FIX_CUES)
-        if effective_nude and sdxl_available:
+        # Only force SDXL for unrestricted anatomy when the user is ASKING for nudity/undressing.
+        # Dressing or styling an already-nude source image ("agrégale una blusa / pantalón / ropa en los senos")
+        # MUST stay on FLUX.1 Kontext Dev so face, hair, pose, and background remain 100% intact!
+        if wants_nude and sdxl_available:
             image_engine = "sdxl_checkpoint"
             reason = (
                 f"Auto: SDXL Inpainting quirúrgico VLM (anatomía sin restricciones) + {brain_model}"
