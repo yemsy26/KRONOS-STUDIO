@@ -34,22 +34,33 @@ def _detect_primary_face(image: Any, model_path: Path) -> list[float] | None:
         return None
 
 
-def _keep_main_component(mask: Any, anchor_xy: tuple[int, int] | None) -> Any:
+def _refine_silhouette(mask: Any, anchor_xy: tuple[int, int] | None) -> Any:
+    """Keep main person component, fill all internal holes (hair/shirt creases), and smooth jagged edges."""
     import numpy as np
 
     try:
         from scipy import ndimage
 
         lab, n = ndimage.label(mask)
-        if n <= 1:
-            return mask
-        if anchor_xy is not None:
-            ax, ay = anchor_xy
-            if 0 <= ay < mask.shape[0] and 0 <= ax < mask.shape[1] and lab[ay, ax] > 0:
-                return lab == lab[ay, ax]
-        sizes = ndimage.sum(mask, lab, range(1, n + 1))
-        best = int(np.argmax(sizes)) + 1
-        return lab == best
+        if n > 1:
+            if anchor_xy is not None:
+                ax, ay = anchor_xy
+                if 0 <= ay < mask.shape[0] and 0 <= ax < mask.shape[1] and lab[ay, ax] > 0:
+                    mask = lab == lab[ay, ax]
+                else:
+                    sizes = ndimage.sum(mask, lab, range(1, n + 1))
+                    mask = lab == (int(np.argmax(sizes)) + 1)
+            else:
+                sizes = ndimage.sum(mask, lab, range(1, n + 1))
+                mask = lab == (int(np.argmax(sizes)) + 1)
+
+        # Morphological closing seals thin notches along arms/clothing/hairline, then fill all internal holes
+        struct = ndimage.generate_binary_structure(2, 2)
+        closed = ndimage.binary_closing(mask, structure=struct, iterations=4)
+        filled = ndimage.binary_fill_holes(closed)
+        # Re-open slightly by 1 px so closing does not bloat outside background corners
+        cleaned = ndimage.binary_opening(filled, structure=struct, iterations=1)
+        return ndimage.binary_fill_holes(cleaned)
     except Exception:  # noqa: BLE001
         return mask
 
@@ -107,7 +118,7 @@ def main() -> int:
             res = sam(img, points=[all_pts], labels=[all_lbl], device="cpu", verbose=False)
             if res and res[0].masks is not None:
                 cand = res[0].masks.data.cpu().numpy()[0] > 0.5
-                cand = _keep_main_component(cand, anchor_xy)
+                cand = _refine_silhouette(cand, anchor_xy)
                 cov = float(cand.sum()) / float(max(1, w * h))
                 if 0.08 <= cov <= 0.94:
                     alpha_np = cand
@@ -119,7 +130,8 @@ def main() -> int:
             cov = 1.0
         else:
             raw_a = Image.fromarray((alpha_np * 255).astype("uint8"), mode="L")
-            alpha_img = raw_a.filter(ImageFilter.GaussianBlur(1.4))
+            # Smooth anti-aliased edge feathering (removes jagged 256px SAM staircase on hair/clothes)
+            alpha_img = raw_a.filter(ImageFilter.GaussianBlur(2.2))
             cov = float(alpha_np.sum()) / float(max(1, w * h))
 
         rgba = img.convert("RGBA")

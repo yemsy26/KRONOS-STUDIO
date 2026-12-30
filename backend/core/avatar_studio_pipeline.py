@@ -15,6 +15,7 @@ import contextlib
 import hashlib
 import logging
 import re
+import shutil
 import time
 import unicodedata
 from datetime import UTC, datetime
@@ -798,9 +799,12 @@ async def run_avatar_studio_pipeline(
                     out_cutout_rgba=cutout_out,
                     out_neutral_rgb=neutral_out,
                 )
-                ref_for_bible = neutral_out if (cutout_report.get("ok") and neutral_out.exists()) else exec_res.output_path
+                # Brand-new avatars are ALREADY rendered on a clean uniform seamless gray studio backdrop!
+                # Keep that pristine un-carved studio image as the FLUX Kontext / LoRA reference (natural hair
+                # strands, zero SAM edge holes), while keeping the transparent `_cutout.png` intact in Bible!
+                shutil.copy2(exec_res.output_path, neutral_out)
+                ref_for_bible = neutral_out
                 if cutout_report.get("ok") and cutout_out.exists():
-                    output_source_path = cutout_out
                     cutout_rgba_path = cutout_out
                 saved_ent = orch.series_bible.upsert_entity(
                     name=avatar_name,
@@ -817,11 +821,13 @@ async def run_avatar_studio_pipeline(
                 await end_stage(
                     st_cut2,
                     "avatar_cutout",
-                    f"Avatar '{saved_avatar_name}' guardado sin fondo en Biblia → Elenco.",
+                    f"Avatar '{saved_avatar_name}' guardado en Biblia → Elenco (referencia limpia + PNG sin fondo).",
                     details=cutout_report,
                 )
 
             organized_title = saved_avatar_name or display_prompt
+            # For brand-new avatars, show the clean studio portrait in chat (natural hair & zero cutout notches)
+            # while keeping `<slug>_cutout.png` persisted in `data/series_bible/` for the "PNG sin fondo" button!
             final_img_path, final_rel_path = move_file_into_organized_folder(
                 src_path=output_source_path,
                 data_dir=orch.settings.data_path,
@@ -829,10 +835,6 @@ async def run_avatar_studio_pipeline(
                 title_or_prompt=organized_title,
                 gen_id=gen_id,
             )
-            # Clean raw ComfyUI output if we moved the cutout instead of exec_res.output_path
-            if output_source_path != exec_res.output_path and exec_res.output_path.exists():
-                with contextlib.suppress(OSError):
-                    exec_res.output_path.unlink()
 
             sha = hashlib.sha256(final_img_path.read_bytes()).hexdigest()
             output_asset = orch.repo.create_asset(
