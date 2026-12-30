@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -49,6 +50,7 @@ from backend.audio_engine.staging import (
 )
 from backend.audio_engine.timeline import DialogueTooLong, PreparedAudio, fit_dialogue, wan_frames
 from backend.config import Settings, get_settings
+from backend.core.avatar_lora_pipeline import detect_train_lora_command
 from backend.core.avatar_studio_pipeline import (
     detect_avatar_studio_auto_request,
     parse_avatar_studio_config,
@@ -298,6 +300,7 @@ class KronosOrchestrator:
         voice_bank: ChatVoiceBank | None = None,
         series_bible: SeriesBibleStore | None = None,
         chat_showrunner: ChatShowrunnerStore | None = None,
+        lora_trainer_starter: Callable[[str], dict[str, Any]] | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.repo = repository
@@ -322,6 +325,7 @@ class KronosOrchestrator:
         self.voice_bank: ChatVoiceBank = voice_bank or ChatVoiceBank(
             self.settings.data_path / "voices"
         )
+        self._lora_trainer_starter = lora_trainer_starter
 
         self._active_generation_id: str | None = None
         self._cancel_requested_for: set[str] = set()
@@ -2300,7 +2304,64 @@ class KronosOrchestrator:
         if not mask_asset_id and publishing.export_only(user_prompt):
             return await self._export_existing(chat, user_prompt, input_asset, progress_callback)
 
-        known_entity_names = tuple(e.name for e in self.series_bible.list_entities())
+        known_entities = self.series_bible.list_entities()
+        known_entity_names = tuple(e.name for e in known_entities)
+        if not mask_asset_id and not input_is_video and self._lora_trainer_starter is not None:
+            lora_target = detect_train_lora_command(user_prompt, known_entities)
+            if lora_target is not None:
+                started_t = time.perf_counter()
+                user_msg_l = self.repo.add_message(
+                    chat_id=chat_id,
+                    role="user",
+                    content=user_prompt.strip(),
+                )
+                lora_st = self._lora_trainer_starter(lora_target.slug)
+                assistant_msg_l = self.repo.add_message(
+                    chat_id=chat_id,
+                    role="assistant",
+                    content=(
+                        f"Entrenamiento LoRA iniciado para **{lora_target.name}** "
+                        f"({lora_st.get('dataset_total', 12)} ángulos + {lora_st.get('total_steps', 280)} pasos en "
+                        f"`{lora_st.get('checkpoint_name', 'SDXL')}`). "
+                        "Sigue el progreso en vivo desde **Biblia → Elenco** o en **Estilo: Estudio de Avatar**."
+                    ),
+                )
+                params_l = {
+                    "lora_training_started": True,
+                    "avatar_slug": lora_target.slug,
+                    "avatar_name": lora_target.name,
+                    "lora_status": lora_st,
+                }
+                gen_l = self.repo.create_generation(
+                    chat_id=chat_id,
+                    user_message_id=user_msg_l["id"],
+                    modality="image",
+                    mode="t2i",
+                    engine_name="avatar_lora_trainer",
+                    checkpoint_name=str(lora_st.get("checkpoint_name") or ""),
+                    brain_provider=chat["brain_provider"],
+                    brain_model=chat["brain_model"] or "",
+                    profile_id=chat["profile_id"],
+                    params=params_l,
+                )
+                total_ms_l = int((time.perf_counter() - started_t) * 1000)
+                self.repo.update_generation(
+                    gen_l["id"],
+                    status="completed",
+                    assistant_message_id=assistant_msg_l["id"],
+                    params=params_l,
+                    total_duration_ms=total_ms_l,
+                    completed=True,
+                )
+                return OrchestrationResult(
+                    generation=self.repo.get_generation(gen_l["id"]),
+                    user_message=user_msg_l,
+                    assistant_message=assistant_msg_l,
+                    input_asset=None,
+                    output_asset=None,
+                    total_duration_ms=total_ms_l,
+                )
+
         save_entity_cmd = detect_explicit_save_entity_command(user_prompt)
         if (
             save_entity_cmd is not None

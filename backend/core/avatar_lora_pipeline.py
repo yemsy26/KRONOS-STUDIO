@@ -14,8 +14,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import secrets
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -23,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel
 
 from backend.config import Settings
+from backend.db.series_bible import SeriesEntity
 from backend.image_engine.avatar_cutout import extract_avatar_cutout
 from backend.llm.base import GenerationParams, PromptPlan
 
@@ -108,6 +111,42 @@ class LoraTrainingStatus(BaseModel):
     started_at: float = 0.0
 
 
+_TRAIN_LORA_VERB_RE = re.compile(
+    r"\b(?:entrena(?:r)?|reentrena(?:r)?|re-?entrena(?:r)?|crea(?:r)?|genera(?:r)?|prepara(?:r)?)\b",
+    re.IGNORECASE,
+)
+_TRAIN_LORA_NOUN_RE = re.compile(r"\blora\b", re.IGNORECASE)
+
+
+def detect_train_lora_command(
+    user_prompt: str,
+    characters: list[SeriesEntity],
+) -> SeriesEntity | None:
+    """Detect explicit Auto chat commands like 'Entrena el LoRA de Camila Vega'."""
+    raw = (user_prompt or "").strip()
+    if not raw or len(raw) > 220:
+        return None
+    if not (_TRAIN_LORA_VERB_RE.search(raw) and _TRAIN_LORA_NOUN_RE.search(raw)):
+        return None
+    plain = "".join(
+        ch for ch in unicodedata.normalize("NFD", raw.lower()) if not unicodedata.combining(ch)
+    )
+    padded = f" {plain} "
+    # Match longest character name first so multi-word names win cleanly
+    ordered = sorted(
+        (c for c in characters if c.kind == "character" and c.reference_image_path),
+        key=lambda c: len(c.name),
+        reverse=True,
+    )
+    for ent in ordered:
+        ent_plain = "".join(
+            ch for ch in unicodedata.normalize("NFD", ent.name.lower()) if not unicodedata.combining(ch)
+        ).strip()
+        if len(ent_plain) >= 3 and re.search(rf"\b{re.escape(ent_plain)}\b", padded):
+            return ent
+    return None
+
+
 def list_local_lora_files(settings: Settings) -> list[dict[str, Any]]:
     """List local `.safetensors` LoRA files in ComfyUI's `loras/` folder (excluding internal speed LoRAs)."""
     loras_dir = settings.comfyui_models_root / "loras"
@@ -169,10 +208,11 @@ class AvatarLoraTrainerManager:
         rank: int = 16,
         resolution: int = 768,
         angle_count: int = 12,
+        allow_from_chat: bool = False,
     ) -> dict[str, Any]:
         if self.is_running():
             raise RuntimeError("Ya hay un entrenamiento de LoRA en curso. Espera a que termine o cancélalo.")
-        if container.jobs.active_job is not None:
+        if not allow_from_chat and container.jobs.active_job is not None:
             raise RuntimeError("Hay una generación activa en GPU. Espera a que termine antes de entrenar un LoRA.")
 
         ent = container.series_bible.get_by_slug(avatar_slug)

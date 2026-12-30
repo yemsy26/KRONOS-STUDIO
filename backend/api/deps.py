@@ -196,6 +196,7 @@ class AppContainer:
             self.vram.comfy_url = lambda: self.image_engine.base_url
         self.translation_bridge = LocalTranslationBridge(self.settings)
         self.translator = PromptTranslator(translation_bridge=self.translation_bridge)
+        self.lora_trainer = AvatarLoraTrainerManager()
         self.orchestrator = KronosOrchestrator(
             repository=self.repo,
             settings=self.settings,
@@ -206,9 +207,13 @@ class AppContainer:
             image_engine=self.image_engine,
             series_bible=self.series_bible,
             chat_showrunner=self.chat_showrunner,
+            lora_trainer_starter=lambda slug: self.lora_trainer.start_training(
+                container=self,
+                avatar_slug=slug,
+                allow_from_chat=True,
+            ),
         )
         self.jobs = JobStreamManager(self.orchestrator)
-        self.lora_trainer = AvatarLoraTrainerManager()
 
     async def shutdown(self) -> None:
         self.lora_trainer.request_cancel()

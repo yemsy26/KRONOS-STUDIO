@@ -25,6 +25,7 @@ import { api } from "../api";
 import type {
   CreatorPresetsPayload,
   DailyShowrunnerState,
+  LoraTrainingStatus,
   SeriesEntityRecord,
   SeriesEpisodeRecord,
   SeriesVoiceRecord,
@@ -33,6 +34,9 @@ import type {
 interface SeriesBibleDrawerProps {
   onClose: () => void;
   onInsertPrompt: (snippet: string) => void;
+  loraTrainingStatus?: LoraTrainingStatus | null;
+  onStartLoraTraining?: (slug: string, checkpointName?: string, steps?: number) => void;
+  onCancelLoraTraining?: () => void;
 }
 
 type DrawerTab = "entities" | "voices" | "daily" | "seasons";
@@ -47,7 +51,19 @@ const SOURCE_LABELS: Record<SeriesVoiceRecord["source_kind"], { label: string; c
 
 const MAX_RECORD_SECONDS = 14;
 
-export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawerProps) {
+export function SeriesBibleDrawer({
+  onClose,
+  onInsertPrompt,
+  loraTrainingStatus = null,
+  onStartLoraTraining,
+  onCancelLoraTraining,
+}: SeriesBibleDrawerProps) {
+  const loraBusy = Boolean(
+    loraTrainingStatus &&
+      (loraTrainingStatus.state === "preparing_dataset" ||
+        loraTrainingStatus.state === "training" ||
+        loraTrainingStatus.state === "saving"),
+  );
   const [tab, setTab] = useState<DrawerTab>("entities");
   const [entities, setEntities] = useState<SeriesEntityRecord[]>([]);
   const [voices, setVoices] = useState<SeriesVoiceRecord[]>([]);
@@ -847,6 +863,52 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                 )}
               </div>
 
+              {loraBusy && loraTrainingStatus && (
+                <div className="space-y-1.5 rounded-xl border border-fuchsia-500/40 bg-fuchsia-500/10 p-3 text-[11px] text-fuchsia-100">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium">
+                      LoRA ({loraTrainingStatus.avatar_name}): {loraTrainingStatus.message}
+                    </span>
+                    {onCancelLoraTraining && (
+                      <button
+                        type="button"
+                        onClick={onCancelLoraTraining}
+                        className="rounded border border-rose-400/50 bg-rose-500/20 px-2 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/30"
+                      >
+                        Cancelar
+                      </button>
+                    )}
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-900">
+                    <div
+                      className="h-full bg-fuchsia-400 transition-all duration-300"
+                      style={{
+                        width: `${
+                          loraTrainingStatus.state === "preparing_dataset"
+                            ? Math.max(
+                                6,
+                                Math.round(
+                                  (loraTrainingStatus.dataset_done /
+                                    Math.max(1, loraTrainingStatus.dataset_total)) *
+                                    45,
+                                ),
+                              )
+                            : Math.min(
+                                100,
+                                45 +
+                                  Math.round(
+                                    (loraTrainingStatus.step /
+                                      Math.max(1, loraTrainingStatus.total_steps)) *
+                                      55,
+                                  ),
+                              )
+                        }%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
               {entities.length === 0 ? (
                 <div className="rounded-xl border border-slate-800/80 bg-[#090b10] p-5 text-center text-xs text-slate-400">
                   <p className="font-medium text-slate-300">Sin personajes ni escenarios guardados</p>
@@ -898,7 +960,14 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
-                          <p className="truncate text-xs font-semibold text-slate-100">{ent.name}</p>
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <p className="truncate text-xs font-semibold text-slate-100">{ent.name}</p>
+                            {isChar && ent.lora_ready && (
+                              <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300">
+                                LoRA listo
+                              </span>
+                            )}
+                          </div>
                           <span
                             className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
                               isChar
@@ -1043,6 +1112,18 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                         )}
 
                         <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                          {isChar && ent.image_url && onStartLoraTraining && (
+                            <button
+                              type="button"
+                              disabled={loraBusy}
+                              onClick={() => onStartLoraTraining(ent.slug, ent.lora_checkpoint || "", 280)}
+                              className="inline-flex items-center gap-1 rounded-md border border-fuchsia-500/45 bg-fuchsia-500/15 px-2 py-1 text-[11px] font-medium text-fuchsia-200 transition hover:bg-fuchsia-500/25 disabled:opacity-40"
+                              title="Genera 12 ángulos y entrena el LoRA SDXL de este avatar en local"
+                            >
+                              <Wand2 className="h-3 w-3" />
+                              {ent.lora_ready ? "Re-entrenar LoRA" : "Entrenar LoRA"}
+                            </button>
+                          )}
                           {isChar && (ent.niche_es || ent.persona_archetype) && (
                             <button
                               type="button"

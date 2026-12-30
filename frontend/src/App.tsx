@@ -407,7 +407,12 @@ export function App() {
             const latestThread = await api.getChatThread(job.chat_id);
             const lastGen = latestThread.generations[latestThread.generations.length - 1];
             const gParams = (lastGen?.params ?? {}) as Record<string, unknown>;
-            if (gParams.avatar_studio && gParams.is_new_avatar && typeof gParams.avatar_slug === "string" && gParams.avatar_slug) {
+            if (
+              gParams.avatar_studio &&
+              gParams.is_new_avatar &&
+              typeof gParams.avatar_slug === "string" &&
+              gParams.avatar_slug
+            ) {
               const newSlug = gParams.avatar_slug;
               setAvatarStudioConfig((prev) => ({
                 ...prev,
@@ -415,6 +420,10 @@ export function App() {
                 avatar_name: "",
                 create_new_reference: false,
               }));
+            }
+            if (gParams.lora_training_started) {
+              const st = await api.getLoraTrainingStatus();
+              setLoraTrainingStatus(st);
             }
           } catch {
             // non-fatal avatar list refresh
@@ -1155,6 +1164,9 @@ export function App() {
           <SeriesBibleDrawer
             onClose={() => setShowSeriesBible(false)}
             onInsertPrompt={(snippet) => setPrompt(snippet)}
+            loraTrainingStatus={loraTrainingStatus}
+            onStartLoraTraining={(slug, ckpt, steps) => void handleStartLoraTraining(slug, ckpt, steps)}
+            onCancelLoraTraining={() => void handleCancelLoraTraining()}
           />
         )}
 

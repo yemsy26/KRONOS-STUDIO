@@ -11,7 +11,11 @@ from PIL import Image
 
 from backend.api.deps import AppContainer
 from backend.config import Settings
-from backend.core.avatar_lora_pipeline import TRAINING_ANGLE_RECIPES, list_local_lora_files
+from backend.core.avatar_lora_pipeline import (
+    TRAINING_ANGLE_RECIPES,
+    detect_train_lora_command,
+    list_local_lora_files,
+)
 from backend.core.avatar_studio_pipeline import (
     AvatarStudioConfig,
     validate_avatar_studio_policy,
@@ -86,6 +90,9 @@ def test_series_bible_lora_persistence_and_explicit_policy(tmp_path: Path) -> No
     Image.new("RGB", (128, 128), (226, 228, 232)).save(src)
     ent = bible.upsert_entity(name="Camila Vega", kind="character", source_image_path=src)
     assert ent.lora_filename == ""
+    assert detect_train_lora_command("Entrena el LoRA de Camila Vega", [ent]) is ent
+    assert detect_train_lora_command("Entrenar lora para Camila Vega", [ent]) is ent
+    assert detect_train_lora_command("Foto de Camila Vega en la playa", [ent]) is None
 
     updated = bible.assign_lora_to_entity(
         ent.slug,
