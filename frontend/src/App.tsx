@@ -173,6 +173,7 @@ export function App() {
   const [avatarStudioEntities, setAvatarStudioEntities] = useState<SeriesEntityRecord[]>([]);
   const [avatarStudioPresets, setAvatarStudioPresets] = useState<AvatarStudioPresetsPayload | null>(null);
   const [loraTrainingStatus, setLoraTrainingStatus] = useState<LoraTrainingStatus | null>(null);
+  const [dismissedLoraJobId, setDismissedLoraJobId] = useState<string>("");
   const [avatarStudioConfig, setAvatarStudioConfig] = useState<AvatarStudioParams>({
     avatar_slug: "",
     avatar_name: "",
@@ -271,6 +272,7 @@ export function App() {
         checkpoint_name: checkpointName || "",
         steps,
       });
+      setDismissedLoraJobId("");
       setLoraTrainingStatus(st);
       showNotice("info", st.message || "Entrenamiento LoRA iniciado en GPU local.");
     } catch (err) {
@@ -422,12 +424,22 @@ export function App() {
               }));
             }
             if (gParams.lora_training_started) {
+              setDismissedLoraJobId("");
               const st = await api.getLoraTrainingStatus();
               setLoraTrainingStatus(st);
             }
           } catch {
             // non-fatal avatar list refresh
           }
+          // Always sync live LoRA status after any chat turn in case a background training job started
+          void api
+            .getLoraTrainingStatus()
+            .then((st) => {
+              if (st && st.state !== "idle") {
+                setLoraTrainingStatus(st);
+              }
+            })
+            .catch(() => undefined);
         }
         if (kind === "error" && message) {
           showNotice("error", message);
@@ -469,12 +481,16 @@ export function App() {
     let mounted = true;
     void (async () => {
       try {
-        const [{ models }, existingChats, runningJob] = await Promise.all([
+        const [{ models }, existingChats, runningJob, loraSt] = await Promise.all([
           refreshSystem(),
           loadChats(""),
           api.getActiveJob(),
+          api.getLoraTrainingStatus().catch(() => null),
         ]);
         if (!mounted) return;
+        if (loraSt && loraSt.state !== "idle") {
+          setLoraTrainingStatus(loraSt);
+        }
 
         if (existingChats.length > 0) {
           await loadThread(existingChats[0].id);
@@ -556,6 +572,14 @@ export function App() {
       if (now - lastRefreshAt < 5000) return;
       lastRefreshAt = now;
       void refreshSystem().catch(() => undefined);
+      void api
+        .getLoraTrainingStatus()
+        .then((st) => {
+          if (st && st.state !== "idle") {
+            setLoraTrainingStatus(st);
+          }
+        })
+        .catch(() => undefined);
     };
     window.addEventListener("focus", maybeRefresh);
     document.addEventListener("visibilitychange", maybeRefresh);
@@ -1077,6 +1101,132 @@ export function App() {
             }
           }}
         />
+
+        {loraTrainingStatus &&
+          loraTrainingStatus.state !== "idle" &&
+          (loraTrainingActive || loraTrainingStatus.job_id !== dismissedLoraJobId) && (
+            <div
+              className={`border-t px-5 py-2.5 text-xs ${
+                loraTrainingActive
+                  ? "border-fuchsia-500/35 bg-fuchsia-500/10 text-fuchsia-100"
+                  : loraTrainingStatus.state === "completed"
+                    ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-100"
+                    : "border-rose-500/35 bg-rose-500/10 text-rose-100"
+              }`}
+            >
+              <div className="mx-auto max-w-4xl space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold">
+                      {loraTrainingActive
+                        ? `Entrenando LoRA · ${loraTrainingStatus.avatar_name}`
+                        : loraTrainingStatus.state === "completed"
+                          ? `LoRA listo · ${loraTrainingStatus.avatar_name}`
+                          : loraTrainingStatus.state === "cancelled"
+                            ? `Entrenamiento LoRA cancelado · ${loraTrainingStatus.avatar_name}`
+                            : `Error entrenando LoRA · ${loraTrainingStatus.avatar_name}`}
+                    </span>
+                    <span className="text-[11px] opacity-90">
+                      {loraTrainingStatus.error || loraTrainingStatus.message}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {loraTrainingActive ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelLoraTraining()}
+                        className="rounded-md border border-rose-400/50 bg-rose-500/20 px-2.5 py-0.5 text-[11px] font-medium text-rose-200 hover:bg-rose-500/30"
+                      >
+                        Cancelar
+                      </button>
+                    ) : (
+                      <>
+                        {loraTrainingStatus.state === "completed" && loraTrainingStatus.avatar_slug && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAutoMode(true);
+                              setCreativeFormat("avatar_studio");
+                              try {
+                                window.localStorage.setItem(STORAGE_KEY_CREATIVE_FORMAT, "avatar_studio");
+                              } catch {
+                                // ignore storage errors
+                              }
+                              setAvatarStudioConfig((prev) => ({
+                                ...prev,
+                                avatar_slug: loraTrainingStatus.avatar_slug,
+                                avatar_name: "",
+                                create_new_reference: false,
+                                content_level: "explicito",
+                              }));
+                              setDismissedLoraJobId(loraTrainingStatus.job_id);
+                              void refreshAvatarStudioEntities();
+                            }}
+                            className="rounded-md border border-emerald-400/50 bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/30"
+                          >
+                            Usar en Estudio de Avatar
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setDismissedLoraJobId(loraTrainingStatus.job_id)}
+                          className="rounded p-0.5 opacity-75 hover:opacity-100"
+                          title="Ocultar aviso"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+                {loraTrainingActive && (
+                  <div className="space-y-1">
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-900/90">
+                      <div
+                        className="h-full bg-fuchsia-400 transition-all duration-300"
+                        style={{
+                          width: `${
+                            loraTrainingStatus.state === "preparing_dataset"
+                              ? Math.max(
+                                  5,
+                                  Math.round(
+                                    (loraTrainingStatus.dataset_done /
+                                      Math.max(1, loraTrainingStatus.dataset_total)) *
+                                      45,
+                                  ),
+                                )
+                              : Math.min(
+                                  100,
+                                  45 +
+                                    Math.round(
+                                      (loraTrainingStatus.step /
+                                        Math.max(1, loraTrainingStatus.total_steps)) *
+                                        55,
+                                    ),
+                                )
+                          }%`,
+                        }}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 text-[10px] text-fuchsia-200/85">
+                      <span>
+                        Ángulos: {loraTrainingStatus.dataset_done}/{loraTrainingStatus.dataset_total}
+                      </span>
+                      <span>
+                        Pasos: {loraTrainingStatus.step}/{loraTrainingStatus.total_steps}
+                      </span>
+                      {loraTrainingStatus.checkpoint_name && (
+                        <span>Base: {loraTrainingStatus.checkpoint_name}</span>
+                      )}
+                      {loraTrainingStatus.vram_peak_mb > 0 && (
+                        <span>Pico VRAM: {Math.round(loraTrainingStatus.vram_peak_mb)} MiB</span>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
         <Composer
           prompt={prompt}

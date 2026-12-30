@@ -322,6 +322,36 @@ def _compose_shoot_brief_es(config: AvatarStudioConfig, user_prompt: str, avatar
     return f"Sesión fotográfica con el avatar ficticio adulto {avatar_name}. " + ". ".join(parts) + "."
 
 
+def resolve_avatar_sdxl_checkpoint(
+    settings: Any,
+    *,
+    content_level: str,
+    requested_checkpoint: str = "",
+    entity_lora_checkpoint: str = "",
+) -> str:
+    """Choose the best SDXL checkpoint for Avatar Studio, upgrading to an adult checkpoint in Explicit mode."""
+    prefer_adult = content_level == "explicito"
+    req = (requested_checkpoint or "").strip()
+    if req:
+        return str(settings.select_sdxl_checkpoint(prefer_adult=prefer_adult, preferred_checkpoint=req))
+
+    ent_ckpt = (entity_lora_checkpoint or "").strip()
+    if (
+        prefer_adult
+        and ent_ckpt
+        and not settings.is_adult_sdxl_checkpoint(ent_ckpt)
+        and any(settings.is_adult_sdxl_checkpoint(c) for c in settings.list_local_sdxl_checkpoints())
+    ):
+        ent_ckpt = ""
+
+    return str(
+        settings.select_sdxl_checkpoint(
+            prefer_adult=prefer_adult,
+            preferred_checkpoint=ent_ckpt,
+        )
+    )
+
+
 async def run_avatar_studio_pipeline(
     orch: KronosOrchestrator,
     *,
@@ -388,13 +418,11 @@ async def run_avatar_studio_pipeline(
     )
     selected_sdxl_ckpt = ""
     if use_sdxl_lora_mode:
-        pref_ckpt = (
-            avatar_config.sdxl_checkpoint
-            or (matched_entity.lora_checkpoint if matched_entity is not None else "")
-        )
-        selected_sdxl_ckpt = orch.settings.select_sdxl_checkpoint(
-            prefer_adult=(avatar_config.content_level == "explicito"),
-            preferred_checkpoint=pref_ckpt,
+        selected_sdxl_ckpt = resolve_avatar_sdxl_checkpoint(
+            orch.settings,
+            content_level=avatar_config.content_level,
+            requested_checkpoint=avatar_config.sdxl_checkpoint,
+            entity_lora_checkpoint=(matched_entity.lora_checkpoint if matched_entity is not None else ""),
         )
 
     if is_new_avatar:

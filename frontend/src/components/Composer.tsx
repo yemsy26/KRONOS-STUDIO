@@ -1275,8 +1275,8 @@ export function Composer({
                       disabled={isGenerating}
                       value={
                         avCfg.sdxl_checkpoint ||
-                        selectedAvatarEntity.lora_checkpoint ||
                         avatarStudioPresets?.default_sdxl_checkpoint ||
+                        selectedAvatarEntity.lora_checkpoint ||
                         ""
                       }
                       onChange={(e) =>
@@ -1347,8 +1347,8 @@ export function Composer({
                         onStartLoraTraining(
                           selectedAvatarEntity.slug,
                           avCfg.sdxl_checkpoint ||
-                            selectedAvatarEntity.lora_checkpoint ||
-                            avatarStudioPresets?.default_sdxl_checkpoint,
+                            avatarStudioPresets?.default_sdxl_checkpoint ||
+                            selectedAvatarEntity.lora_checkpoint,
                           280,
                         )
                       }

@@ -413,11 +413,16 @@ function AssistantGenerationCard({
   const isZImage =
     !isVideo &&
     (gen?.engine_name === "comfyui_z_image_turbo" || gen?.params?.image_engine === "z_image_turbo");
+  const isLoraTrainer =
+    gen?.engine_name === "avatar_lora_trainer" || Boolean(gen?.params?.lora_training_started);
   const isSdxl =
     !isVideo &&
     !isZImage &&
+    !isLoraTrainer &&
     (gen?.engine_name === "comfyui_sdxl" || gen?.params?.image_engine === "sdxl_checkpoint");
-  const engineShortName = isHybridSeries
+  const engineShortName = isLoraTrainer
+    ? "Entrenador LoRA SDXL"
+    : isHybridSeries
     ? "KRONOS Serie Híbrida"
     : isStitched
       ? "FFmpeg Concat"
@@ -461,17 +466,19 @@ function AssistantGenerationCard({
                       : "bg-slate-800 text-amber-300"
                 }`}
               >
-                {isVideo
-                  ? isStitched
-                    ? videoModeLabel
-                    : `${isA14bCine ? "Wan 2.2 Cine 14B" : "Wan 2.2 5B"} · ${videoModeLabel}`
-                  : isSdxl
-                    ? gen.mode === "edit"
-                      ? "SDXL Img2Img"
-                      : "T2I SDXL"
-                    : gen.mode === "edit"
-                      ? "Edición Kontext"
-                      : "T2I Kontext"}
+                {isLoraTrainer
+                  ? "Entrenador LoRA"
+                  : isVideo
+                    ? isStitched
+                      ? videoModeLabel
+                      : `${isA14bCine ? "Wan 2.2 Cine 14B" : "Wan 2.2 5B"} · ${videoModeLabel}`
+                    : isSdxl
+                      ? gen.mode === "edit"
+                        ? "SDXL Img2Img"
+                        : "T2I SDXL"
+                      : gen.mode === "edit"
+                        ? "Edición Kontext"
+                        : "T2I Kontext"}
               </span>
               <span className="rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-400">
                 {profileLabel}
@@ -910,28 +917,30 @@ function AssistantGenerationCard({
               </div>
             )}
 
-            <div>
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-semibold tracking-wider text-emerald-400 uppercase">
-                  Prompt Positivo enviado a ComfyUI ({engineShortName})
-                </span>
-                <button
-                  type="button"
-                  onClick={() => copyText("pos", gen.positive_prompt)}
-                  className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-slate-200"
-                >
-                  {copiedKey === "pos" ? (
-                    <Check className="h-3 w-3 text-emerald-400" />
-                  ) : (
-                    <Copy className="h-3 w-3" />
-                  )}
-                  Copiar
-                </button>
+            {gen.positive_prompt && (
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-semibold tracking-wider text-emerald-400 uppercase">
+                    Prompt Positivo enviado a ComfyUI ({engineShortName})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => copyText("pos", gen.positive_prompt)}
+                    className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-slate-200"
+                  >
+                    {copiedKey === "pos" ? (
+                      <Check className="h-3 w-3 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    Copiar
+                  </button>
+                </div>
+                <p className="mt-1 rounded-lg border border-slate-800 bg-[#10141d] p-2.5 font-mono text-[11px] leading-relaxed text-slate-200">
+                  {gen.positive_prompt}
+                </p>
               </div>
-              <p className="mt-1 rounded-lg border border-slate-800 bg-[#10141d] p-2.5 font-mono text-[11px] leading-relaxed text-slate-200">
-                {gen.positive_prompt}
-              </p>
-            </div>
+            )}
 
             {gen.negative_prompt && (
               <div>

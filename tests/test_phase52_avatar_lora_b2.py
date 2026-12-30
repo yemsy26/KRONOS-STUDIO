@@ -166,6 +166,28 @@ def test_lora_rest_endpoints_and_local_lora_listing(tmp_path: Path) -> None:
         settings.select_sdxl_checkpoint(prefer_adult=True, preferred_checkpoint="custom_sdxl.safetensors")
         == "custom_sdxl.safetensors"
     )
+    from backend.core.avatar_studio_pipeline import resolve_avatar_sdxl_checkpoint
+
+    # Even if an avatar's LoRA was trained earlier on a general checkpoint, Explicit mode upgrades automatically
+    assert (
+        resolve_avatar_sdxl_checkpoint(
+            settings,
+            content_level="explicito",
+            requested_checkpoint="",
+            entity_lora_checkpoint="custom_sdxl.safetensors",
+        )
+        == "lustifySDXLNSFW_v4.safetensors"
+    )
+    # Explicit user override is still honored
+    assert (
+        resolve_avatar_sdxl_checkpoint(
+            settings,
+            content_level="explicito",
+            requested_checkpoint="custom_sdxl.safetensors",
+            entity_lora_checkpoint="lustifySDXLNSFW_v4.safetensors",
+        )
+        == "custom_sdxl.safetensors"
+    )
 
     container = AppContainer(settings=settings)
     app = create_app(container=container)
