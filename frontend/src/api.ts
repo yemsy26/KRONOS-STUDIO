@@ -207,6 +207,9 @@ export const api = {
     const data = await requestJson<{ entities: SeriesEntityRecord[] }>("/api/series/entities");
     return data.entities;
   },
+  getCreatorPresets: async (): Promise<import("./types").CreatorPresetsPayload> => {
+    return requestJson<import("./types").CreatorPresetsPayload>("/api/series/creator-presets");
+  },
   deleteSeriesEntity: (slug: string) =>
     requestJson<{ deleted: boolean; slug: string }>(
       `/api/series/entities/${encodeURIComponent(slug)}`,
@@ -229,6 +232,11 @@ export const api = {
   createSeriesEntity: async (payload: {
     name: string;
     personality_es?: string;
+    persona_archetype?: string;
+    speech_style_es?: string;
+    niche_es?: string;
+    scenario_preset?: string;
+    platform_target?: string;
     gender?: "female" | "male" | "neutral";
     voice_slug?: string;
     avatar?: File | null;
@@ -236,6 +244,11 @@ export const api = {
     const form = new FormData();
     form.append("name", payload.name);
     form.append("personality_es", payload.personality_es ?? "");
+    form.append("persona_archetype", payload.persona_archetype ?? "");
+    form.append("speech_style_es", payload.speech_style_es ?? "");
+    form.append("niche_es", payload.niche_es ?? "");
+    form.append("scenario_preset", payload.scenario_preset ?? "");
+    form.append("platform_target", payload.platform_target ?? "TikTok");
     form.append("gender", payload.gender ?? "neutral");
     form.append("voice_slug", payload.voice_slug ?? "");
     form.append("kind", "character");
@@ -252,6 +265,11 @@ export const api = {
     entitySlug: string,
     payload: {
       personality_es?: string;
+      persona_archetype?: string;
+      speech_style_es?: string;
+      niche_es?: string;
+      scenario_preset?: string;
+      platform_target?: string;
       gender?: "female" | "male" | "neutral";
       voice_slug?: string | null;
       update_voice?: boolean;

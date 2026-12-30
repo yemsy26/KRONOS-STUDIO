@@ -92,6 +92,11 @@ class SeriesEntity(BaseModel):
     voice_speaker_id: str = ""
     voice_description: str = ""
     personality_es: str = ""
+    persona_archetype: str = ""
+    speech_style_es: str = ""
+    niche_es: str = ""
+    scenario_preset: str = ""
+    platform_target: str = "TikTok"
     gender: Literal["female", "male", "neutral"] = "neutral"
     chat_id: str | None = None
     created_at: str = ""
@@ -167,6 +172,7 @@ class SeriesBibleStore:
         gender: Literal["female", "male", "neutral"] = (
             raw_gender if raw_gender in ("female", "male", "neutral") else "neutral"  # type: ignore[assignment]
         )
+        row_d = dict(row)
         return SeriesEntity(
             id=str(row["id"]),
             name=str(row["name"]),
@@ -177,7 +183,12 @@ class SeriesBibleStore:
             presenter_loop_path=str(row["presenter_loop_path"] or ""),
             voice_speaker_id=str(row["voice_speaker_id"] or ""),
             voice_description=str(row["voice_description"] or ""),
-            personality_es=str(dict(row).get("personality_es") or ""),
+            personality_es=str(row_d.get("personality_es") or ""),
+            persona_archetype=str(row_d.get("persona_archetype") or ""),
+            speech_style_es=str(row_d.get("speech_style_es") or ""),
+            niche_es=str(row_d.get("niche_es") or ""),
+            scenario_preset=str(row_d.get("scenario_preset") or ""),
+            platform_target=str(row_d.get("platform_target") or "TikTok"),
             gender=gender,
             chat_id=row["chat_id"],
             created_at=str(row["created_at"] or ""),
@@ -225,6 +236,11 @@ class SeriesBibleStore:
         voice_speaker_id: str = "",
         voice_description: str = "",
         personality_es: str = "",
+        persona_archetype: str = "",
+        speech_style_es: str = "",
+        niche_es: str = "",
+        scenario_preset: str = "",
+        platform_target: str = "",
         gender: Literal["female", "male", "neutral"] = "neutral",
         chat_id: str | None = None,
     ) -> SeriesEntity:
@@ -264,6 +280,31 @@ class SeriesBibleStore:
             if personality_es is not None and personality_es.strip()
             else (existing.personality_es if existing else "")
         )
+        final_archetype = (
+            persona_archetype.strip()
+            if persona_archetype and persona_archetype.strip()
+            else (existing.persona_archetype if existing else "")
+        )
+        final_speech_style = (
+            speech_style_es.strip()
+            if speech_style_es and speech_style_es.strip()
+            else (existing.speech_style_es if existing else "")
+        )
+        final_niche = (
+            niche_es.strip()
+            if niche_es and niche_es.strip()
+            else (existing.niche_es if existing else "")
+        )
+        final_scenario = (
+            scenario_preset.strip()
+            if scenario_preset and scenario_preset.strip()
+            else (existing.scenario_preset if existing else "")
+        )
+        final_platform = (
+            platform_target.strip()
+            if platform_target and platform_target.strip()
+            else (existing.platform_target if existing else "TikTok")
+        )
         final_gender = gender if gender != "neutral" else (existing.gender if existing else "neutral")
 
         with self.db.transaction() as conn:
@@ -273,7 +314,9 @@ class SeriesBibleStore:
                     UPDATE series_entities
                     SET name = ?, kind = ?, visual_prompt_en = ?, reference_image_path = ?,
                         presenter_loop_path = ?, voice_speaker_id = ?, voice_description = ?,
-                        personality_es = ?, gender = ?, chat_id = COALESCE(?, chat_id), updated_at = ?
+                        personality_es = ?, persona_archetype = ?, speech_style_es = ?,
+                        niche_es = ?, scenario_preset = ?, platform_target = ?,
+                        gender = ?, chat_id = COALESCE(?, chat_id), updated_at = ?
                     WHERE slug = ?;
                     """,
                     (
@@ -285,6 +328,11 @@ class SeriesBibleStore:
                         final_voice_id,
                         final_voice_desc,
                         final_personality,
+                        final_archetype,
+                        final_speech_style,
+                        final_niche,
+                        final_scenario,
+                        final_platform,
                         final_gender,
                         chat_id,
                         now,
@@ -297,8 +345,10 @@ class SeriesBibleStore:
                     INSERT INTO series_entities (
                         id, name, slug, kind, visual_prompt_en, reference_image_path,
                         presenter_loop_path, voice_speaker_id, voice_description,
-                        personality_es, gender, chat_id, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        personality_es, persona_archetype, speech_style_es,
+                        niche_es, scenario_preset, platform_target,
+                        gender, chat_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         uuid.uuid4().hex,
@@ -311,6 +361,11 @@ class SeriesBibleStore:
                         final_voice_id,
                         final_voice_desc,
                         final_personality,
+                        final_archetype,
+                        final_speech_style,
+                        final_niche,
+                        final_scenario,
+                        final_platform,
                         final_gender,
                         chat_id,
                         now,
@@ -326,13 +381,19 @@ class SeriesBibleStore:
         slug: str,
         *,
         personality_es: str | None = None,
+        persona_archetype: str | None = None,
+        speech_style_es: str | None = None,
+        niche_es: str | None = None,
+        scenario_preset: str | None = None,
+        platform_target: str | None = None,
         visual_prompt_en: str | None = None,
+        voice_description: str | None = None,
         gender: Literal["female", "male", "neutral"] | None = None,
         voice_slug: str | None = None,
         update_voice: bool = False,
         source_image_path: Path | None = None,
     ) -> SeriesEntity | None:
-        """Edit an existing character's personality/role, gender, avatar photo, or linked voice."""
+        """Edit an existing character's personality/niche/scenario, gender, avatar photo, or linked voice."""
         existing = self.get_by_slug(slug)
         if existing is None:
             return None
@@ -350,10 +411,40 @@ class SeriesBibleStore:
             if personality_es is not None
             else existing.personality_es
         )
+        next_archetype = (
+            persona_archetype.strip()[:32]
+            if persona_archetype is not None
+            else existing.persona_archetype
+        )
+        next_speech_style = (
+            re.sub(r"\s+", " ", speech_style_es.strip())[:220]
+            if speech_style_es is not None
+            else existing.speech_style_es
+        )
+        next_niche = (
+            re.sub(r"\s+", " ", niche_es.strip())[:140]
+            if niche_es is not None
+            else existing.niche_es
+        )
+        next_scenario = (
+            scenario_preset.strip()[:48]
+            if scenario_preset is not None
+            else existing.scenario_preset
+        )
+        next_platform = (
+            platform_target.strip()[:32]
+            if platform_target is not None and platform_target.strip()
+            else existing.platform_target
+        )
         next_prompt = (
-            visual_prompt_en.strip()[:300]
+            visual_prompt_en.strip()[:960]
             if visual_prompt_en is not None
             else existing.visual_prompt_en
+        )
+        next_voice_desc = (
+            voice_description.strip()[:320]
+            if voice_description is not None
+            else existing.voice_description
         )
         next_gender = gender if gender is not None else existing.gender
         next_voice_id = existing.voice_speaker_id
@@ -370,13 +461,21 @@ class SeriesBibleStore:
             conn.execute(
                 """
                 UPDATE series_entities
-                SET personality_es = ?, visual_prompt_en = ?, gender = ?,
+                SET personality_es = ?, persona_archetype = ?, speech_style_es = ?,
+                    niche_es = ?, scenario_preset = ?, platform_target = ?,
+                    visual_prompt_en = ?, voice_description = ?, gender = ?,
                     voice_speaker_id = ?, reference_image_path = ?, updated_at = ?
                 WHERE slug = ?;
                 """,
                 (
                     next_personality,
+                    next_archetype,
+                    next_speech_style,
+                    next_niche,
+                    next_scenario,
+                    next_platform,
                     next_prompt,
+                    next_voice_desc,
                     next_gender,
                     next_voice_id,
                     rel_img,
@@ -545,6 +644,21 @@ class SeriesBibleStore:
                 rows = conn.execute(
                     "SELECT * FROM series_episodes ORDER BY created_at DESC;"
                 ).fetchall()
+        return [self._row_to_episode(r) for r in rows]
+
+    def list_episodes_by_presenter(self, presenter_slug: str, *, limit: int = 30) -> list[SeriesEpisode]:
+        """Return chronological episodes hosted by a specific creator persona for niche anti-repetition."""
+        clean = slugify_entity_name(presenter_slug)
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM series_episodes
+                WHERE presenter_slug = ?
+                ORDER BY episode_number ASC, created_at ASC
+                LIMIT ?;
+                """,
+                (clean, max(1, min(100, int(limit)))),
+            ).fetchall()
         return [self._row_to_episode(r) for r in rows]
 
     def delete_series_episodes(self, series_slug: str) -> int:
@@ -928,6 +1042,11 @@ class SeriesBibleStore:
                         voice_speaker_id=str(row.get("voice_speaker_id") or ""),
                         voice_description=str(row.get("voice_description") or ""),
                         personality_es=str(row.get("personality_es") or ""),
+                        persona_archetype=str(row.get("persona_archetype") or ""),
+                        speech_style_es=str(row.get("speech_style_es") or ""),
+                        niche_es=str(row.get("niche_es") or ""),
+                        scenario_preset=str(row.get("scenario_preset") or ""),
+                        platform_target=str(row.get("platform_target") or "TikTok"),
                         gender=g,
                     )
                     imp_entities += 1

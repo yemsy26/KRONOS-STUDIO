@@ -12,6 +12,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from backend.db.creator_personas import (
+    build_creator_portrait_prompt,
+    get_persona_archetype,
+    get_scenario_preset,
+)
 from backend.db.series_bible import SeriesEntity, SeriesEpisode, slugify_entity_name
 from backend.image_engine.motion_graphics import CardTemplate
 from backend.llm.agent_guard import (
@@ -443,6 +448,11 @@ def detect_series_or_educational_request(
                 "hablando sobre",
                 "video sobre",
                 "vídeo sobre",
+                "video de hoy",
+                "vídeo de hoy",
+                "contenido de hoy",
+                "contenido sobre",
+                "nicho",
                 "reel",
                 "tiktok",
                 "shorts",
@@ -697,6 +707,37 @@ async def plan_series_episode(
         if wants_presenter
         else ""
     )
+    # Build Creator Persona Roleplay & Niche Channel guidance when character has personality/niche
+    persona_guidance = ""
+    if saved_character is not None:
+        arch = get_persona_archetype(saved_character.persona_archetype)
+        scen = get_scenario_preset(saved_character.scenario_preset)
+        p_lines: list[str] = []
+        if arch is not None:
+            p_lines.append(
+                f"ARQUETIPO DE PERSONAJE ({arch.label_es}): {arch.speaking_rules_es} "
+                f"Ejemplos de su tono: {' / '.join(arch.catchphrases_es[:2])}"
+            )
+        if saved_character.personality_es.strip():
+            p_lines.append(f"IDENTIDAD Y PERSONALIDAD DEL PRESENTADOR: {saved_character.personality_es.strip()}")
+        if saved_character.speech_style_es.strip():
+            p_lines.append(f"FORMA DE EXPRESARSE / MULETILLAS: {saved_character.speech_style_es.strip()}")
+        if saved_character.niche_es.strip():
+            p_lines.append(
+                f"NICHO ASIGNADO DEL CANAL ({saved_character.platform_target or 'TikTok'}): {saved_character.niche_es.strip()}. "
+                "Si el usuario no especificó un subtema concreto, elige un tema nuevo, útil y de alto gancho dentro de este nicho "
+                "sin repetir jamás episodios anteriores."
+            )
+        if scen is not None:
+            p_lines.append(f"ESCENARIO HABITUAL DEL PRESENTADOR: {scen.label_es} ({scen.short_desc_es})")
+        if p_lines:
+            persona_guidance = (
+                "CREATOR PERSONA ROLEPLAY (OBLIGATORIO — ADOPTA 100% ESTE PAPEL EN CADA FRASE DE `narration_es`):\n"
+                + "\n".join(f"- {ln}" for ln in p_lines)
+                + "\nEscribe `narration_es` en español latino natural y limpio (sin siglas en inglés como OMG/OK/WTF, sin puntos suspensivos excesivos), "
+                "manteniendo la voz personal y humana del personaje en todos los bloques.\n"
+            )
+
     if saved_character is not None and saved_character.visual_prompt_en:
         presenter_guidance += f" SAVED HOST APPEARANCE TO KEEP: {saved_character.visual_prompt_en}."
     if saved_set is not None and saved_set.visual_prompt_en:
@@ -717,6 +758,7 @@ async def plan_series_episode(
         f"Plan a cohesive {n}-beat {intent.format_kind} video episode (~{int(intent.target_duration_s)}s, "
         f"aspect {intent.aspect_ratio}) matching EVERY topic, step, or scenario the user asked for.\n"
         f"{continuity_guidance}"
+        f"{persona_guidance}"
         f"{card_guidance}\n"
         f"{presenter_guidance}\n"
         f"{hero_guidance}\n\n"
@@ -1076,42 +1118,65 @@ async def plan_series_episode(
             else:
                 mid.show_pip_presenter = False
 
-        # Anchor a MuseTalk+GFPGAN-ready frontal closed-mouth studio portrait prompt
-        set_bg = set_prompt_en or "modern warm architectural studio backdrop with soft bookshelf and subtle depth of field"
-        host_gender_phrase = (
-            "charismatic young adult woman host wearing smart modern studio attire"
-            if narrator_gender == "female"
-            else (
-                "charismatic adult man host wearing smart modern studio attire"
-                if narrator_gender == "male"
-                else "charismatic modern educational host wearing clean smart studio attire"
+        # Anchor a Ditto-TalkingHead-safe, natural front-facing portrait prompt (smartphone realism for TikTok/Creator Personas!)
+        if saved_character is not None and (saved_character.scenario_preset or saved_character.persona_archetype) and not saved_character.visual_prompt_en:
+            presenter_prompt_en = build_creator_portrait_prompt(
+                name=saved_character.name,
+                gender=narrator_gender,
+                persona_archetype=saved_character.persona_archetype,
+                scenario_preset=saved_character.scenario_preset,
+                appearance_hint_en="",
             )
-        )
-        base_host = presenter_prompt_en or f"{host_gender_phrase} in {set_bg}"
-        # Strip open-tooth smiling cues so MuseTalk+GFPGAN always starts from calm closed lips
-        base_host = re.sub(
-            r"\b(?:warm[- ]smiling|broadly\s+smiling|smiling\s+widely|wide\s+smile|big\s+smile|grinning|smiling|showing\s+teeth)\b",
-            "calm friendly expression",
-            base_host,
-            flags=re.IGNORECASE,
-        )
-        if "closed mouth" not in base_host.lower():
-            lead = (
-                base_host.rstrip(".")
-                if re.match(r"^(?:front[- ]facing|chest[- ]up|head[- ]and[- ]shoulders|studio\s+portrait|portrait\s+of)\b", base_host.strip(), re.IGNORECASE)
-                else f"Front-facing chest-up studio portrait of {base_host.rstrip('.')}"
+        elif not presenter_prompt_en and intent.aspect_ratio == "9:16":
+            presenter_prompt_en = build_creator_portrait_prompt(
+                name=effective_presenter_name,
+                gender=narrator_gender,
+                persona_archetype=(saved_character.persona_archetype if saved_character is not None else ""),
+                scenario_preset=(saved_character.scenario_preset if saved_character is not None else "cuarto_creador"),
+                appearance_hint_en="",
             )
-            base_host = (
-                f"{lead}, "
-                "looking directly into the camera lens, centered face, calm friendly expression "
-                "with relaxed closed mouth, clear unobstructed chin and lips, soft even frontal "
-                f"studio key light, {set_bg}, photorealistic 50mm broadcast portrait, clean frame with no text."
+        else:
+            set_bg = set_prompt_en or "modern warm architectural studio backdrop with soft bookshelf and subtle depth of field"
+            host_gender_phrase = (
+                "charismatic young adult woman host wearing smart modern studio attire"
+                if narrator_gender == "female"
+                else (
+                    "charismatic adult man host wearing smart modern studio attire"
+                    if narrator_gender == "male"
+                    else "charismatic modern educational host wearing clean smart studio attire"
+                )
             )
-        presenter_prompt_en = base_host
+            base_host = presenter_prompt_en or f"{host_gender_phrase} in {set_bg}"
+            # Strip open-tooth smiling cues so Ditto/MuseTalk always starts from calm closed lips
+            base_host = re.sub(
+                r"\b(?:warm[- ]smiling|broadly\s+smiling|smiling\s+widely|wide\s+smile|big\s+smile|grinning|smiling|showing\s+teeth)\b",
+                "calm friendly expression",
+                base_host,
+                flags=re.IGNORECASE,
+            )
+            if "closed mouth" not in base_host.lower() and "closed lips" not in base_host.lower():
+                lead = (
+                    base_host.rstrip(".")
+                    if re.match(r"^(?:front[- ]facing|chest[- ]up|head[- ]and[- ]shoulders|studio\s+portrait|portrait\s+of|candid\s+authentic)\b", base_host.strip(), re.IGNORECASE)
+                    else f"Front-facing chest-up studio portrait of {base_host.rstrip('.')}"
+                )
+                base_host = (
+                    f"{lead}, "
+                    "looking directly into the camera lens, centered face, calm friendly expression "
+                    "with relaxed closed mouth, clear unobstructed chin and lips, soft even frontal "
+                    f"studio key light, {set_bg}, photorealistic 50mm broadcast portrait, clean frame with no text."
+                )
+            presenter_prompt_en = base_host
+
+    default_series_slug = (
+        f"canal_{saved_character.slug}"
+        if (saved_character is not None and (saved_character.niche_es or saved_character.persona_archetype))
+        else slugify_entity_name(series_title)
+    )
 
     return SeriesPlan(
         series_title_es=series_title,
-        series_slug=inherited_series_slug or slugify_entity_name(series_title),
+        series_slug=inherited_series_slug or default_series_slug,
         episode_number=episode_number,
         visual_style_en=style_en,
         narrator_gender=narrator_gender,

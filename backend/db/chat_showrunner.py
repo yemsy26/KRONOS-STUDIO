@@ -413,7 +413,7 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
         platform="Facebook",
         tone=(
             "Vida adolescente de mundo abierto con terror suave, misterio cotidiano y comedia natural entre amigos "
-            "(algunos días es falsa alarma graciosísima, otros un misterio sin confirmar y otros uno del grupo ni nota el susto mientras los demás atan cabos; nunca pasa nada grave ni violento)"
+            "(algunos días es falsa alarma graciosísima, otros un misterio sin confirmar y otros uno del grupo ni nota el susto mientras los demás atan cabos; nunca pasa nada grave ni violento y siempre terminan sanos y salvos)"
         ),
         min_duration_s=270,
         max_duration_s=390,
@@ -625,7 +625,7 @@ def get_spooky_pov_photo_prompt(phenomenon: str, location: str = "") -> str:
     """Return a simple, atmospheric first-person POV empty scene photo prompt with ZERO people or phones in frame."""
     low = _norm_token(f"{phenomenon} {location}")
     suffix = (
-        ", first-person POV realistic low-light evening smartphone photography, "
+        ", first-person POV realistic low-light evening photography, "
         "completely empty of people, no humans, no faces, no hands, no phone in frame, "
         "moody authentic lighting, strictly no text or letters"
     )

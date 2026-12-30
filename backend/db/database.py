@@ -79,6 +79,17 @@ class Database:
                 conn.execute(
                     "ALTER TABLE series_entities ADD COLUMN personality_es TEXT NOT NULL DEFAULT '';"
                 )
+            for col_name, col_def in (
+                ("persona_archetype", "TEXT NOT NULL DEFAULT ''"),
+                ("speech_style_es", "TEXT NOT NULL DEFAULT ''"),
+                ("niche_es", "TEXT NOT NULL DEFAULT ''"),
+                ("scenario_preset", "TEXT NOT NULL DEFAULT ''"),
+                ("platform_target", "TEXT NOT NULL DEFAULT 'TikTok'"),
+            ):
+                if col_name not in ent_cols:
+                    conn.execute(
+                        f"ALTER TABLE series_entities ADD COLUMN {col_name} {col_def};"
+                    )
             # executescript resets implicit transactions; re-assert pragmas for return diagnostics
             conn.execute("PRAGMA foreign_keys = ON;")
             conn.execute(

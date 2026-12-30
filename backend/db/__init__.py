@@ -14,6 +14,16 @@ from backend.db.chat_showrunner import (
     compute_rotation_constraints,
     compute_thematic_hash,
 )
+from backend.db.creator_personas import (
+    PERSONA_ARCHETYPES,
+    SAFE_SCENARIO_PRESETS,
+    build_creator_daily_prompt,
+    build_creator_portrait_prompt,
+    build_creator_voice_description,
+    get_persona_archetype,
+    get_scenario_preset,
+    list_creator_presets_payload,
+)
 from backend.db.database import CURRENT_SCHEMA_VERSION, Database, utc_now_iso
 from backend.db.repository import KronosRepository
 from backend.db.series_bible import (
@@ -30,6 +40,8 @@ from backend.db.series_bible import (
 __all__ = [
     "CURRENT_SCHEMA_VERSION",
     "FIVE_BLOCK_TIMESTAMPS",
+    "PERSONA_ARCHETYPES",
+    "SAFE_SCENARIO_PRESETS",
     "TEEN_HORROR_DEFAULT_SLUG",
     "ChatSeriesShowrunner",
     "ChatShowrunnerStore",
@@ -45,11 +57,17 @@ __all__ = [
     "ShowrunnerCastMember",
     "ShowrunnerGuestArchetype",
     "VoiceSourceKind",
+    "build_creator_daily_prompt",
+    "build_creator_portrait_prompt",
+    "build_creator_voice_description",
     "build_daily_output_contract",
     "build_default_teen_horror_showrunner",
     "compute_rotation_constraints",
     "compute_thematic_hash",
     "detect_explicit_save_entity_command",
+    "get_persona_archetype",
+    "get_scenario_preset",
+    "list_creator_presets_payload",
     "slugify_entity_name",
     "utc_now_iso",
 ]

@@ -342,8 +342,12 @@ def detect_chat_story_request(
         return ChatStoryIntent(enabled=False)
 
     explicit = force_format == "chat_story"
-    is_daily = bool(_DAILY_EPISODE_RE.search(raw))
-    matched = bool(_CHAT_STORY_STRONG_RE.search(raw)) or is_daily
+    strong_chat = bool(_CHAT_STORY_STRONG_RE.search(raw))
+    looks_like_tutorial_presenter = bool(
+        re.search(r"\b(tutorial|tiktok|tik\s+tok|presentador(?:a)?|nicho|explicando)\b", raw, re.IGNORECASE)
+    )
+    is_daily = bool(_DAILY_EPISODE_RE.search(raw)) and (strong_chat or not looks_like_tutorial_presenter)
+    matched = strong_chat or is_daily
     if not explicit and (not matched or has_input_media or has_mask):
         return ChatStoryIntent(enabled=False)
 

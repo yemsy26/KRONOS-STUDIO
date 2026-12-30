@@ -31,7 +31,12 @@ from backend.audio_engine import (
     mix_audio_into_video,
 )
 from backend.audio_engine.tts_client import SynthesizedLine
+from backend.audio_engine.voice_studio import (
+    sanitize_spanish_dialogue_for_f5,
+    verify_tts_lines_intelligibility_offline,
+)
 from backend.core.output_organizer import build_organized_output_path, to_relative_data_path
+from backend.db.creator_personas import build_creator_voice_description
 from backend.db.series_bible import SeriesEntity, slugify_entity_name
 from backend.image_engine import (
     MediaGenerationCancelledError,
@@ -247,18 +252,39 @@ async def run_hybrid_series_pipeline(
         comfy_used = False
 
         try:
-            # ── Lookup persistent Series Bible entities & prior season episodes before planning ──
-            prior_episodes = (
-                orch.series_bible.find_series_for_continuation(user_prompt, chat_id=chat_id)
-                if series_intent.is_season_continuation
-                else []
-            )
+            # ── Lookup persistent Series Bible entities & prior season/niche episodes before planning ──
             saved_char, saved_set = orch.series_bible.find_matching_entities(
                 user_prompt,
                 presenter_name_hint=series_intent.presenter_name,
                 set_name_hint=series_intent.set_name,
             )
+            prior_episodes = (
+                orch.series_bible.find_series_for_continuation(user_prompt, chat_id=chat_id)
+                if series_intent.is_season_continuation
+                else []
+            )
+            # Niche Channel Showrunner: automatically load all past episodes hosted by this creator persona
+            # so "tutorial/TikTok de hoy de <personaje>" never repeats topics!
+            if (
+                not prior_episodes
+                and saved_char is not None
+                and (saved_char.niche_es or saved_char.persona_archetype)
+            ):
+                prior_episodes = orch.series_bible.list_episodes_by_presenter(saved_char.slug)
             effective_intent = series_intent
+            if saved_char is not None:
+                char_updates: dict[str, Any] = {}
+                if not series_intent.wants_presenter:
+                    char_updates["wants_presenter"] = True
+                    char_updates["presenter_name"] = saved_char.name
+                if (
+                    not series_intent.explicit_aspect_requested
+                    and saved_char.platform_target.lower() in ("tiktok", "reels")
+                    and (saved_char.niche_es or saved_char.persona_archetype)
+                ):
+                    char_updates["aspect_ratio"] = "9:16"
+                if char_updates:
+                    effective_intent = effective_intent.model_copy(update=char_updates)
             if prior_episodes:
                 last_ep = prior_episodes[-1]
                 if saved_char is None and last_ep.presenter_slug:
@@ -268,25 +294,44 @@ async def run_hybrid_series_pipeline(
                 inherited_updates: dict[str, Any] = {}
                 if not series_intent.explicit_aspect_requested:
                     inherited_updates["aspect_ratio"] = last_ep.aspect_ratio
-                if saved_char is not None and not series_intent.wants_presenter:
+                if saved_char is not None and not effective_intent.wants_presenter:
                     inherited_updates["wants_presenter"] = True
                     inherited_updates["presenter_name"] = saved_char.name
                 if inherited_updates:
-                    effective_intent = series_intent.model_copy(update=inherited_updates)
+                    effective_intent = effective_intent.model_copy(update=inherited_updates)
 
             # ── Stage 1: Plan multi-topic episode script & visual scenes (LLM -> unload) ──
             orch._check_cancelled(gen_id)
             st_plan = await begin_stage(
                 "series_plan",
-                f"Diseñando guion y {series_intent.beat_count} escenas ({series_intent.reason})...",
+                f"Diseñando guion y {effective_intent.beat_count} escenas ({effective_intent.reason})...",
             )
+            seen_cands: set[tuple[str, str]] = set()
+            raw_cands: list[tuple[Literal["lmstudio", "ollama"], str]] = []
+            for pair in [(provider, model_id), *brain_failover_chain]:
+                if pair[1] and pair not in seen_cands:
+                    seen_cands.add(pair)
+                    raw_cands.append(pair)
+
+            def _series_brain_rank(pair: tuple[str, str]) -> tuple[int, int]:
+                mid = pair[1].lower()
+                if "abliterat" in mid:
+                    return (9, 1)
+                if "gemma3" in mid and any(sz in mid for sz in ("12b", "27b", "14b")):
+                    return (0, 0)
+                if any(sz in mid for sz in ("14b", "12b", "27b", "32b")) and "-vl" not in mid:
+                    return (1, 0)
+                if "gemma3" in mid:
+                    return (2, 0)
+                if "instruct" in mid and "-vl" not in mid:
+                    return (3, 0)
+                return (4, 0)
+
+            candidates = sorted(raw_cands, key=_series_brain_rank)
+            provider, model_id = candidates[0]
             await orch.vram.prepare_for_llm(provider)
             llm_client = orch.get_llm_client(provider)
             plan: SeriesPlan | None = None
-            candidates: list[tuple[Literal["lmstudio", "ollama"], str]] = [
-                (provider, model_id),
-                *brain_failover_chain,
-            ]
             last_plan_err: Exception | None = None
             for idx_c, (cand_prov, cand_model) in enumerate(candidates):
                 if idx_c > 0:
@@ -404,15 +449,22 @@ async def run_hybrid_series_pipeline(
                 saved_char.voice_description
                 if (saved_char is not None and saved_char.voice_description)
                 else (
-                    "Warm clear articulate young adult female documentary narrator in neutral Latin American "
-                    "Spanish, steady engaging studio pacing, crisp studio microphone clarity."
-                    if plan.narrator_gender == "female"
+                    build_creator_voice_description(
+                        gender=plan.narrator_gender,
+                        persona_archetype=saved_char.persona_archetype,
+                    )
+                    if (saved_char is not None and saved_char.persona_archetype)
                     else (
-                        "Warm resonant articulate adult male documentary narrator in neutral Latin American "
-                        "Spanish, calm authoritative studio pacing, crisp broadcast microphone clarity."
-                        if plan.narrator_gender == "male"
-                        else "Clear engaging modern Spanish educational narrator, warm studio vocal tone, "
-                        "natural articulate pacing, crisp broadcast microphone clarity."
+                        "Warm clear articulate young adult female documentary narrator in neutral Latin American "
+                        "Spanish, steady engaging studio pacing, crisp studio microphone clarity."
+                        if plan.narrator_gender == "female"
+                        else (
+                            "Warm resonant articulate adult male documentary narrator in neutral Latin American "
+                            "Spanish, calm authoritative studio pacing, crisp broadcast microphone clarity."
+                            if plan.narrator_gender == "male"
+                            else "Clear engaging modern Spanish educational narrator, warm studio vocal tone, "
+                            "natural articulate pacing, crisp broadcast microphone clarity."
+                        )
                     )
                 )
             )
@@ -426,7 +478,8 @@ async def run_hybrid_series_pipeline(
             tts_lines_spec = [
                 DialogueLine(
                     speaker_id=speaker_id,
-                    text=normalize_spanish_text_for_tts(beat.narration_es),
+                    text=sanitize_spanish_dialogue_for_f5(normalize_spanish_text_for_tts(beat.narration_es))
+                    or normalize_spanish_text_for_tts(beat.narration_es),
                     start_s=float(idx_b * 5.0),
                     on_camera=bool(plan.wants_presenter),
                 )
@@ -456,11 +509,19 @@ async def run_hybrid_series_pipeline(
             synthesized: list[SynthesizedLine] = []
             if orch.tts_client.detect_capabilities().get("available"):
                 try:
-                    synthesized = await orch.tts_client.synthesize_script(
-                        script=audio_script,
-                        output_dir=tts_dir,
-                        voice_references=voice_refs,
-                    )
+                    try:
+                        synthesized = await orch.tts_client.synthesize_script(
+                            script=audio_script,
+                            output_dir=tts_dir,
+                            voice_references=voice_refs,
+                            fast_batch_mode=True,
+                        )
+                    except TypeError:
+                        synthesized = await orch.tts_client.synthesize_script(
+                            script=audio_script,
+                            output_dir=tts_dir,
+                            voice_references=voice_refs,
+                        )
                 except RuntimeError:
                     # 3-tier resilient per-beat synthesis fallback: NEVER leave a beat silent!
                     synthesized = []
@@ -538,6 +599,102 @@ async def run_hybrid_series_pipeline(
                         )
 
             synth_by_idx = {ln.index: ln for ln in synthesized}
+            # ── Offline Whisper Audio Intelligibility QC (0.82) BEFORE Ditto TalkingHead lip-sync! ──
+            audio_qc_report: dict[str, Any] = {
+                "checked": False,
+                "checked_lines": 0,
+                "retried_lines": 0,
+                "avg_similarity": None,
+            }
+            if synth_by_idx and orch.settings.comfyui_python.exists():
+                qc_items = [
+                    (orig_i, ln.wav_path, ln.text)
+                    for orig_i, ln in sorted(synth_by_idx.items())
+                    if ln.wav_path.exists() and len(ln.text.split()) >= 2
+                ]
+                if qc_items:
+                    qc_res = await verify_tts_lines_intelligibility_offline(
+                        items=qc_items,
+                        runtime_python=orch.settings.comfyui_python,
+                        language="es",
+                        min_similarity=0.82,
+                    )
+                    if qc_res:
+                        retried_ok = 0
+                        for repair_pass in (1, 2):
+                            failed_sorted = sorted(
+                                [i for i, r in qc_res.items() if not r.get("passed")],
+                                key=lambda idx_f: float(qc_res.get(idx_f, {}).get("similarity", 0.0)),
+                            )[:12]
+                            if not failed_sorted or not orch.tts_client.detect_capabilities().get("available"):
+                                break
+                            retry_dir = tts_dir / f"qc_retry_p{repair_pass}"
+                            retry_dir.mkdir(parents=True, exist_ok=True)
+                            retry_lines = [
+                                DialogueLine(
+                                    speaker_id=synth_by_idx[orig_i].speaker_id,
+                                    text=synth_by_idx[orig_i].text.replace(". ", ", ").strip(),
+                                    start_s=float(rk * 3.0),
+                                    on_camera=bool(plan.wants_presenter),
+                                )
+                                for rk, orig_i in enumerate(failed_sorted)
+                            ]
+                            try:
+                                try:
+                                    retry_out = await orch.tts_client.synthesize_script(
+                                        script=AudioScript(
+                                            foley_prompt="",
+                                            cast=narrator_cast,
+                                            dialogue_lines=retry_lines,
+                                            music_prompt="",
+                                        ),
+                                        output_dir=retry_dir,
+                                        voice_references=voice_refs,
+                                        fast_batch_mode=True,
+                                        repair_attempt=repair_pass,
+                                    )
+                                except TypeError:
+                                    retry_out = await orch.tts_client.synthesize_script(
+                                        script=AudioScript(
+                                            foley_prompt="",
+                                            cast=narrator_cast,
+                                            dialogue_lines=retry_lines,
+                                            music_prompt="",
+                                        ),
+                                        output_dir=retry_dir,
+                                        voice_references=voice_refs,
+                                    )
+                                retry_qc_items = [
+                                    (failed_sorted[r_ln.index], r_ln.wav_path, r_ln.text)
+                                    for r_ln in retry_out
+                                    if 0 <= r_ln.index < len(failed_sorted) and r_ln.wav_path.exists()
+                                ]
+                                retry_qc = await verify_tts_lines_intelligibility_offline(
+                                    items=retry_qc_items,
+                                    runtime_python=orch.settings.comfyui_python,
+                                    language="es",
+                                    min_similarity=0.82,
+                                )
+                                for r_ln in retry_out:
+                                    if 0 <= r_ln.index < len(failed_sorted):
+                                        orig_i = failed_sorted[r_ln.index]
+                                        old_sim = float(qc_res.get(orig_i, {}).get("similarity", 0.0))
+                                        new_sim = float(retry_qc.get(orig_i, {}).get("similarity", old_sim + 0.05))
+                                        if new_sim > old_sim and r_ln.wav_path.exists() and r_ln.duration_s > 0.25:
+                                            synth_by_idx[orig_i] = r_ln.model_copy(update={"index": orig_i})
+                                            if orig_i in retry_qc:
+                                                qc_res[orig_i] = retry_qc[orig_i]
+                                            retried_ok += 1
+                            except RuntimeError:
+                                break
+                        sims = [float(r.get("similarity", 1.0)) for r in qc_res.values()]
+                        audio_qc_report = {
+                            "checked": True,
+                            "checked_lines": len(qc_res),
+                            "retried_lines": retried_ok,
+                            "avg_similarity": round(sum(sims) / max(1, len(sims)), 3),
+                        }
+
             xfade_s = 0.35
             beat_durations: list[float] = []
             for idx_b, beat in enumerate(plan.beats):
@@ -1478,6 +1635,18 @@ async def run_hybrid_series_pipeline(
                 "presenter_loop_reused": presenter_loop_reused,
                 "presenter_lipsynced": presenter_lipsynced,
                 "presenter_avatar_engine": presenter_avatar_engine or None,
+                "creator_persona": (
+                    {
+                        "archetype": saved_char_entity.persona_archetype,
+                        "niche_es": saved_char_entity.niche_es,
+                        "scenario_preset": saved_char_entity.scenario_preset,
+                        "platform_target": saved_char_entity.platform_target,
+                    }
+                    if saved_char_entity is not None
+                    and (saved_char_entity.persona_archetype or saved_char_entity.niche_es)
+                    else None
+                ),
+                "audio_qc": audio_qc_report,
                 "voice_name": active_named_voice.name if active_named_voice is not None else None,
                 "voice_slug": active_named_voice.slug if active_named_voice is not None else None,
                 "set_name": saved_set_entity.name if saved_set_entity else "",

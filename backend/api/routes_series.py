@@ -23,6 +23,12 @@ from backend.db.chat_showrunner import (
     ShowrunnerCastMember,
     ShowrunnerGuestArchetype,
 )
+from backend.db.creator_personas import (
+    build_creator_daily_prompt,
+    build_creator_portrait_prompt,
+    build_creator_voice_description,
+    list_creator_presets_payload,
+)
 from backend.db.series_bible import EntityKind, SeriesEntity, SeriesVoice, VoiceSourceKind
 
 router = APIRouter(prefix="/api/series", tags=["series"])
@@ -34,7 +40,12 @@ class AssignEntityVoiceRequest(BaseModel):
 
 class UpdateEntityProfileRequest(BaseModel):
     personality_es: str | None = Field(default=None, max_length=240)
-    visual_prompt_en: str | None = Field(default=None, max_length=300)
+    persona_archetype: str | None = Field(default=None, max_length=32)
+    speech_style_es: str | None = Field(default=None, max_length=220)
+    niche_es: str | None = Field(default=None, max_length=140)
+    scenario_preset: str | None = Field(default=None, max_length=48)
+    platform_target: str | None = Field(default=None, max_length=32)
+    visual_prompt_en: str | None = Field(default=None, max_length=960)
     gender: Literal["female", "male", "neutral"] | None = None
     voice_slug: str | None = None
     update_voice: bool = False
@@ -69,11 +80,29 @@ def _serialize_entity(container: ContainerDep, ent: SeriesEntity) -> dict[str, A
         if ent.voice_speaker_id.startswith("voice:")
         else None
     )
+    ep_count = len(container.series_bible.list_episodes_by_presenter(ent.slug)) if ent.kind == "character" else 0
     data = ent.model_dump()
     data["image_url"] = f"/api/series/entities/{ent.slug}/image" if ref_path is not None else None
     data["has_presenter_loop"] = loop_path is not None
     data["linked_voice_slug"] = linked_voice or None
+    data["episodes_count"] = ep_count
+    data["daily_tutorial_prompt_es"] = (
+        build_creator_daily_prompt(
+            name=ent.name,
+            niche_es=ent.niche_es,
+            platform_target=ent.platform_target,
+            persona_archetype=ent.persona_archetype,
+        )
+        if ent.kind == "character"
+        else ""
+    )
     return data
+
+
+@router.get("/creator-presets")
+async def get_creator_persona_presets() -> dict[str, Any]:
+    """Return personality archetypes, Ditto-safe smartphone scenarios, and platform presets for Creator Personas."""
+    return list_creator_presets_payload()
 
 
 def _serialize_voice(container: ContainerDep, voice: SeriesVoice) -> dict[str, Any]:
@@ -129,13 +158,18 @@ async def create_series_entity(
     container: ContainerDep,
     name: Annotated[str, Form()],
     personality_es: Annotated[str, Form()] = "",
+    persona_archetype: Annotated[str, Form()] = "",
+    speech_style_es: Annotated[str, Form()] = "",
+    niche_es: Annotated[str, Form()] = "",
+    scenario_preset: Annotated[str, Form()] = "",
+    platform_target: Annotated[str, Form()] = "TikTok",
     visual_prompt_en: Annotated[str, Form()] = "",
     gender: Annotated[Literal["female", "male", "neutral"], Form()] = "neutral",
     voice_slug: Annotated[str, Form()] = "",
     kind: Annotated[EntityKind, Form()] = "character",
     avatar: Annotated[UploadFile | None, File()] = None,
 ) -> dict[str, Any]:
-    """Create or customize a recurring channel character with fixed name, personality, voice, and optional avatar."""
+    """Create or customize a recurring channel character with personality, niche, safe scenario, voice, and optional avatar."""
     clean_name = name.strip()
     if len(clean_name) < 2:
         raise HTTPException(status_code=422, detail="Escribe un nombre válido (mín. 2 caracteres).")
@@ -147,7 +181,21 @@ async def create_series_entity(
             raise HTTPException(status_code=404, detail=f"Voz '{voice_slug}' no encontrada.")
         voice_speaker_id = f"voice:{voice.slug}"
     elif kind == "character":
-        voice_speaker_id = f"chat_{clean_name.lower().replace(' ', '_')[:32]}"
+        voice_speaker_id = f"presenter_{clean_name.lower().replace(' ', '_')[:32]}"
+
+    final_vis = visual_prompt_en.strip()
+    if kind == "character" and not final_vis and (persona_archetype.strip() or scenario_preset.strip() or niche_es.strip()):
+        final_vis = build_creator_portrait_prompt(
+            name=clean_name,
+            gender=gender,
+            persona_archetype=persona_archetype.strip(),
+            scenario_preset=scenario_preset.strip(),
+        )
+    final_vdesc = (
+        build_creator_voice_description(gender=gender, persona_archetype=persona_archetype.strip())
+        if (kind == "character" and persona_archetype.strip())
+        else ""
+    )
 
     container.settings.ensure_data_dirs()
     container.settings.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -166,10 +214,16 @@ async def create_series_entity(
         created = container.series_bible.upsert_entity(
             name=clean_name,
             kind=kind,
-            visual_prompt_en=visual_prompt_en.strip(),
+            visual_prompt_en=final_vis,
             source_image_path=src_img,
             voice_speaker_id=voice_speaker_id,
+            voice_description=final_vdesc,
             personality_es=personality_es.strip(),
+            persona_archetype=persona_archetype.strip(),
+            speech_style_es=speech_style_es.strip(),
+            niche_es=niche_es.strip(),
+            scenario_preset=scenario_preset.strip(),
+            platform_target=platform_target.strip() or "TikTok",
             gender=gender,
         )
     return {"entity": _serialize_entity(container, created)}
@@ -181,12 +235,40 @@ async def update_series_entity_profile(
     payload: UpdateEntityProfileRequest,
     container: ContainerDep,
 ) -> dict[str, Any]:
-    """Update a character's personality/role, visual description, gender, or linked voice."""
+    """Update a character's personality/archetype/niche/scenario, visual description, gender, or linked voice."""
+    existing = container.series_bible.get_by_slug(slug)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Personaje no encontrado en la Biblia de Serie.")
+    next_vis = payload.visual_prompt_en
+    next_vdesc: str | None = None
+    eff_gender = payload.gender or existing.gender
+    eff_arch = payload.persona_archetype if payload.persona_archetype is not None else existing.persona_archetype
+    eff_scen = payload.scenario_preset if payload.scenario_preset is not None else existing.scenario_preset
+    if (
+        existing.kind == "character"
+        and next_vis is None
+        and (payload.scenario_preset is not None or payload.persona_archetype is not None)
+        and (eff_scen or eff_arch)
+    ):
+        next_vis = build_creator_portrait_prompt(
+            name=existing.name,
+            gender=eff_gender,
+            persona_archetype=eff_arch,
+            scenario_preset=eff_scen,
+        )
+    if existing.kind == "character" and payload.persona_archetype is not None and eff_arch:
+        next_vdesc = build_creator_voice_description(gender=eff_gender, persona_archetype=eff_arch)
     try:
         updated = container.series_bible.update_entity_profile(
             slug,
             personality_es=payload.personality_es,
-            visual_prompt_en=payload.visual_prompt_en,
+            persona_archetype=payload.persona_archetype,
+            speech_style_es=payload.speech_style_es,
+            niche_es=payload.niche_es,
+            scenario_preset=payload.scenario_preset,
+            platform_target=payload.platform_target,
+            visual_prompt_en=next_vis,
+            voice_description=next_vdesc,
             gender=payload.gender,
             voice_slug=payload.voice_slug,
             update_voice=payload.update_voice,

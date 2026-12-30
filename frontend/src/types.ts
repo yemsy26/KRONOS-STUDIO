@@ -343,6 +343,11 @@ export interface SeriesEntityRecord {
   voice_speaker_id: string;
   voice_description: string;
   personality_es: string;
+  persona_archetype: string;
+  speech_style_es: string;
+  niche_es: string;
+  scenario_preset: string;
+  platform_target: string;
   gender: "female" | "male" | "neutral";
   chat_id: string | null;
   created_at: string;
@@ -350,6 +355,27 @@ export interface SeriesEntityRecord {
   image_url: string | null;
   has_presenter_loop: boolean;
   linked_voice_slug: string | null;
+  episodes_count?: number;
+  daily_tutorial_prompt_es?: string;
+}
+
+export interface CreatorArchetypeOption {
+  id: string;
+  label_es: string;
+  short_desc_es: string;
+  catchphrases_es: string[];
+}
+
+export interface CreatorScenarioOption {
+  id: string;
+  label_es: string;
+  short_desc_es: string;
+}
+
+export interface CreatorPresetsPayload {
+  archetypes: CreatorArchetypeOption[];
+  scenarios: CreatorScenarioOption[];
+  platforms: string[];
 }
 
 export type VoiceSourceKind = "recorded" | "uploaded" | "designed";

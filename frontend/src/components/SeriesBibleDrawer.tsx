@@ -23,6 +23,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type {
+  CreatorPresetsPayload,
   DailyShowrunnerState,
   SeriesEntityRecord,
   SeriesEpisodeRecord,
@@ -69,15 +70,30 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [submittingVoice, setSubmittingVoice] = useState(false);
 
-  // Character Creator & inline Personality editor state
+  // Character Creator & inline Persona/Niche editor state
+  const [presets, setPresets] = useState<CreatorPresetsPayload>({
+    archetypes: [],
+    scenarios: [],
+    platforms: ["TikTok", "Reels", "YouTube"],
+  });
   const [showNewCharForm, setShowNewCharForm] = useState(false);
   const [newCharName, setNewCharName] = useState("");
   const [newCharGender, setNewCharGender] = useState<GenderOption>("neutral");
+  const [newCharArchetype, setNewCharArchetype] = useState("");
+  const [newCharNiche, setNewCharNiche] = useState("");
+  const [newCharScenario, setNewCharScenario] = useState("cuarto_creador");
+  const [newCharPlatform, setNewCharPlatform] = useState("TikTok");
+  const [newCharSpeechStyle, setNewCharSpeechStyle] = useState("");
   const [newCharPersonality, setNewCharPersonality] = useState("");
   const [newCharVoiceSlug, setNewCharVoiceSlug] = useState("");
   const [newCharAvatar, setNewCharAvatar] = useState<File | null>(null);
   const [editingSlug, setEditingSlug] = useState<string | null>(null);
   const [editPersonality, setEditPersonality] = useState("");
+  const [editArchetype, setEditArchetype] = useState("");
+  const [editNiche, setEditNiche] = useState("");
+  const [editScenario, setEditScenario] = useState("");
+  const [editPlatform, setEditPlatform] = useState("TikTok");
+  const [editSpeechStyle, setEditSpeechStyle] = useState("");
   const [avatarBust, setAvatarBust] = useState<Record<string, number>>({});
 
   // Microphone recorder state
@@ -127,11 +143,12 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [ents, vData, eps, sr] = await Promise.all([
+      const [ents, vData, eps, sr, pr] = await Promise.all([
         api.listSeriesEntities(),
         api.listSeriesVoices(),
         api.listSeriesEpisodes(),
         api.getDailyShowrunner().catch(() => null),
+        api.getCreatorPresets().catch(() => null),
       ]);
       setEntities(ents);
       setVoices(vData.voices);
@@ -141,6 +158,7 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
       }
       setEpisodes(eps);
       if (sr) setShowrunner(sr);
+      if (pr) setPresets(pr);
     } finally {
       setLoading(false);
     }
@@ -388,6 +406,11 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
       const created = await api.createSeriesEntity({
         name: clean,
         personality_es: newCharPersonality.trim(),
+        persona_archetype: newCharArchetype,
+        speech_style_es: newCharSpeechStyle.trim(),
+        niche_es: newCharNiche.trim(),
+        scenario_preset: newCharScenario,
+        platform_target: newCharPlatform,
         gender: newCharGender,
         voice_slug: newCharVoiceSlug,
         avatar: newCharAvatar,
@@ -396,12 +419,17 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
       setAvatarBust((prev) => ({ ...prev, [created.slug]: Date.now() }));
       setNewCharName("");
       setNewCharPersonality("");
+      setNewCharArchetype("");
+      setNewCharNiche("");
+      setNewCharSpeechStyle("");
+      setNewCharScenario("cuarto_creador");
+      setNewCharPlatform("TikTok");
       setNewCharVoiceSlug("");
       setNewCharAvatar(null);
       setShowNewCharForm(false);
       setNotice({
         kind: "ok",
-        text: `Personaje '${created.name}' guardado. Se usará con esta identidad en tus próximos videos.`,
+        text: `Personaje '${created.name}' guardado con identidad y escenario seguro. Usa "Tutorial de hoy" para grabar su primer TikTok.`,
       });
     } catch (err) {
       setNotice({
@@ -419,10 +447,15 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
     try {
       const updated = await api.updateSeriesEntity(slug, {
         personality_es: editPersonality.trim(),
+        persona_archetype: editArchetype,
+        speech_style_es: editSpeechStyle.trim(),
+        niche_es: editNiche.trim(),
+        scenario_preset: editScenario,
+        platform_target: editPlatform,
       });
       setEntities((prev) => prev.map((e) => (e.slug === slug ? updated : e)));
       setEditingSlug(null);
-      setNotice({ kind: "ok", text: `Identidad de '${updated.name}' actualizada.` });
+      setNotice({ kind: "ok", text: `Identidad, nicho y escenario de '${updated.name}' actualizados.` });
     } catch (err) {
       setNotice({
         kind: "err",
@@ -710,11 +743,66 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                         <option value="female">Femenino</option>
                       </select>
                     </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <select
+                        value={newCharArchetype}
+                        onChange={(e) => setNewCharArchetype(e.target.value)}
+                        className="rounded-lg border border-slate-700/80 bg-[#090b10] px-2 py-1.5 text-[11px] text-slate-200 outline-none focus:border-amber-500/60"
+                      >
+                        <option value="">Personalidad (ej. Tímido / Extrovertido)</option>
+                        {presets.archetypes.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.label_es}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={newCharPlatform}
+                        onChange={(e) => setNewCharPlatform(e.target.value)}
+                        className="rounded-lg border border-slate-700/80 bg-[#090b10] px-2 py-1.5 text-[11px] text-slate-200 outline-none focus:border-amber-500/60"
+                      >
+                        {presets.platforms.map((p) => (
+                          <option key={p} value={p}>
+                            Plataforma: {p}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={newCharNiche}
+                        onChange={(e) => setNewCharNiche(e.target.value)}
+                        placeholder="Nicho del canal (ej. Finanzas, IA, Psicología)"
+                        maxLength={140}
+                        className="rounded-lg border border-slate-700/80 bg-[#090b10] px-2.5 py-1.5 text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-cyan-500/60"
+                      />
+                      <select
+                        value={newCharScenario}
+                        onChange={(e) => setNewCharScenario(e.target.value)}
+                        className="rounded-lg border border-slate-700/80 bg-[#090b10] px-2 py-1.5 text-[11px] text-slate-200 outline-none focus:border-cyan-500/60"
+                      >
+                        <option value="">Escenario seguro (cámara móvil)</option>
+                        {presets.scenarios.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.label_es}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <input
+                      type="text"
+                      value={newCharSpeechStyle}
+                      onChange={(e) => setNewCharSpeechStyle(e.target.value)}
+                      placeholder="Forma de hablar / muletillas (ej. habla suave y confiesa errores reales)"
+                      maxLength={220}
+                      className="w-full rounded-lg border border-slate-700/80 bg-[#090b10] px-2.5 py-1.5 text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-amber-500/60"
+                    />
                     <textarea
                       rows={2}
                       value={newCharPersonality}
                       onChange={(e) => setNewCharPersonality(e.target.value)}
-                      placeholder="Personalidad / rol fijo (ej. El bromista escéptico del grupo que nunca cree nada hasta ver pruebas)"
+                      placeholder="Identidad / historia del personaje (ej. Estudiante tímido de 23 años que explica finanzas sin tecnicismos)"
                       maxLength={240}
                       className="w-full resize-none rounded-lg border border-slate-700/80 bg-[#090b10] px-2.5 py-1.5 text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-amber-500/60"
                     />
@@ -824,11 +912,66 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
 
                         {isChar && isEditing ? (
                           <div className="mt-1.5 space-y-1.5">
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <select
+                                value={editArchetype}
+                                onChange={(e) => setEditArchetype(e.target.value)}
+                                className="rounded-md border border-slate-700/80 bg-[#090b10] px-1.5 py-1 text-[10px] text-slate-200 outline-none"
+                              >
+                                <option value="">Sin arquetipo</option>
+                                {presets.archetypes.map((a) => (
+                                  <option key={a.id} value={a.id}>
+                                    {a.label_es}
+                                  </option>
+                                ))}
+                              </select>
+                              <select
+                                value={editScenario}
+                                onChange={(e) => setEditScenario(e.target.value)}
+                                className="rounded-md border border-slate-700/80 bg-[#090b10] px-1.5 py-1 text-[10px] text-slate-200 outline-none"
+                              >
+                                <option value="">Escenario libre</option>
+                                {presets.scenarios.map((s) => (
+                                  <option key={s.id} value={s.id}>
+                                    {s.label_es}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              <input
+                                type="text"
+                                value={editNiche}
+                                onChange={(e) => setEditNiche(e.target.value)}
+                                placeholder="Nicho (ej. Finanzas, IA)"
+                                maxLength={140}
+                                className="col-span-2 rounded-md border border-cyan-500/40 bg-[#090b10] px-2 py-1 text-[10px] text-slate-100 outline-none"
+                              />
+                              <select
+                                value={editPlatform}
+                                onChange={(e) => setEditPlatform(e.target.value)}
+                                className="rounded-md border border-slate-700/80 bg-[#090b10] px-1.5 py-1 text-[10px] text-slate-200 outline-none"
+                              >
+                                {presets.platforms.map((p) => (
+                                  <option key={p} value={p}>
+                                    {p}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <input
+                              type="text"
+                              value={editSpeechStyle}
+                              onChange={(e) => setEditSpeechStyle(e.target.value)}
+                              placeholder="Forma de hablar / muletillas..."
+                              maxLength={220}
+                              className="w-full rounded-md border border-slate-700/80 bg-[#090b10] px-2 py-1 text-[10px] text-slate-100 outline-none"
+                            />
                             <textarea
                               rows={2}
                               value={editPersonality}
                               onChange={(e) => setEditPersonality(e.target.value)}
-                              placeholder="Personalidad / rol fijo (ej. El bromista escéptico...)"
+                              placeholder="Personalidad / identidad fija..."
                               maxLength={240}
                               className="w-full resize-none rounded-md border border-amber-500/50 bg-[#090b10] px-2 py-1 text-[11px] text-slate-100 outline-none"
                             />
@@ -840,7 +983,7 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                                 className="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-2 py-0.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/30"
                               >
                                 <Check className="h-3 w-3" />
-                                Guardar rol
+                                Guardar perfil
                               </button>
                               <button
                                 type="button"
@@ -852,9 +995,31 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                             </div>
                           </div>
                         ) : (
-                          <p className="mt-1 line-clamp-2 text-[11px] text-slate-400">
-                            {ent.personality_es || ent.visual_prompt_en || "Sin rol definido aún (pulsa Editar)"}
-                          </p>
+                          <>
+                            {isChar && (ent.persona_archetype || ent.niche_es || ent.scenario_preset) && (
+                              <div className="mt-1 flex flex-wrap gap-1">
+                                {ent.persona_archetype && (
+                                  <span className="rounded bg-fuchsia-500/15 px-1.5 py-0.5 text-[9px] font-medium text-fuchsia-200">
+                                    {presets.archetypes.find((a) => a.id === ent.persona_archetype)?.label_es ??
+                                      ent.persona_archetype}
+                                  </span>
+                                )}
+                                {ent.niche_es && (
+                                  <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[9px] font-medium text-cyan-200">
+                                    Nicho: {ent.niche_es}
+                                  </span>
+                                )}
+                                {(ent.episodes_count ?? 0) > 0 && (
+                                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-medium text-emerald-200">
+                                    {ent.episodes_count} ep.
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            <p className="mt-1 line-clamp-2 text-[11px] text-slate-400">
+                              {ent.personality_es || ent.visual_prompt_en || "Sin rol definido aún (pulsa Perfil)"}
+                            </p>
+                          </>
                         )}
 
                         {isChar && voices.length > 0 && (
@@ -877,13 +1042,29 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                           </div>
                         )}
 
-                        <div className="mt-2 flex items-center gap-1.5">
+                        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                          {isChar && (ent.niche_es || ent.persona_archetype) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onInsertPrompt(
+                                  ent.daily_tutorial_prompt_es ||
+                                    `Genera el tutorial de hoy para ${ent.platform_target || "TikTok"} con ${ent.name}`,
+                                );
+                                onClose();
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-2 py-1 text-[11px] font-medium text-cyan-200 transition hover:bg-cyan-500/25"
+                            >
+                              <Film className="h-3 w-3" />
+                              Tutorial de hoy
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
                               onInsertPrompt(
                                 isChar
-                                  ? `Haz una historia con ${ent.name} sobre `
+                                  ? `Haz un tutorial con ${ent.name} sobre `
                                   : `Haz un video en el escenario ${ent.name} explicando `,
                               );
                               onClose();
@@ -899,12 +1080,17 @@ export function SeriesBibleDrawer({ onClose, onInsertPrompt }: SeriesBibleDrawer
                               onClick={() => {
                                 setEditingSlug(ent.slug);
                                 setEditPersonality(ent.personality_es || "");
+                                setEditArchetype(ent.persona_archetype || "");
+                                setEditNiche(ent.niche_es || "");
+                                setEditScenario(ent.scenario_preset || "");
+                                setEditPlatform(ent.platform_target || "TikTok");
+                                setEditSpeechStyle(ent.speech_style_es || "");
                               }}
                               className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-[#090b10] px-2 py-1 text-[11px] text-slate-300 transition hover:border-amber-500/40 hover:text-amber-200"
-                              title="Editar personalidad / rol fijo"
+                              title="Editar personalidad, nicho y escenario"
                             >
                               <Pencil className="h-3 w-3" />
-                              Rol
+                              Perfil
                             </button>
                           )}
                           <button
