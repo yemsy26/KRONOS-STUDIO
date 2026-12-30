@@ -8,6 +8,7 @@ keeping 1080p visual crispness and exact voice-to-scene synchronization.
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -407,11 +408,16 @@ def detect_series_or_educational_request(
     if any(cue in low for cue in _PURE_CINEMA_OPT_OUT_CUES):
         return SeriesDirectorIntent()
 
+    plain_low = re.sub(
+        r"[^a-z0-9]+",
+        " ",
+        "".join(ch for ch in unicodedata.normalize("NFD", low) if not unicodedata.combining(ch)),
+    ).strip()
     matched_known_entity = next(
         (
             name
             for name in known_entity_names
-            if name and f" {slugify_entity_name(name).replace('_', ' ')} " in f" {slugify_entity_name(low).replace('_', ' ')} "
+            if name and f" {slugify_entity_name(name).replace('_', ' ')} " in f" {plain_low} "
         ),
         "",
     )

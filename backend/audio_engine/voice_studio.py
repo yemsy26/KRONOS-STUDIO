@@ -91,9 +91,10 @@ def sanitize_spanish_dialogue_for_f5(text: str) -> str:
     out = (text or "").strip()
     if not out:
         return ""
-    # 0) Strip stray markdown/asterisk stage directions ('*manda audio*') and outer quote noise
+    # 0) Strip stray markdown/asterisk stage directions ('*manda audio*') and quote noise ("...", '...')
     out = re.sub(r"\*[^*]{2,48}\*?", " ", out)
-    out = out.replace('"', "").replace("“", "").replace("”", "")
+    out = out.replace('"', "").replace("“", "").replace("”", "").replace("‘", "").replace("’", "")
+    out = re.sub(r"(?:^|(?<=\s))'|'(?=$|[\s.,;:!?])", "", out)
     # 1) Normalize stretched chat laughs before collapsing letters
     out = _CHAT_LAUGH_RE.sub("Ja, ja,", out)
     # 2) Collapse 3+ repeated characters ('Daleeee'->'Dale', 'másss'->'más', 'Nooooo'->'No')

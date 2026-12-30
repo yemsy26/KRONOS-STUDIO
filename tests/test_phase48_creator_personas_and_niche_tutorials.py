@@ -90,6 +90,24 @@ def test_tiktok_tutorial_prompt_routes_to_series_not_chat_story() -> None:
     assert ser_intent.wants_presenter is True
     assert ser_intent.presenter_name == "Leo"
     assert ser_intent.aspect_ratio == "9:16"
+    assert ser_intent.include_hero_hook is False
+
+    # Long prompts (>48 chars before entity name!) must STILL match multi-word presenter names cleanly
+    val_prompt = build_creator_daily_prompt(
+        name="Valeria Laurent",
+        niche_es="Relaciones maduras",
+        platform_target="TikTok",
+        persona_archetype="mentor_calmado",
+    )
+    val_intent = detect_series_or_educational_request(val_prompt, known_entity_names=("Valeria Laurent",))
+    assert val_intent.wants_presenter is True
+    assert val_intent.presenter_name == "Valeria Laurent"
+    assert val_intent.include_hero_hook is False
+
+    # Single quotes around Spanish words ('seria') must be stripped so TTS never pauses or mis-stresses 'sería'
+    from backend.audio_engine.voice_studio import sanitize_spanish_dialogue_for_f5
+
+    assert "'" not in sanitize_spanish_dialogue_for_f5("La intimidad no tiene que ser siempre 'seria'... respira.")
 
 
 class _CapturingPersonaLLM(BaseLLMClient):

@@ -278,6 +278,8 @@ async def run_hybrid_series_pipeline(
                 if not series_intent.wants_presenter:
                     char_updates["wants_presenter"] = True
                     char_updates["presenter_name"] = saved_char.name
+                    if series_intent.include_hero_hook:
+                        char_updates["include_hero_hook"] = False
                 if (
                     not series_intent.explicit_aspect_requested
                     and saved_char.platform_target.lower() in ("tiktok", "reels")
