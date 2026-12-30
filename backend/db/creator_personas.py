@@ -76,8 +76,8 @@ PERSONA_ARCHETYPES: dict[PersonaArchetypeId, PersonaArchetypeSpec] = {
             "authentic understated relatable expression"
         ),
         voice_trait_en=(
-            "soft warm slightly bashful authentic conversational tone, gentle close-mic cadence, "
-            "sincere unhurried Latin American Spanish delivery without shouting"
+            "warm steady grounded conversational everyday speaking voice like a real podcast host "
+            "explaining something to a close friend, plain honest cadence, zero acting, zero breathy whisper, zero childlike pitch"
         ),
     ),
     "extrovertido": PersonaArchetypeSpec(
@@ -98,8 +98,8 @@ PERSONA_ARCHETYPES: dict[PersonaArchetypeId, PersonaArchetypeSpec] = {
             "engaging creator presence"
         ),
         voice_trait_en=(
-            "upbeat charismatic energetic Latin American Spanish creator tone, crisp snappy engaging pacing, "
-            "clear expressive studio vocal energy"
+            "natural confident everyday speaking voice, crisp steady conversational pace like a real "
+            "podcast host talking to a friend, zero radio announcer hype, zero exaggerated acting"
         ),
     ),
     "sarcastico": PersonaArchetypeSpec(
@@ -120,8 +120,8 @@ PERSONA_ARCHETYPES: dict[PersonaArchetypeId, PersonaArchetypeSpec] = {
             "relaxed dry-humor charisma"
         ),
         voice_trait_en=(
-            "dry witty deadpan Latin American Spanish conversational voice, sharp comedic timing, "
-            "relaxed articulate direct delivery"
+            "grounded mid-low everyday speaking voice, relaxed matter-of-fact conversational cadence, "
+            "natural plain delivery without sarcasm caricature or theatrical acting"
         ),
     ),
     "mentor_calmado": PersonaArchetypeSpec(
@@ -142,8 +142,8 @@ PERSONA_ARCHETYPES: dict[PersonaArchetypeId, PersonaArchetypeSpec] = {
             "grounded natural presence"
         ),
         voice_trait_en=(
-            "warm steady calm reassuring Latin American Spanish mentor voice, measured crystal-clear "
-            "articulation, authoritative yet friendly tone"
+            "warm steady grounded everyday speaking voice, calm clear unhurried podcast cadence, "
+            "completely natural human tone with zero announcer stiffness or acting"
         ),
     ),
     "curioso_intenso": PersonaArchetypeSpec(
@@ -164,8 +164,8 @@ PERSONA_ARCHETYPES: dict[PersonaArchetypeId, PersonaArchetypeSpec] = {
             "authentic storyteller look"
         ),
         voice_trait_en=(
-            "intrigued expressive Latin American Spanish storyteller voice, engaging curious cadence "
-            "with crisp clear pauses for emphasis"
+            "natural clear everyday speaking voice, attentive grounded conversational rhythm like a real "
+            "documentary podcaster talking normally, zero theatrical drama or exaggerated inflection"
         ),
     ),
     "amigo_cotidiano": PersonaArchetypeSpec(
@@ -186,8 +186,8 @@ PERSONA_ARCHETYPES: dict[PersonaArchetypeId, PersonaArchetypeSpec] = {
             "natural unposed smartphone vibe"
         ),
         voice_trait_en=(
-            "natural warm everyday Latin American Spanish friend voice, relaxed organic conversational flow, "
-            "clean clear close-mic realism"
+            "completely ordinary natural everyday speaking voice, relaxed plain conversational flow like "
+            "a real voice message between friends, zero acting, zero polished announcer tone"
         ),
     ),
 }
@@ -350,16 +350,20 @@ def build_creator_voice_description(
     gender: Literal["female", "male", "neutral"] = "neutral",
     persona_archetype: str = "",
 ) -> str:
-    """Build an expressive Latin American Spanish voice description matched to character gender & personality."""
+    """Build a grounded, natural real-human Latin American Spanish voice description (zero cartoon/acted tone)."""
     arch = get_persona_archetype(persona_archetype)
-    trait = arch.voice_trait_en if arch is not None else "natural clear relatable conversational tone"
+    trait = (
+        arch.voice_trait_en
+        if arch is not None
+        else "grounded mid-register everyday conversational tone like a real voice note, zero acting"
+    )
     if gender == "female":
-        base = "Natural 24-year-old Latin American Spanish female creator voice"
+        base = "Real 26-year-old Latin American woman speaking naturally in Spanish"
     elif gender == "male":
-        base = "Natural 25-year-old Latin American Spanish male creator voice"
+        base = "Real 27-year-old Latin American man speaking naturally in Spanish"
     else:
-        base = "Natural young adult Latin American Spanish creator voice"
-    return f"{base}, {trait}, crisp clean close microphone audio."
+        base = "Real 26-year-old Latin American adult speaking naturally in Spanish"
+    return f"{base}, {trait}, clean dry close microphone recording."
 
 
 def build_creator_daily_prompt(

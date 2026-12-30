@@ -62,8 +62,8 @@ def test_creator_presets_and_ditto_safe_smartphone_portrait_prompts() -> None:
 
     v_timid = build_creator_voice_description(gender="male", persona_archetype="timido")
     v_extro = build_creator_voice_description(gender="female", persona_archetype="extrovertido")
-    assert "bashful" in v_timid.lower() or "soft" in v_timid.lower()
-    assert "energetic" in v_extro.lower() or "upbeat" in v_extro.lower()
+    assert "zero acting" in v_timid.lower() and "zero breathy" in v_timid.lower()
+    assert "zero exaggerated acting" in v_extro.lower() and "everyday speaking voice" in v_extro.lower()
     assert len(PERSONA_ARCHETYPES) >= 6 and len(SAFE_SCENARIO_PRESETS) >= 6
 
 

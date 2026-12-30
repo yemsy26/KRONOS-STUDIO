@@ -29,7 +29,13 @@ from backend.db.creator_personas import (
     build_creator_voice_description,
     list_creator_presets_payload,
 )
-from backend.db.series_bible import EntityKind, SeriesEntity, SeriesVoice, VoiceSourceKind
+from backend.db.series_bible import (
+    EntityKind,
+    SeriesEntity,
+    SeriesVoice,
+    VoiceSourceKind,
+    slugify_entity_name,
+)
 
 router = APIRouter(prefix="/api/series", tags=["series"])
 
@@ -181,7 +187,7 @@ async def create_series_entity(
             raise HTTPException(status_code=404, detail=f"Voz '{voice_slug}' no encontrada.")
         voice_speaker_id = f"voice:{voice.slug}"
     elif kind == "character":
-        voice_speaker_id = f"presenter_{clean_name.lower().replace(' ', '_')[:32]}"
+        voice_speaker_id = f"presenter_{slugify_entity_name(clean_name)[:32]}"
 
     final_vis = visual_prompt_en.strip()
     if kind == "character" and not final_vis and (persona_archetype.strip() or scenario_preset.strip() or niche_es.strip()):

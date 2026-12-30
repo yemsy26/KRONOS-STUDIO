@@ -32,6 +32,7 @@ from backend.audio_engine import (
 )
 from backend.audio_engine.tts_client import SynthesizedLine
 from backend.audio_engine.voice_studio import (
+    prepare_voice_sample_wav,
     sanitize_spanish_dialogue_for_f5,
     verify_tts_lines_intelligibility_offline,
 )
@@ -506,6 +507,69 @@ async def run_hybrid_series_pipeline(
                 )
             tts_dir = series_tmp / "tts"
             tts_dir.mkdir(parents=True, exist_ok=True)
+            # Pre-calibrate brand-new Creator Persona voices on a grounded, neutral everyday Spanish sentence
+            # (never on Beat 1's dramatic/apologetic hook!) so Qwen3-TTS generates a natural unacted human timbre
+            # and persists it directly into `Biblia -> Voces` for consistent reuse & editing!
+            if (
+                not voice_refs
+                and saved_char is not None
+                and plan.wants_presenter
+                and orch.tts_client.detect_capabilities().get("available")
+            ):
+                cal_sentence = (
+                    "Hola, hoy quiero contarte algo sencillo que noté esta semana y que de verdad te puede servir mucho."
+                )
+                cal_dir = tts_dir / "voice_calibration"
+                cal_dir.mkdir(parents=True, exist_ok=True)
+                with contextlib.suppress(Exception):
+                    cal_script = AudioScript(
+                        foley_prompt="",
+                        cast=narrator_cast,
+                        dialogue_lines=[
+                            DialogueLine(
+                                speaker_id=speaker_id,
+                                text=cal_sentence,
+                                start_s=0.0,
+                                on_camera=False,
+                            )
+                        ],
+                        music_prompt="",
+                    )
+                    cal_out = await orch.tts_client.synthesize_script(
+                        script=cal_script,
+                        output_dir=cal_dir,
+                        voice_references={},
+                    )
+                    if cal_out and cal_out[0].wav_path.exists() and cal_out[0].duration_s >= 1.2:
+                        clean_ref = tts_dir / f"biblia_cal_{saved_char.slug}.wav"
+                        prep = await asyncio.to_thread(
+                            prepare_voice_sample_wav,
+                            input_audio_path=cal_out[0].wav_path,
+                            output_wav_path=clean_ref,
+                        )
+                        saved_v = orch.series_bible.upsert_voice(
+                            name=saved_char.name,
+                            source_kind="designed",
+                            source_wav_path=clean_ref,
+                            ref_text=cal_sentence,
+                            voice_description=voice_desc,
+                            gender=plan.narrator_gender,
+                            duration_s=float(prep["duration_s"]),
+                            sample_rate=int(prep["sample_rate"]),
+                        )
+                        saved_p = orch.series_bible.resolve_path(saved_v.wav_path)
+                        if saved_p is not None and saved_p.exists():
+                            voice_refs = {
+                                speaker_id: {
+                                    "ref_wav": str(saved_p.resolve()),
+                                    "ref_text": saved_v.ref_text,
+                                }
+                            }
+                            persisted_voice_speaker_id = f"voice:{saved_v.slug}"
+                            active_named_voice = saved_v
+                            with contextlib.suppress(ValueError):
+                                orch.series_bible.assign_voice_to_entity(saved_char.slug, saved_v.slug)
+
             synthesized: list[SynthesizedLine] = []
             if orch.tts_client.detect_capabilities().get("available"):
                 try:
