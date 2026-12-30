@@ -37,6 +37,26 @@ FIVE_BLOCK_TIMESTAMPS: tuple[tuple[str, str], ...] = (
     ("8:00-10:00", "Cierre en alto"),
 )
 
+# 4 rotating ending archetypes so the series feels like a living open-world teen show (never repetitive!)
+ENDING_ARCHETYPES: tuple[tuple[str, str], ...] = (
+    (
+        "comedia_cotidiana",
+        "Comedia cotidiana: la tensión sube de verdad pero termina en una explicación 100% realista y graciosísima (un malentendido, mascota, familiar o broma).",
+    ),
+    (
+        "misterio_abierto",
+        "Misterio abierto sin confirmar: todos quedan sanos y salvos, pero al final aparece un dato inquietante o desaparece el rastro y nunca logran confirmar si fue real o coincidencia.",
+    ),
+    (
+        "inocente_sin_darse_cuenta",
+        "Ironía dramática (inocente sin darse cuenta): el protagonista convive tranquilo con alguien o algo rarísimo sin notar el peligro, mientras los otros dos en el chat atan cabos escalofriantes y logran sacarlo de ahí sin que él llegue a entender del todo qué pasó.",
+    ),
+    (
+        "susto_con_salida",
+        "Susto paranormal ligero con salida ingeniosa: ocurre un fenómeno genuinamente inexplicable (sin violencia ni daño), el grupo resuelve cómo salir del aprieto con ingenio, humor y apoyo mutuo.",
+    ),
+)
+
 
 def _norm_token(text: str) -> str:
     plain = "".join(
@@ -141,6 +161,8 @@ class DailyRotationPlan(BaseModel):
     protagonista_name: str
     fenomeno: str
     ubicacion_casa: str
+    ending_archetype: str = "comedia_cotidiana"
+    ending_archetype_desc_es: str = ""
     include_guest: bool
     guest_type: str = ""
     guest_description_es: str = ""
@@ -349,8 +371,8 @@ def pick_supporting_cast_for_episode(
       characters so the multi-scene plot has rich, unmistakable vocal & comedic variety without repeating yesterday's!
     """
     want_count = 0
-    if target_duration_s >= 270:
-        want_count = 2 if include_guest else 1
+    if target_duration_s >= 360 and include_guest:
+        want_count = 2
     elif target_duration_s >= 150 or include_guest:
         want_count = 1
     if want_count <= 0:
@@ -390,11 +412,11 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
         title="Chat Terror Adolescente",
         platform="Facebook",
         tone=(
-            "Terror suave y comedia entre amigos (susto cotidiano ligero + bromas + apoyo real; "
-            "nunca pasa nada grave y siempre termina resolviéndose de forma graciosa o tranquilizadora)"
+            "Vida adolescente de mundo abierto con terror suave, misterio cotidiano y comedia natural entre amigos "
+            "(algunos días es falsa alarma graciosísima, otros un misterio sin confirmar y otros uno del grupo ni nota el susto mientras los demás atan cabos; nunca pasa nada grave ni violento)"
         ),
-        min_duration_s=300,
-        max_duration_s=600,
+        min_duration_s=270,
+        max_duration_s=390,
         aspect_ratio="9:16",
         cast=[
             ShowrunnerCastMember(
@@ -483,6 +505,18 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
             "Un espejo del baño que aparece empañado con un mensaje misterioso de noche y al final tiene explicación chistosa",
             "Un ruido raro de rasguños detrás del armario a medianoche que al final tiene explicación graciosa",
             "Unas zapatillas misteriosas frente a la puerta del cuarto cuando todos supuestamente duermen",
+            "En su primer turno cerrando una panadería de barrio, un cliente callado paga con una moneda antigua y desaparece sin abrir la puerta",
+            "Acompañando a un niño callado que dice haberse perdido camino a su casa, hasta que en la cuadra nadie conoce a esa familia",
+            "Trabajando de tarde en la taquilla de un cine casi vacío, alguien sigue comprando el mismo asiento de la fila vacía cada noche",
+            "Esperando el último autobús después del entrenamiento, un pasajero con uniforme escolar viejo conversa con uno del grupo y no aparece en la foto",
+            "Cuidando la casa y el perro de un vecino de fin de semana, el perro le ladra fijo a un pasillo vacío donde la luz se prende sola",
+            "En un turno de medio tiempo en la tiendita de la esquina, suena el teléfono fijo desconectado preguntando por un pedido de hace años",
+            "Dándole tutoría de matemáticas a un chico nuevo en la biblioteca antes del cierre, hasta que el bibliotecario dice que estudiaba solo",
+            "Haciendo un recado en bicicleta al anochecer, un desconocido le indica un atajo por una calle que no existe en el mapa",
+            "Quedándose tarde en el salón vacío por un trabajo escolar, escuchan tiza escribiendo en el pizarrón del aula cerrada de al lado",
+            "En la fila de una farmacia nocturna, alguien detrás le advierte sobre un objeto olvidado que solo su abuela conocía",
+            "Ayudando a ordenar cajas viejas en la ferretería del tío, encuentran una radio sin pilas que empieza a llamar a uno por su apodo",
+            "Caminando por el parque del barrio con neblina, uno conversa alegre con un señor en una banca mientras los amigos notan algo imposible en la foto",
             "Una nota de voz rara enviada por error desde la cocina oscura en medio de la noche",
             "El televisor encendiéndose solo en la sala con un volumen rarísimo cuando bajas por agua",
             "Pasos misteriosos en el techo del segundo piso que hacen pensar en un fantasma bromista",
@@ -490,25 +524,38 @@ def build_default_teen_horror_showrunner() -> ChatSeriesShowrunner:
             "Un dispositivo con nombre espeluznante conectado al internet de la casa",
             "La luz con sensor del patio encendiéndose y apagándose sola cada minuto",
             "Unos golpecitos rítmicos en la ventana del cuarto mientras llueve afuera",
-            "La puerta de la cocina abriéndose sola justo cuando vas por un vaso de leche",
+            "En el vestuario vacío después de educación física, un casillero que estaba con candado aparece abierto con una nota vieja",
+            "Cuidando al primo chiquito por la tarde, el niño insiste en que alguien detrás de la cortina le está enseñando a contar",
             "Una sombra rara proyectada en la cortina del balcón que parece moverse sola",
-            "Un cuaderno escolar que desapareció y apareció en un lugar absurdo de la casa",
+            "Un cuaderno escolar que desapareció y apareció en un lugar absurdo con una página subrayada",
             "Un sonido misterioso saliendo del garaje cuando supuestamente no hay nadie abajo",
-            "Una alarma desconocida sonando dentro del pasillo a las dos de la mañana",
+            "Un mensaje de un número sin guardar que describe exactamente la chaqueta que lleva puesta en la parada del bus",
         ],
         locations_pool=[
             "Cuarto con el armario entreabierto de noche",
             "Baño con el espejo empañado de madrugada",
-            "Cocina oscura bajando por agua a las dos de la mañana",
             "Pasillo del segundo piso frente al cuarto de los papás",
-            "Sala oscura frente al televisor y la ventana a la calle",
+            "Panadería de barrio durante el turno de cierre al anochecer",
+            "Calle residencial silenciosa acompañando a un niño perdido al caer la tarde",
+            "Taquilla y pasillo de un cine antiguo casi vacío en turno de tarde",
+            "Parada del último autobús volviendo del entrenamiento al anochecer",
+            "Casa de un vecino cuidando a su perro durante el fin de semana",
+            "Tiendita de la esquina cubriendo un turno nocturno de medio tiempo",
+            "Biblioteca del colegio justo antes de que apaguen las luces",
+            "Callejón iluminado haciendo un recado en bicicleta al anochecer",
             "Salón de clases vacío quedándose tarde por una tarea",
-            "Parada del autobús escolar volviendo del entrenamiento al anochecer",
+            "Farmacia nocturna del barrio esperando un encargo",
+            "Bodega de la ferretería del tío ordenando cajas viejas",
+            "Parque del barrio con faroles y neblina ligera al caer la noche",
+            "Cocina oscura bajando por agua a las dos de la mañana",
+            "Sala oscura frente al televisor y la ventana a la calle",
             "Patio trasero donde la luz con sensor se prende sola",
             "Escaleras de madera que crujen si despiertas a tus padres",
+            "Vestuario y pasillo del colegio después de educación física",
             "Laboratorio de ciencias del colegio antes de que cierren las puertas",
             "Balcón mirando hacia la calle durante un apagón del barrio",
-            "Biblioteca del colegio justo antes del cierre",
+            "Casa antigua de la tía en las afueras durante una visita de fin de semana",
+            "Garaje medio oscuro bajando a guardar la bicicleta",
         ],
         rules={
             "cadence": "1 video/día",
@@ -575,13 +622,29 @@ def _pick_least_recent(
 
 
 def get_spooky_pov_photo_prompt(phenomenon: str, location: str = "") -> str:
-    """Return a simple, bone-chilling first-person POV dark house photo prompt with ZERO people or phones in frame."""
+    """Return a simple, atmospheric first-person POV empty scene photo prompt with ZERO people or phones in frame."""
     low = _norm_token(f"{phenomenon} {location}")
     suffix = (
-        ", first-person POV dim flashlight lighting at night, empty silent home interior, "
+        ", first-person POV realistic low-light evening smartphone photography, "
         "completely empty of people, no humans, no faces, no hands, no phone in frame, "
-        "realistic moody low-light photography, strictly no text or letters"
+        "moody authentic lighting, strictly no text or letters"
     )
+    if "panaderia" in low:
+        return "quiet empty neighborhood bakery counter at closing time under dim warm fluorescent light with glass display case and an old brass coin resting on the counter" + suffix
+    if "cine" in low or "taquilla" in low:
+        return "empty dimly lit vintage cinema aisle at dusk showing rows of red velvet seats with a single faint spotlight near the back row" + suffix
+    if "autobus" in low or "bus" in low or "parada" in low:
+        return "empty dimly lit neighborhood bus stop bench at dusk under a flickering streetlamp with quiet wet asphalt road ahead" + suffix
+    if "tiendita" in low or "tienda" in low:
+        return "quiet empty corner convenience store aisle at night under cool fluorescent lights with an unplugged retro desk telephone on the counter" + suffix
+    if "parque" in low:
+        return "misty empty neighborhood park footpath at dusk with a wooden bench illuminated by a single warm glowing streetlamp" + suffix
+    if "biblioteca" in low or "salon" in low or "vestuario" in low or "colegio" in low:
+        return "empty quiet high school hallway and classroom doorway at dusk with long shadows across tiled floor and dim sunset light through windows" + suffix
+    if "ferreteria" in low or "bodega" in low or "garaje" in low:
+        return "dimly lit neighborhood hardware storage room with dusty cardboard boxes and an old vintage radio sitting on a wooden workbench" + suffix
+    if "farmacia" in low or "calle" in low or "callejon" in low or "bicicleta" in low:
+        return "quiet empty residential street corner at twilight under glowing streetlights with long tree shadows along the sidewalk" + suffix
     if "espejo" in low or "bano" in low:
         return "steamy fogged dark bathroom mirror at night with faint wet fingerprints on glass and dim cold hallway light behind" + suffix
     if "zapatilla" in low or "puerta" in low or "pasillo" in low:
@@ -598,21 +661,35 @@ def get_spooky_pov_photo_prompt(phenomenon: str, location: str = "") -> str:
         return "dim wooden home staircase descending into a pitch black basement hallway with a weak flashlight beam illuminating the bottom steps" + suffix
     if "mojado" in low or "objeto" in low:
         return "dark bedroom wooden floor at night with wet dripping footprints leading straight from a closed door to the edge of a bed" + suffix
-    return "empty dark home hallway at night with a half-open wooden door and eerie long shadows cast by a dim flashlight beam" + suffix
+    return "empty dimly lit quiet hallway at night with a half-open wooden door and eerie long shadows cast by a dim flashlight beam" + suffix
 
 
 def _filter_compatible_locations(phenomenon: str, locations_pool: list[str], blocked_value: str) -> list[str]:
-    """Keep house location semantically consistent with the chosen phenomenon (e.g. bathroom mirror -> bathroom)."""
+    """Keep scenario location semantically consistent with the chosen open-world or home phenomenon."""
     low = _norm_token(phenomenon)
     blocked_norm = _norm_token(blocked_value)
     room_hints: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+        (("panaderia",), ("panaderia",)),
+        (("cine", "taquilla"), ("cine", "taquilla")),
+        (("autobus", "bus", "parada"), ("parada", "autobus")),
+        (("tiendita",), ("tiendita",)),
+        (("biblioteca", "tutoria"), ("biblioteca",)),
+        (("bicicleta", "atajo"), ("callejon", "bicicleta")),
+        (("salon", "pizarron"), ("salon", "colegio")),
+        (("vestuario", "casillero"), ("vestuario", "colegio")),
+        (("farmacia",), ("farmacia",)),
+        (("ferreteria", "cajas"), ("ferreteria", "bodega")),
+        (("parque", "banca"), ("parque",)),
+        (("vecino", "perro"), ("vecino", "perro")),
+        (("nino", "cuadra"), ("calle", "residencial", "parque")),
+        (("garaje",), ("garaje",)),
         (("bano", "espejo"), ("bano", "espejo")),
-        (("closet", "cama", "cuarto"), ("cuarto", "closet")),
+        (("closet", "armario", "cama", "cuarto"), ("cuarto", "closet", "armario")),
         (("cocina",), ("cocina", "comedor")),
         (("televisor", "sala", "comedor"), ("sala", "comedor")),
         (("pasillo",), ("pasillo", "escaleras")),
-        (("ventana",), ("cuarto", "sala", "balcon")),
-        (("techo",), ("cuarto", "pasillo", "balcon")),
+        (("ventana", "balcon"), ("cuarto", "sala", "balcon")),
+        (("techo", "patio"), ("patio", "cuarto", "pasillo", "balcon")),
     )
     for phen_keys, loc_keys in room_hints:
         if any(k in low for k in phen_keys):
@@ -732,6 +809,10 @@ def compute_rotation_constraints(
         else "ninguno"
     )
 
+    # Rotate through the 4 ending archetypes cleanly so every day brings a fresh flavor (never repetitive!)
+    end_id, end_desc = ENDING_ARCHETYPES[(max(1, ep_num) - 1) % len(ENDING_ARCHETYPES)]
+    next_end_id = ENDING_ARCHETYPES[max(1, ep_num) % len(ENDING_ARCHETYPES)][0]
+
     return DailyRotationPlan(
         showrunner_slug=showrunner.slug,
         dia=dia,
@@ -740,6 +821,8 @@ def compute_rotation_constraints(
         protagonista_name=chosen_prot_name,
         fenomeno=chosen_phen,
         ubicacion_casa=chosen_loc,
+        ending_archetype=end_id,
+        ending_archetype_desc_es=end_desc,
         include_guest=include_guest,
         guest_type=guest_type,
         guest_description_es=guest_desc,
@@ -753,6 +836,7 @@ def compute_rotation_constraints(
             "protagonista": next_prot,
             "fenomeno": next_phen,
             "ubicacion": next_loc,
+            "final_sugerido": next_end_id,
             "invitado_sugerido": next_guest,
         },
     )
@@ -928,6 +1012,30 @@ class ChatShowrunnerStore:
         assert res is not None
         return res
 
+    def upgrade_default_open_world_if_needed(self, showrunner: ChatSeriesShowrunner) -> ChatSeriesShowrunner:
+        """Non-destructively upgrade legacy house-only default series to open-world teen-life pools + 5-6 min window."""
+        if showrunner.slug != TEEN_HORROR_DEFAULT_SLUG:
+            return showrunner
+        default_spec = build_default_teen_horror_showrunner()
+        seen_p = {_norm_token(x) for x in showrunner.phenomena_pool}
+        seen_l = {_norm_token(x) for x in showrunner.locations_pool}
+        new_p = [x for x in default_spec.phenomena_pool if _norm_token(x) not in seen_p]
+        new_l = [x for x in default_spec.locations_pool if _norm_token(x) not in seen_l]
+        needs_dur = showrunner.min_duration_s == 300 and showrunner.max_duration_s == 600
+        if not new_p and not new_l and not needs_dur:
+            return showrunner
+        merged = showrunner.model_copy(
+            update={
+                "tone": default_spec.tone,
+                "min_duration_s": default_spec.min_duration_s if needs_dur else showrunner.min_duration_s,
+                "max_duration_s": default_spec.max_duration_s if needs_dur else showrunner.max_duration_s,
+                # Place brand-new open-world scenarios BEFORE untouched house leftovers so Episode #4 immediately leaves the house!
+                "phenomena_pool": [*showrunner.phenomena_pool[:3], *new_p, *showrunner.phenomena_pool[3:]],
+                "locations_pool": [*showrunner.locations_pool[:3], *new_l, *showrunner.locations_pool[3:]],
+            }
+        )
+        return self.upsert_showrunner(merged)
+
     def seed_default_teen_horror_series(
         self,
         series_bible: SeriesBibleStore | None = None,
@@ -940,6 +1048,7 @@ class ChatShowrunnerStore:
         saved = existing if (existing is not None and not overwrite_cast_entities) else self.upsert_showrunner(default_spec)
         if existing is not None and not existing.active:
             saved = self.upsert_showrunner(existing.model_copy(update={"active": True}))
+        saved = self.upgrade_default_open_world_if_needed(saved)
 
         if series_bible is not None:
             for member in saved.cast:

@@ -236,6 +236,8 @@ async def run_chat_story_pipeline(
                     )
                     saved_entities = orch.series_bible.list_entities(kind="character")
                     char_names = tuple(e.name for e in saved_entities)
+                else:
+                    active_showrunner = orch.chat_showrunner.upgrade_default_open_world_if_needed(active_showrunner)
                 daily_history = orch.chat_showrunner.list_episodes(active_showrunner.slug)
                 prior_daily_lines = orch.chat_showrunner.list_recent_dialogue_lines(active_showrunner.slug)
                 daily_rotation = compute_rotation_constraints(active_showrunner, daily_history)
@@ -763,7 +765,7 @@ async def run_chat_story_pipeline(
                 qc_items = [
                     (orig_i, ln.wav_path, ln.text)
                     for orig_i, ln in sorted(synth_by_msg_idx.items())
-                    if ln.wav_path.exists() and len(ln.text.split()) >= 3
+                    if ln.wav_path.exists() and len(ln.text.split()) >= 2
                 ]
                 if qc_items:
                     await emit(
@@ -776,14 +778,14 @@ async def run_chat_story_pipeline(
                         items=qc_items,
                         runtime_python=orch.settings.comfyui_python,
                         language="es",
-                        min_similarity=0.72,
+                        min_similarity=0.82,
                     )
                     if qc_res:
-                        max_retries = 36 if len(qc_res) >= 80 else 12
+                        max_retries = 36 if len(qc_res) >= 60 else 16
                         # Prioritize WORST-similarity / garbled lines first (not index order!) across up to 2 repair seeds!
                         retried_ok = 0
                         for repair_pass in (1, 2):
-                            cap = max_retries if repair_pass == 1 else min(10, max_retries)
+                            cap = max_retries if repair_pass == 1 else min(14, max_retries)
                             failed_sorted = sorted(
                                 [i for i, r in qc_res.items() if not r.get("passed")],
                                 key=lambda idx_f: float(qc_res.get(idx_f, {}).get("similarity", 0.0)),
@@ -839,7 +841,7 @@ async def run_chat_story_pipeline(
                                     items=retry_qc_items,
                                     runtime_python=orch.settings.comfyui_python,
                                     language="es",
-                                    min_similarity=0.72,
+                                    min_similarity=0.82,
                                 )
                                 for r_ln in retry_out:
                                     if 0 <= r_ln.index < len(failed_sorted):
@@ -872,7 +874,7 @@ async def run_chat_story_pipeline(
             for idx_m, msg in enumerate(plan.messages):
                 if msg.kind == "system_event":
                     sfx_events.append((cursor_s + 0.02, "system"))
-                    seg_dur = 1.45
+                    seg_dur = 2.20
                     message_durations_s.append(seg_dur)
                     cursor_s += seg_dur
                 else:

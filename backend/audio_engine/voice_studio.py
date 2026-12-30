@@ -43,7 +43,18 @@ _TEEN_CHAT_EXPANSIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bdm\b", re.IGNORECASE), "mensaje"),
     (re.compile(r"\bbro\b", re.IGNORECASE), "hermano"),
     (re.compile(r"\bcreepy\b", re.IGNORECASE), "raro"),
+    (re.compile(r"\bspooky\b", re.IGNORECASE), "raro"),
     (re.compile(r"\bfake\b", re.IGNORECASE), "falso"),
+    (re.compile(r"\brandom\b", re.IGNORECASE), "raro"),
+    (re.compile(r"\bcringe\b", re.IGNORECASE), "pena ajena"),
+    (re.compile(r"\bspoiler\b", re.IGNORECASE), "adelanto"),
+    (re.compile(r"\bstalker\b", re.IGNORECASE), "acosador"),
+    (re.compile(r"\bfail\b", re.IGNORECASE), "error"),
+    (re.compile(r"\ball-?\s*stars?\b", re.IGNORECASE), "tenis clásicos"),
+    (re.compile(r"\bporfa\b", re.IGNORECASE), "por favor"),
+    (re.compile(r"\bal[oó]o*\b", re.IGNORECASE), "aló"),
+    (re.compile(r"\buh+\b", re.IGNORECASE), "mm"),
+    (re.compile(r"\bsh+\b", re.IGNORECASE), "silencio"),
     (re.compile(r"\bonline\b", re.IGNORECASE), "en línea"),
     (re.compile(r"\bwhatsapp\b", re.IGNORECASE), "guasap"),
     (re.compile(r"\btiktok\b", re.IGNORECASE), "tic toc"),
@@ -80,6 +91,9 @@ def sanitize_spanish_dialogue_for_f5(text: str) -> str:
     out = (text or "").strip()
     if not out:
         return ""
+    # 0) Strip stray markdown/asterisk stage directions ('*manda audio*') and outer quote noise
+    out = re.sub(r"\*[^*]{2,48}\*?", " ", out)
+    out = out.replace('"', "").replace("“", "").replace("”", "")
     # 1) Normalize stretched chat laughs before collapsing letters
     out = _CHAT_LAUGH_RE.sub("Ja, ja,", out)
     # 2) Collapse 3+ repeated characters ('Daleeee'->'Dale', 'másss'->'más', 'Nooooo'->'No')
