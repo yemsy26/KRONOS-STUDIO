@@ -478,12 +478,18 @@ async def run_hybrid_series_pipeline(
                     language="Spanish",
                 )
             ]
+            tts_caps = orch.tts_client.detect_capabilities()
+            use_expressive_qwen = bool(tts_caps.get("qwen3_voiceclone_ready"))
             tts_lines_spec = [
                 DialogueLine(
                     speaker_id=speaker_id,
-                    text=sanitize_spanish_dialogue_for_f5(normalize_spanish_text_for_tts(beat.narration_es))
+                    text=sanitize_spanish_dialogue_for_f5(
+                        normalize_spanish_text_for_tts(beat.narration_es),
+                        preserve_expressive_punctuation=use_expressive_qwen,
+                    )
                     or normalize_spanish_text_for_tts(beat.narration_es),
                     start_s=float(idx_b * 5.0),
+                    emotion=beat.delivery,
                     on_camera=bool(plan.wants_presenter),
                 )
                 for idx_b, beat in enumerate(plan.beats)
@@ -516,10 +522,11 @@ async def run_hybrid_series_pipeline(
                 not voice_refs
                 and saved_char is not None
                 and plan.wants_presenter
-                and orch.tts_client.detect_capabilities().get("available")
+                and tts_caps.get("available")
             ):
                 cal_sentence = (
-                    "Hola, hoy quiero contarte algo sencillo que noté esta semana y que de verdad te puede servir mucho."
+                    "¡Oye, escucha un segundo! Hoy quiero contarte algo real que noté esta semana, "
+                    "con calma, ¿y sabes qué?, de verdad te va a servir."
                 )
                 cal_dir = tts_dir / "voice_calibration"
                 cal_dir.mkdir(parents=True, exist_ok=True)
@@ -614,6 +621,7 @@ async def run_hybrid_series_pipeline(
                                         speaker_id=line_spec.speaker_id,
                                         text=cand_txt,
                                         start_s=line_spec.start_s,
+                                        emotion=line_spec.emotion,
                                         on_camera=bool(plan.wants_presenter),
                                     )
                                 ],
@@ -711,6 +719,11 @@ async def run_hybrid_series_pipeline(
                                     speaker_id=synth_by_idx[orig_i].speaker_id,
                                     text=synth_by_idx[orig_i].text.replace(". ", ", ").strip(),
                                     start_s=float(rk * 3.0),
+                                    emotion=(
+                                        plan.beats[orig_i].delivery
+                                        if 0 <= orig_i < len(plan.beats)
+                                        else "enfasis_claro"
+                                    ),
                                     on_camera=bool(plan.wants_presenter),
                                 )
                                 for rk, orig_i in enumerate(failed_sorted)
@@ -781,7 +794,12 @@ async def run_hybrid_series_pipeline(
                 else:
                     words = max(4, len(beat.narration_es.split()))
                     voice_dur = max(2.6, words / 2.35)
-                pad_s = 0.55 if idx_b == 0 else 0.65
+                if beat.delivery == "gancho_agil":
+                    pad_s = 0.44 if idx_b == 0 else 0.52
+                elif beat.delivery in ("suave_confidencial", "calido_reflexivo"):
+                    pad_s = 0.72 if idx_b == 0 else 0.80
+                else:
+                    pad_s = 0.55 if idx_b == 0 else 0.65
                 beat_durations.append(round(max(2.6, voice_dur + pad_s), 3))
 
             # Precompute exact xfade windows matching stitch_clips_with_transitions so 1-pass lip-sync

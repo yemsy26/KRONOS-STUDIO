@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -61,6 +64,159 @@ def _trim_edge_silence(wav: Any, sr: int, *, threshold_db: float = -48.0, pad_ms
     if hi - lo < max(160, round(0.15 * sr)):
         return arr
     return arr[lo:hi].copy()
+
+
+# Expressive Creator Persona delivery profiles for Qwen3-TTS-1.7B-Base (0 impact on F5-TTS chat stories).
+# Pairs neural sampling temperature with pitch-preserving tempo, active-RMS leveling, subtle mic-proximity EQ,
+# and natural relative loudness dynamics (faster/lifted hooks, softer close-mic intimate truths, firm emphasis).
+_DELIVERY_PROSODY_PROFILES: dict[str, dict[str, Any]] = {
+    "gancho_agil": {
+        "temperature": 0.82,
+        "top_p": 0.92,
+        "tempo": 1.06,
+        "gain_db": 1.6,
+        "eq": "equalizer=f=3200:t=q:w=1.2:g=1.4",
+        "peak_ceiling": 0.90,
+    },
+    "suave_confidencial": {
+        "temperature": 0.76,
+        "top_p": 0.88,
+        "tempo": 0.94,
+        "gain_db": -3.2,
+        "eq": "equalizer=f=240:t=q:w=1.1:g=1.8,equalizer=f=4200:t=q:w=1.2:g=-2.2",
+        "peak_ceiling": 0.78,
+    },
+    "enfasis_claro": {
+        "temperature": 0.74,
+        "top_p": 0.90,
+        "tempo": 1.01,
+        "gain_db": 1.8,
+        "eq": "equalizer=f=2800:t=q:w=1.1:g=1.6",
+        "peak_ceiling": 0.90,
+    },
+    "calido_reflexivo": {
+        "temperature": 0.76,
+        "top_p": 0.90,
+        "tempo": 0.96,
+        "gain_db": -1.6,
+        "eq": "equalizer=f=260:t=q:w=1.1:g=1.2,equalizer=f=4500:t=q:w=1.2:g=-1.0",
+        "peak_ceiling": 0.83,
+    },
+    "cierre_cercano": {
+        "temperature": 0.78,
+        "top_p": 0.90,
+        "tempo": 0.99,
+        "gain_db": 0.0,
+        "eq": "equalizer=f=280:t=q:w=1.2:g=0.8",
+        "peak_ceiling": 0.87,
+    },
+}
+
+
+def resolve_delivery_prosody(emotion: str, *, repair: bool = False) -> dict[str, Any] | None:
+    """Return prosody parameters for a Creator Persona delivery cue, or None for default neutral playback."""
+    key = (emotion or "").strip().lower()
+    prof = _DELIVERY_PROSODY_PROFILES.get(key)
+    if prof is None:
+        return None
+    out = dict(prof)
+    if repair:
+        # Prioritize crisp intelligibility on Whisper QC retries while keeping emotional dynamics intact
+        out["temperature"] = min(float(out["temperature"]), 0.68)
+        out["tempo"] = max(0.95, min(1.03, float(out["tempo"])))
+    return out
+
+
+def _apply_delivery_prosody_dsp(
+    wav_arr: Any,
+    sr: int,
+    out_wav: Path,
+    profile: dict[str, Any],
+    ffmpeg_exe: str,
+) -> tuple[Any, int]:
+    """Apply baseline active-RMS leveling + pitch-preserving tempo, warmth/presence EQ, and relative dynamics."""
+    import numpy as np
+    import soundfile as sf
+
+    arr = np.asarray(wav_arr, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = np.mean(arr, axis=-1, dtype=np.float32)
+    if arr.size < max(160, int(sr * 0.15)):
+        return arr, sr
+
+    # Level active speech frames to a uniform -17.5 dBFS reference BEFORE relative delivery offsets
+    # so `suave_confidencial` (-3.2 dB) is reliably audible below `gancho_agil` (+1.6 dB) / `enfasis_claro` (+1.8 dB).
+    abs_arr = np.abs(arr)
+    active_mask = abs_arr >= max(1e-4, float(np.max(abs_arr)) * 0.04)
+    active_rms = float(np.sqrt(np.mean(np.square(arr[active_mask])))) if np.any(active_mask) else 0.0
+    if active_rms > 1e-4:
+        target_rms = 10.0 ** (-17.5 / 20.0)
+        base_gain = max(0.5, min(2.0, target_rms / active_rms))
+        arr = arr * base_gain
+
+    tempo = float(profile.get("tempo", 1.0))
+    gain_db = float(profile.get("gain_db", 0.0))
+    eq_filter = str(profile.get("eq") or "").strip()
+    peak_ceiling = float(profile.get("peak_ceiling", 0.88))
+
+    af_parts: list[str] = []
+    if abs(tempo - 1.0) >= 0.005:
+        af_parts.append(f"atempo={tempo:.3f}")
+    if eq_filter:
+        af_parts.append(eq_filter)
+    if abs(gain_db) >= 0.05:
+        af_parts.append(f"volume={gain_db:+.2f}dB")
+
+    exe = ffmpeg_exe or shutil.which("ffmpeg") or ""
+    if af_parts and exe:
+        raw_tmp = out_wav.with_name(f"{out_wav.stem}_raw_prosody.wav")
+        dsp_tmp = out_wav.with_name(f"{out_wav.stem}_dsp_prosody.wav")
+        try:
+            sf.write(str(raw_tmp), arr, int(sr))
+            proc = subprocess.run(
+                [
+                    exe,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(raw_tmp),
+                    "-af",
+                    ",".join(af_parts),
+                    "-ac",
+                    "1",
+                    "-ar",
+                    str(int(sr)),
+                    "-c:a",
+                    "pcm_f32le",
+                    str(dsp_tmp),
+                ],
+                capture_output=True,
+                timeout=20.0,
+                check=False,
+            )
+            if proc.returncode == 0 and dsp_tmp.exists() and dsp_tmp.stat().st_size > 128:
+                proc_arr, proc_sr = sf.read(str(dsp_tmp), dtype="float32", always_2d=False)
+                arr = np.asarray(proc_arr, dtype=np.float32)
+                sr = int(proc_sr)
+            else:
+                arr = arr * (10.0 ** (gain_db / 20.0))
+        except Exception:  # noqa: BLE001
+            arr = arr * (10.0 ** (gain_db / 20.0))
+        finally:
+            raw_tmp.unlink(missing_ok=True)
+            dsp_tmp.unlink(missing_ok=True)
+    elif abs(gain_db) >= 0.05:
+        arr = arr * (10.0 ** (gain_db / 20.0))
+
+    peak_w = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak_w > peak_ceiling and peak_w > 0.0:
+        # Soft saturation ceiling preserves natural transients without harsh digital clipping
+        arr = arr * (peak_ceiling / peak_w)
+    if not math.isfinite(float(np.max(np.abs(arr)))) if arr.size else False:
+        return np.asarray(wav_arr, dtype=np.float32), sr
+    return arr, sr
 
 
 def _valid_ref(ref_info: dict[str, Any] | None) -> tuple[Path, str] | None:
@@ -226,6 +382,7 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
             cached_clone_prompts: dict[str, Any] = {}
             repair = bool(job.get("repair"))
             repair_attempt = int(job.get("repair_attempt") or (1 if repair else 0))
+            ffmpeg_exe = str(job.get("ffmpeg_exe") or shutil.which("ffmpeg") or "")
             for item in qwen_clone_queue:
                 sid = str(item["speaker_id"])
                 text = str(item["text"]).strip()
@@ -239,6 +396,8 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
                 ref_wav, ref_txt = ref
                 cast_info = cast_map.get(sid) or {}
                 language = str(item.get("language") or cast_info.get("language") or "Spanish")
+                emotion = str(item.get("emotion") or "").strip()
+                prosody = resolve_delivery_prosody(emotion, repair=repair)
                 try:
                     if sid not in cached_clone_prompts:
                         cached_clone_prompts[sid] = base_model.create_voice_clone_prompt(
@@ -254,27 +413,38 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
                     if torch.cuda.is_available():
                         torch.cuda.manual_seed_all(seed)
 
+                    gen_temp = (
+                        float(prosody["temperature"])
+                        if prosody is not None
+                        else (0.68 if repair else 0.75)
+                    )
+                    gen_top_p = float(prosody["top_p"]) if prosody is not None else 0.9
+
                     wavs, sr = base_model.generate_voice_clone(
                         text=text,
                         language=language,
                         voice_clone_prompt=cached_clone_prompts[sid],
                         do_sample=True,
-                        temperature=0.68 if repair else 0.75,
-                        top_p=0.9,
+                        temperature=gen_temp,
+                        top_p=gen_top_p,
                     )
                     wav = _trim_edge_silence(wavs[0], int(sr))
-                    arr_w = np.asarray(wav, dtype=np.float32)
-                    peak_w = float(np.max(np.abs(arr_w))) if arr_w.size else 0.0
-                    if peak_w > 0.88:
-                        arr_w = arr_w * (0.88 / peak_w)
-                    sf.write(str(out_wav), arr_w, int(sr))
-                    dur_s = round(len(arr_w) / float(sr), 3)
+                    if prosody is not None:
+                        arr_w, out_sr = _apply_delivery_prosody_dsp(wav, int(sr), out_wav, prosody, ffmpeg_exe)
+                    else:
+                        arr_w = np.asarray(wav, dtype=np.float32)
+                        out_sr = int(sr)
+                        peak_w = float(np.max(np.abs(arr_w))) if arr_w.size else 0.0
+                        if peak_w > 0.88:
+                            arr_w = arr_w * (0.88 / peak_w)
+                    sf.write(str(out_wav), arr_w, out_sr)
+                    dur_s = round(len(arr_w) / float(out_sr), 3)
                     idx = int(item["index"])
                     results_by_idx[idx] = {
                         "index": idx,
                         "speaker_id": sid,
                         "output_wav": str(out_wav),
-                        "sample_rate": int(sr),
+                        "sample_rate": out_sr,
                         "duration_s": dur_s,
                         "start_s": float(item.get("start_s", 0.0)),
                         "engine": "qwen3_tts_voiceclone",

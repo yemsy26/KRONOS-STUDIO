@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from backend.audio_engine.audio_director import AudioScript
 from backend.config import Settings, get_settings
+from backend.image_engine.video_utils import find_ffmpeg_executable
 
 WORKER_SCRIPT_PATH = Path(__file__).resolve().parent / "tts_worker.py"
 
@@ -132,6 +133,7 @@ class LocalTTSClient:
                 "qwen_model_dir": str(self.qwen_tts_dir),
                 "qwen_base_dir": str(self.qwen_base_dir),
                 "prefer_qwen_clone": bool(prefer_qwen_clone),
+                "ffmpeg_exe": find_ffmpeg_executable(),
                 "f5_spanish_ckpt": str(self.f5_spanish_ckpt),
                 "f5_spanish_vocab": str(self.f5_spanish_vocab),
                 "f5_vocos_dir": str(self.f5_vocos_dir),

@@ -77,15 +77,22 @@ _STRETCHED_LETTER_RE = re.compile(r"([A-Za-zÁÉÍÓÚÜÑáéíóúüñ])\1{2,}
 _TRAILING_DOUBLE_S_RE = re.compile(r"([a-záéíóúüñ])ss+\b", re.IGNORECASE)
 
 
-def sanitize_spanish_dialogue_for_f5(text: str) -> str:
-    """Clean casual Spanish WhatsApp/chat text so F5-TTS articulates every word cleanly without clipping or English glitches.
+def sanitize_spanish_dialogue_for_f5(
+    text: str,
+    *,
+    preserve_expressive_punctuation: bool = False,
+) -> str:
+    """Clean casual Spanish text so TTS articulates every word cleanly without clipping or English glitches.
 
     - Collapses stretched chat letters ('Daleeee'->'Dale', 'másss'->'más', 'Nooooo'->'No').
-    - Normalizes stretched laughs ('jajajaja' -> 'Ja, ja,') so F5-TTS never reads 'yajajaja'.
+    - Normalizes stretched laughs ('jajajaja' -> 'Ja, ja,') so TTS never reads 'yajajaja'.
     - Expands casual shorthand ('q', 'xfa', 'xq') and English chat acronyms ('OMG', 'OK', 'AM', 'WTF', 'online')
-      into pure natural Spanish phonetics without changing the on-screen WhatsApp bubble.
+      into pure natural Spanish phonetics without changing the on-screen captions/bubbles.
     - Restores missing opening '¿' on EVERY question clause (even multi-clause lines like '¿Dibujado?, ¿qué onda?')
-      so F5-TTS uses proper Spanish intonation and never fires English 'Qu -> Kw'.
+      so Spanish intonation stays natural and never fires English 'Qu -> Kw'.
+    - When `preserve_expressive_punctuation=True` (used for Qwen3-TTS-1.7B-Base Creator Personas), preserves
+      single expressive `¡...!` exclamations (restoring missing opening `¡`) so neural prosody lifts naturally
+      on hooks and emphasis while keeping F5-TTS chat stories 100% untouched (`False` default).
     - Inserts gentle breath pauses between run-on clauses so words never slam together without rest.
     """
     out = (text or "").strip()
@@ -105,13 +112,21 @@ def sanitize_spanish_dialogue_for_f5(text: str) -> str:
         out = pat.sub(repl, out)
     out = out.replace("…", ", ")
     out = re.sub(r"\.{2,}", ", ", out)
-    # Collapse pure `!!!` to `.` BEFORE collapsing mixed `?!` / `!?` to `?` so `!!!!` never turns into `?`!
-    out = re.sub(r"!{2,}", ".", out)
-    out = re.sub(r"[?!]{2,}", "?", out)
-    out = re.sub(r"\?{2,}", "?", out)
-    # Replace exclamation marks with calm periods so F5-TTS keeps smooth studio headroom
-    out = out.replace("¡", "").replace("!", ".")
-    # Downcase ALL-CAPS words (>=3 letters) so F5-TTS speaks naturally instead of shouting/spelling
+    if preserve_expressive_punctuation:
+        # Collapse multi-bang/mixed punctuation into clean single Spanish marks for expressive neural prosody
+        out = re.sub(r"!{2,}", "!", out)
+        out = re.sub(r"[?!]{2,}", "?", out)
+        out = re.sub(r"\?{2,}", "?", out)
+        out = re.sub(r"¡{2,}", "¡", out)
+        out = re.sub(r"¿{2,}", "¿", out)
+    else:
+        # Collapse pure `!!!` to `.` BEFORE collapsing mixed `?!` / `!?` to `?` so `!!!!` never turns into `?`!
+        out = re.sub(r"!{2,}", ".", out)
+        out = re.sub(r"[?!]{2,}", "?", out)
+        out = re.sub(r"\?{2,}", "?", out)
+        # Replace exclamation marks with calm periods so F5-TTS keeps smooth studio headroom
+        out = out.replace("¡", "").replace("!", ".")
+    # Downcase ALL-CAPS words (>=3 letters) so TTS speaks naturally instead of shouting/spelling
     def _calm_caps(m: re.Match[str]) -> str:
         tok = m.group(0)
         return tok.lower() if tok.isupper() and len(tok) >= 3 else tok
@@ -126,17 +141,49 @@ def sanitize_spanish_dialogue_for_f5(text: str) -> str:
             if not s_clean:
                 continue
             if "¿" not in s_clean:
-                # Lowercase initial 'Qu'/'C' inside secondary question clauses so 'Qué' is never read as 'Kwe'
-                if idx_s > 0 and s_clean[:2] in ("Qu", "QU"):
-                    s_clean = s_clean[0].lower() + s_clean[1:]
-                s_clean = f"¿{s_clean}"
+                # If a sentence break precedes the question inside this segment, insert '¿' right after the break
+                m_prev = re.search(r"^(.*[.!]\s+)([^.!]+)$", s_clean)
+                if m_prev:
+                    prefix_p, q_part = m_prev.group(1), m_prev.group(2).strip(" ,")
+                    s_clean = f"{prefix_p}¿{q_part}"
+                else:
+                    # Lowercase initial 'Qu'/'C' inside secondary question clauses so 'Qué' is never read as 'Kwe'
+                    if idx_s > 0 and s_clean[:2] in ("Qu", "QU"):
+                        s_clean = s_clean[0].lower() + s_clean[1:]
+                    s_clean = f"¿{s_clean}"
             rebuilt.append(f"{s_clean}?")
         tail = segs[-1].strip(" ,")
-        out = ", ".join(rebuilt) + (f" {tail}" if tail else "")
-    # Gentle breath comma after leading Spanish interjections / vocatives if missing
+        sep = " " if preserve_expressive_punctuation else ", "
+        out = sep.join(rebuilt) + (f" {tail}" if tail else "")
+    # Restore missing opening '¡' on exclaimed clauses when expressive punctuation is preserved
+    if preserve_expressive_punctuation and "!" in out:
+        esegs = out.split("!")
+        erebuilt: list[str] = []
+        for seg in esegs[:-1]:
+            s_clean = seg.strip()
+            if not s_clean:
+                continue
+            if "¡" not in s_clean:
+                m_prev = re.search(r"^(.*[.?,]\s+)([^.?,]+)$", s_clean)
+                if m_prev:
+                    prefix_p, e_part = m_prev.group(1), m_prev.group(2).strip()
+                    s_clean = f"{prefix_p}¡{e_part}"
+                else:
+                    s_clean = f"¡{s_clean}"
+            erebuilt.append(f"{s_clean}!")
+        etail = esegs[-1].strip()
+        out = " ".join(erebuilt) + (f" {etail}" if etail else "")
+    # Gentle breath comma after leading standalone Spanish interjections / vocatives if missing
+    # (never split verb + direct complement like "Escúchame un segundo", "Mira esto", "Espera un momento")
     out = re.sub(
-        r"^(Oigan|Chicos|Oye|Espera|Esperen|Mira|Miren|Cállate|Tranquilo|Tranquila|Calma|Bueno|Dale)\s+(?=[A-Za-zÁÉÍÓÚÜÑáéíóúüñ])",
-        r"\1, ",
+        r"^([¡¿]?)(Oigan|Chicos|Oye|Esperen|Miren|Piénsalo|Cállate|Tranquilo|Tranquila|Calma|Bueno|Dale|A ver|La verdad)\s+(?=[A-Za-zÁÉÍÓÚÜÑáéíóúüñ])",
+        r"\1\2, ",
+        out,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(
+        r"^([¡¿]?)(Escucha|Escúchame|Espera|Mira)\s+(?!(?:un|una|esto|eso|bien|aquí|acá|lo|la|el|los|las|que|qué|si|a)\b)(?=[A-Za-zÁÉÍÓÚÜÑáéíóúüñ])",
+        r"\1\2, ",
         out,
         flags=re.IGNORECASE,
     )

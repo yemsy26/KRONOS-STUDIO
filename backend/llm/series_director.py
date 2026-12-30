@@ -34,6 +34,20 @@ from backend.llm.translation_bridge import LocalTranslationBridge
 
 BeatKind = Literal["illustrated_motion", "graphic_card", "hero_video", "presenter_full"]
 CameraMotionKind = Literal["zoom_in", "zoom_out", "pan_left", "pan_right", "pan_up", "drift"]
+DeliveryMode = Literal[
+    "gancho_agil",
+    "suave_confidencial",
+    "enfasis_claro",
+    "calido_reflexivo",
+    "cierre_cercano",
+]
+_VALID_DELIVERIES: tuple[DeliveryMode, ...] = (
+    "gancho_agil",
+    "suave_confidencial",
+    "enfasis_claro",
+    "calido_reflexivo",
+    "cierre_cercano",
+)
 
 _SERIES_STRONG_CUES: tuple[str, ...] = (
     "tutorial",
@@ -358,6 +372,7 @@ class SeriesBeat(BaseModel):
     visual_prompt_en: str = ""
     camera_motion: CameraMotionKind = "zoom_in"
     show_pip_presenter: bool = False
+    delivery: DeliveryMode = "enfasis_claro"
 
 
 class SeriesPlan(BaseModel):
@@ -613,10 +628,10 @@ def _sanitize_narration_es(text: str) -> str:
     cleaned = re.sub(r"\s*[—–]\s*", ", ", cleaned)
     cleaned = cleaned.replace(";", ",")
     cleaned = re.sub(r"\s+", " ", cleaned).strip().strip('"\'«»')
-    # Keep each narration beat concise (<= 20 words) so Spanish TTS stays crisp and unclipped
+    # Keep each narration beat concise (<= 24 words) so Spanish TTS stays crisp and unclipped
     tokens = cleaned.split(" ")
-    if len(tokens) > 20:
-        clipped = " ".join(tokens[:20]).rstrip(",:")
+    if len(tokens) > 24:
+        clipped = " ".join(tokens[:24]).rstrip(",:")
         if not clipped.endswith((".", "!", "?")):
             clipped += "."
         cleaned = clipped
@@ -632,6 +647,16 @@ def _trim_word_boundary(text: str, max_chars: int) -> str:
 
 
 _CAMERAS: tuple[CameraMotionKind, ...] = ("zoom_in", "pan_right", "zoom_out", "pan_left", "drift", "pan_up")
+
+
+def _default_delivery_for_beat(idx_b: int, total: int) -> DeliveryMode:
+    """Return a natural human emotional arc across beats (fast hook -> clarity -> soft truth -> reflection -> warm close)."""
+    if idx_b <= 1:
+        return "gancho_agil"
+    if idx_b >= total:
+        return "cierre_cercano"
+    middle_arc: tuple[DeliveryMode, ...] = ("enfasis_claro", "suave_confidencial", "calido_reflexivo")
+    return middle_arc[(idx_b - 2) % len(middle_arc)]
 
 
 async def plan_series_episode(
@@ -740,11 +765,13 @@ async def plan_series_episode(
             persona_guidance = (
                 "CREATOR PERSONA ROLEPLAY (OBLIGATORIO — ADOPTA 100% ESTE PAPEL EN CADA FRASE DE `narration_es`):\n"
                 + "\n".join(f"- {ln}" for ln in p_lines)
-                + "\nREGLAS DE HABLA HUMANA REAL (CRÍTICO PARA CERO TONO IA):\n"
+                + "\nREGLAS DE HABLA HUMANA REAL Y EMOCIÓN DINÁMICA (CRÍTICO PARA CERO TONO IA):\n"
                 "- Habla de tú a tú frente a cámara como una persona real en TikTok/Reels, jamás como conferencia ni folleto corporativo.\n"
                 "- PROHIBIDO usar frases robóticas o de manual como: 'Hola a todos', 'hoy hablaremos de', 'El primer paso es', 'El segundo paso es', 'Es fundamental', 'En conclusión', 'En este video aprenderás' o 'Espero que te haya servido'.\n"
-                "- Arranca directo con un gancho humano natural en primera/segunda persona (ej. 'Hay algo que casi nadie admite...', 'Si te pasa esto, pon atención...', 'Nadie te dice esta parte...').\n"
-                "- Alterna frases cortas y naturales en español latino cotidiano limpio (sin siglas en inglés como OMG/OK/WTF, sin puntos suspensivos excesivos).\n"
+                "- Arranca directo con un gancho humano ágil en primera/segunda persona (ej. '¡Escúchame un segundo!', '¿Alguna vez notaste esto?', 'Nadie te dice esta parte...').\n"
+                "- CUIDA LAS PAUSAS Y LA EMOCIÓN: alterna frases ágiles con signos expresivos (`¡...!`, `¿...?`) y frases suaves con pausas naturales usando comas (`, `) para bajar el ritmo cuando confieses algo íntimo o importante.\n"
+                "- VARÍA `delivery` ENTRE BLOQUES (NUNCA plano ni igual en todos): usa `gancho_agil` (rápido y enganchador), `suave_confidencial` (voz más baja, íntima y suave), `enfasis_claro` (firme y directo), `calido_reflexivo` (pausado y cercano) y `cierre_cercano` (despedida cálida).\n"
+                "- Español latino cotidiano limpio, bien articulado (sin siglas en inglés como OMG/OK/WTF, sin comillas simples ni dobles dentro de `narration_es`, sin puntos suspensivos excesivos).\n"
             )
 
     if saved_character is not None and saved_character.visual_prompt_en:
@@ -774,7 +801,11 @@ async def plan_series_episode(
         "STRICT RULES:\n"
         f"1. Create EXACTLY {n} ordered beats (index 1..{n}) flowing naturally from Hook -> Main Topics/Scenes -> Closing.\n"
         f"2. `narration_es` MUST be natural, punchy spoken SPANISH ({words_per_beat} words max, "
-        "1-2 short clear sentences using ONLY commas and periods — NO em-dashes, NO brackets, NO markdown). "
+        "1-2 short clear sentences with natural breath commas `,`, periods `.`, and expressive `¿...?` / `¡...!` "
+        "where emotion calls for it — NO em-dashes, NO quotation marks, NO brackets, NO markdown). "
+        "Assign each beat an expressive `delivery` (`gancho_agil`, `suave_confidencial`, `enfasis_claro`, "
+        "`calido_reflexivo`, `cierre_cercano`) varying energy, speed, and softness across beats so the voice "
+        "sounds genuinely human and never monotone. "
         "NEVER mention technical, audio, or formatting directives in `narration_es`, `title_es`, or `bullets_es` "
         "(NEVER say 'sin música', 'sin banda sonora', 'solo voz', 'sin subtítulos', 'sin Wan', '9:16', '16:9', or 'PiP').\n"
         "3. `title_es` MUST be a punchy short SPANISH header (2-5 words, max 38 chars) for that beat.\n"
@@ -808,7 +839,8 @@ async def plan_series_episode(
         '"reasoning_es":"<1 short Spanish sentence explaining structure & pacing>",'
         '"beats":[{"index":1,"kind":"presenter_full|illustrated_motion|graphic_card|hero_video",'
         '"card_template":"bullets|comparison|steps|stat|code","card_data":{},'
-        '"show_pip_presenter":false,"title_es":"<short Spanish header>","narration_es":"<natural Spanish voiceover>",'
+        '"show_pip_presenter":false,"delivery":"gancho_agil|suave_confidencial|enfasis_claro|calido_reflexivo|cierre_cercano",'
+        '"title_es":"<short Spanish header>","narration_es":"<natural Spanish voiceover>",'
         '"bullets_es":["<optional bullet>"],"visual_prompt_en":"<concrete English visual scene>",'
         '"camera_motion":"zoom_in|zoom_out|pan_left|pan_right|pan_up|drift"}]}'
     )
@@ -1035,6 +1067,12 @@ async def plan_series_episode(
                 elif style_en.split(",")[0].lower() not in vis_en.lower():
                     vis_en = f"{vis_en.rstrip('.')}. {style_en}, clean frame with no text or captions."
 
+                deliv_raw = str(item.get("delivery") or "").strip().lower()
+                deliv_val: DeliveryMode = (
+                    deliv_raw  # type: ignore[assignment]
+                    if deliv_raw in _VALID_DELIVERIES
+                    else _default_delivery_for_beat(idx_b, n)
+                )
                 beats_out.append(
                     SeriesBeat(
                         index=idx_b,
@@ -1047,6 +1085,7 @@ async def plan_series_episode(
                         visual_prompt_en=vis_en,
                         camera_motion=cam_raw,  # type: ignore[arg-type]
                         show_pip_presenter=bool(item.get("show_pip_presenter")) and wants_presenter,
+                        delivery=deliv_val,
                     )
                 )
 
@@ -1110,9 +1149,12 @@ async def plan_series_episode(
             "ajustados al milisegundo con consumo mínimo de VRAM."
         )
 
-    # Guarantee beat indices are strictly 1..K and enforce crisp Presenter Full + PiP structure
+    # Guarantee beat indices are strictly 1..K, ensure dynamic delivery variety, and enforce Presenter Full + PiP
     for idx_i, b in enumerate(beats_out, start=1):
         b.index = idx_i
+    if len(beats_out) >= 3 and len({b.delivery for b in beats_out}) <= 1:
+        for idx_i, b in enumerate(beats_out, start=1):
+            b.delivery = _default_delivery_for_beat(idx_i, len(beats_out))
 
     if wants_presenter and beats_out:
         if beats_out[0].kind != "hero_video" or not intent.include_hero_hook:
