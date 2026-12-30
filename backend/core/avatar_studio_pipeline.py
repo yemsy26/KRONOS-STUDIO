@@ -704,7 +704,7 @@ async def run_avatar_studio_pipeline(
                 update={
                     "width": width,
                     "height": height,
-                    "detailer_mode": "off",
+                    "detailer_mode": "face" if use_sdxl_lora_mode else "off",
                     "use_fast_lora": (
                         False
                         if use_sdxl_lora_mode
@@ -716,6 +716,7 @@ async def run_avatar_studio_pipeline(
                     "scheduler": "karras" if use_sdxl_lora_mode else plan.params.scheduler,
                     "pag_scale": 2.0 if use_sdxl_lora_mode else plan.params.pag_scale,
                     "character_lora_name": active_lora_name,
+                    "character_lora_trigger": active_lora_trigger,
                     "character_lora_strength": active_lora_strength,
                 }
             )

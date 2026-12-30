@@ -43,25 +43,29 @@ def test_sdxl_t2i_and_hires_inject_character_lora_node_cleanly() -> None:
     wf_plain = builder.build_sdxl_t2i(plan=plan_plain, checkpoint_name="test_sdxl.safetensors", enable_detailer=False)
     assert "35" not in wf_plain
 
-    # With character LoRA -> node "35" LoraLoader feeds both CLIP encoders and KSampler
+    # With character LoRA + FaceDetailer -> node "35" LoraLoader feeds CLIP, PAG, and FaceDetailer WITH trigger word
     plan_lora = plan_plain.model_copy(
         update={
             "params": plan_plain.params.model_copy(
                 update={
                     "character_lora_name": "kronos_avatar_camila_vega.safetensors",
+                    "character_lora_trigger": "krnav_camila_vega",
                     "character_lora_strength": 0.9,
                     "pag_scale": 2.0,
+                    "detailer_mode": "face",
                 }
             )
         }
     )
-    wf_lora = builder.build_sdxl_t2i(plan=plan_lora, checkpoint_name="test_sdxl.safetensors", enable_detailer=False)
+    wf_lora = builder.build_sdxl_t2i(plan=plan_lora, checkpoint_name="test_sdxl.safetensors", enable_detailer=True)
     assert wf_lora["35"]["class_type"] == "LoraLoader"
     assert wf_lora["35"]["inputs"]["lora_name"] == "kronos_avatar_camila_vega.safetensors"
     assert wf_lora["35"]["inputs"]["strength_model"] == 0.9
     assert wf_lora["2"]["inputs"]["clip"] == ["35", 1]
     assert wf_lora["3"]["inputs"]["clip"] == ["35", 1]
     assert wf_lora["8"]["inputs"]["model"] == ["35", 0]
+    assert wf_lora["24"]["inputs"]["clip"] == ["35", 1]
+    assert wf_lora["24"]["inputs"]["text"].startswith("krnav_camila_vega,")
 
     # Hi-res polish path also wires Character LoRA into PAG + CLIP
     plan_hires = plan_lora.model_copy(

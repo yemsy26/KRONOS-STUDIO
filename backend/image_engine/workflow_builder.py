@@ -1233,9 +1233,17 @@ class FluxKontextWorkflowBuilder:
                 positive_prompt=plan.positive_prompt,
                 profile_id=plan.profile_id,
             )
+            face_pos_text = region_prompts["face_positive"]
+            lora_trig = (plan.params.character_lora_trigger or "").strip()
+            if (
+                plan.params.character_lora_name
+                and lora_trig
+                and lora_trig.lower() not in face_pos_text.lower()
+            ):
+                face_pos_text = f"{lora_trig}, {face_pos_text}"
             wf["24"] = {
                 "class_type": "CLIPTextEncode",
-                "inputs": {"text": region_prompts["face_positive"], "clip": clip_ref},
+                "inputs": {"text": face_pos_text, "clip": clip_ref},
                 "_meta": {"title": "Positive Prompt (FaceDetailer Face)"},
             }
             wf["25"] = {
