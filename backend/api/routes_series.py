@@ -157,9 +157,7 @@ async def get_avatar_studio_presets(container: ContainerDep) -> dict[str, Any]:
             )
     payload["sdxl_checkpoints"] = sdxl_ckpts
     payload["default_sdxl_checkpoint"] = (
-        container.settings.sdxl_default_checkpoint
-        if container.settings.sdxl_default_checkpoint in sdxl_ckpts
-        else (sdxl_ckpts[0] if sdxl_ckpts else "")
+        container.settings.select_sdxl_checkpoint(prefer_adult=True) if sdxl_ckpts else ""
     )
     payload["local_loras"] = local_loras
     payload["lora_training"] = container.lora_trainer.get_status()

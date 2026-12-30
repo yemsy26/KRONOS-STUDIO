@@ -191,6 +191,63 @@ class Settings(BaseSettings):
             ordered.insert(0, self.sdxl_default_checkpoint)
         return ordered
 
+    @staticmethod
+    def is_adult_sdxl_checkpoint(filename: str) -> bool:
+        """Return True when a local SDXL checkpoint filename indicates an adult-specialized model."""
+        low = (filename or "").lower()
+        return any(
+            tok in low
+            for tok in (
+                "lustify",
+                "biglust",
+                "nsfw",
+                "adult",
+                "erotic",
+                "uncensored",
+                "explicit",
+                "sinfully",
+                "xxx",
+                "porn",
+                "nude",
+                "intimate",
+            )
+        )
+
+    def select_sdxl_checkpoint(
+        self,
+        *,
+        prefer_adult: bool = False,
+        preferred_checkpoint: str = "",
+    ) -> str:
+        """Autonomously pick the best installed SDXL checkpoint for general vs adult requests.
+
+        - Honors an explicit `preferred_checkpoint` when it exists on disk.
+        - When `prefer_adult=True`, prioritizes any installed adult-specialized SDXL checkpoint,
+          falling back cleanly to the default/available checkpoint if none is installed yet.
+        - When `prefer_adult=False`, prefers general photoreal checkpoints (avoiding adult-only
+          models for everyday photos/tutorials) and falls back to whatever is available if deleted.
+        """
+        available = self.list_local_sdxl_checkpoints()
+        if not available:
+            return preferred_checkpoint.strip() or self.sdxl_default_checkpoint
+        pref = preferred_checkpoint.strip()
+        if pref and pref in available:
+            return pref
+
+        adult_ckpts = [c for c in available if self.is_adult_sdxl_checkpoint(c)]
+        general_ckpts = [c for c in available if not self.is_adult_sdxl_checkpoint(c)]
+
+        if prefer_adult:
+            if adult_ckpts:
+                return adult_ckpts[0]
+            return available[0]
+
+        if self.sdxl_default_checkpoint in general_ckpts:
+            return self.sdxl_default_checkpoint
+        if general_ckpts:
+            return general_ckpts[0]
+        return available[0]
+
     def detect_local_detailer_models(self) -> dict[str, object]:
         """Inspect local ComfyUI custom_nodes and YOLO bbox folders for Face/Hand Detailer readiness."""
         custom_nodes_dir = self.comfyui_root / "custom_nodes"

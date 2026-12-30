@@ -146,12 +146,26 @@ def test_lora_rest_endpoints_and_local_lora_listing(tmp_path: Path) -> None:
     (models_root / "loras" / "kronos_avatar_camila_vega.safetensors").write_bytes(b"0" * 64)
     (models_root / "loras" / "dmd2_sdxl_4step_lora_fp16.safetensors").write_bytes(b"0" * 64)
 
-    settings = Settings(kronos_data_dir=tmp_path / "data", comfyui_models_root=models_root)
+    settings = Settings(
+        kronos_data_dir=tmp_path / "data",
+        comfyui_root=tmp_path / "comfy",
+        comfyui_models_root=models_root,
+        sdxl_extra_checkpoints_dir=None,
+    )
     loras = list_local_lora_files(settings)
     assert len(loras) == 1
     assert loras[0]["filename"] == "kronos_avatar_camila_vega.safetensors"
     assert loras[0]["is_kronos_avatar"] is True
     assert len(TRAINING_ANGLE_RECIPES) == 12
+
+    # Autonomous SDXL checkpoint bridge: routes general requests to general SDXL and adult/explicit to adult SDXL
+    (models_root / "checkpoints" / "lustifySDXLNSFW_v4.safetensors").write_bytes(b"0" * 64)
+    assert settings.select_sdxl_checkpoint(prefer_adult=True) == "lustifySDXLNSFW_v4.safetensors"
+    assert settings.select_sdxl_checkpoint(prefer_adult=False) == "custom_sdxl.safetensors"
+    assert (
+        settings.select_sdxl_checkpoint(prefer_adult=True, preferred_checkpoint="custom_sdxl.safetensors")
+        == "custom_sdxl.safetensors"
+    )
 
     container = AppContainer(settings=settings)
     app = create_app(container=container)

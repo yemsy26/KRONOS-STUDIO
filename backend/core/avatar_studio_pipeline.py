@@ -388,15 +388,14 @@ async def run_avatar_studio_pipeline(
     )
     selected_sdxl_ckpt = ""
     if use_sdxl_lora_mode:
-        for cand_ckpt in (
-            avatar_config.sdxl_checkpoint,
-            matched_entity.lora_checkpoint if matched_entity is not None else "",
-            orch.settings.sdxl_default_checkpoint,
-            sdxl_ckpts[0] if sdxl_ckpts else "",
-        ):
-            if cand_ckpt and cand_ckpt in sdxl_ckpts:
-                selected_sdxl_ckpt = cand_ckpt
-                break
+        pref_ckpt = (
+            avatar_config.sdxl_checkpoint
+            or (matched_entity.lora_checkpoint if matched_entity is not None else "")
+        )
+        selected_sdxl_ckpt = orch.settings.select_sdxl_checkpoint(
+            prefer_adult=(avatar_config.content_level == "explicito"),
+            preferred_checkpoint=pref_ckpt,
+        )
 
     if is_new_avatar:
         mode: Literal["t2i", "edit"] = "t2i"

@@ -2862,10 +2862,14 @@ class KronosOrchestrator:
             resolved_checkpoint = self.settings.z_image_turbo_unet
         elif effective_image_engine == "sdxl_checkpoint":
             resolved_engine_name = "comfyui_sdxl"
-            available_ckpts = self.settings.list_local_sdxl_checkpoints()
-            resolved_checkpoint = (
-                checkpoint_name
-                or (available_ckpts[0] if available_ckpts else self.settings.sdxl_default_checkpoint)
+            sdxl_intent_check = analyze_prompt_intent(
+                user_prompt,
+                mode="edit" if input_image_path is not None else "t2i",
+                has_mask=(mask_asset_id is not None),
+            )
+            resolved_checkpoint = self.settings.select_sdxl_checkpoint(
+                prefer_adult=bool(sdxl_intent_check.wants_nude_or_undress),
+                preferred_checkpoint=checkpoint_name or "",
             )
         else:
             resolved_engine_name = self.image_engine.engine_name

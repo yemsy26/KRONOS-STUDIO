@@ -225,14 +225,9 @@ class AvatarLoraTrainerManager:
         ckpts = container.settings.list_local_sdxl_checkpoints()
         if not ckpts:
             raise ValueError("No hay ningún checkpoint SDXL instalado en `modelos_activos/checkpoints/`.")
-        chosen_ckpt = (
-            checkpoint_name.strip()
-            if checkpoint_name.strip() in ckpts
-            else (
-                container.settings.sdxl_default_checkpoint
-                if container.settings.sdxl_default_checkpoint in ckpts
-                else ckpts[0]
-            )
+        chosen_ckpt = container.settings.select_sdxl_checkpoint(
+            prefer_adult=True,
+            preferred_checkpoint=checkpoint_name.strip(),
         )
 
         job_id = f"lora_{uuid.uuid4().hex[:10]}"
