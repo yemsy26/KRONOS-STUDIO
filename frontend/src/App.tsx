@@ -323,6 +323,27 @@ export function App() {
           refreshSystem().catch(() => undefined),
           api.getTelemetry().then(setTelemetry).catch(() => undefined),
         ]);
+        if (kind === "completed") {
+          try {
+            const ents = await api.listSeriesEntities();
+            const chars = ents.filter((e) => e.kind === "character");
+            setAvatarStudioEntities(chars);
+            const latestThread = await api.getChatThread(job.chat_id);
+            const lastGen = latestThread.generations[latestThread.generations.length - 1];
+            const gParams = (lastGen?.params ?? {}) as Record<string, unknown>;
+            if (gParams.avatar_studio && gParams.is_new_avatar && typeof gParams.avatar_slug === "string" && gParams.avatar_slug) {
+              const newSlug = gParams.avatar_slug;
+              setAvatarStudioConfig((prev) => ({
+                ...prev,
+                avatar_slug: newSlug,
+                avatar_name: "",
+                create_new_reference: false,
+              }));
+            }
+          } catch {
+            // non-fatal avatar list refresh
+          }
+        }
         if (kind === "error" && message) {
           showNotice("error", message);
         } else if (kind === "cancelled") {

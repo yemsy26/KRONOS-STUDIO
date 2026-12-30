@@ -55,6 +55,17 @@ _MINOR_BLOCK_RE = re.compile(
     re.IGNORECASE,
 )
 
+_AVATAR_STUDIO_AUTO_RE = re.compile(
+    r"\b(?:estudio\s+de\s+avatar|(?:crea|genera|haz)(?:me)?\s+(?:un|una)\s+(?:avatar|modelo)\s+(?:sin\s+fondo|en\s+estudio)|"
+    r"avatar\s+sin\s+fondo)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_avatar_studio_auto_request(user_prompt: str) -> bool:
+    """Strictly detect explicit background-free avatar creation commands in Auto mode without touching normal images."""
+    return bool(_AVATAR_STUDIO_AUTO_RE.search(user_prompt or ""))
+
 _AVATAR_STUDIO_OPTICS_EN = (
     "photorealistic editorial photography captured on 35mm full-frame camera, natural skin texture "
     "and realistic pores, authentic ambient lighting and grounded shadows matching the location, "

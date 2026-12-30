@@ -50,6 +50,7 @@ from backend.audio_engine.staging import (
 from backend.audio_engine.timeline import DialogueTooLong, PreparedAudio, fit_dialogue, wan_frames
 from backend.config import Settings, get_settings
 from backend.core.avatar_studio_pipeline import (
+    detect_avatar_studio_auto_request,
     parse_avatar_studio_config,
     run_avatar_studio_pipeline,
 )
@@ -81,6 +82,7 @@ from backend.db.series_bible import (
     detect_explicit_save_entity_command,
 )
 from backend.image_engine import publishing
+from backend.image_engine.avatar_cutout import extract_avatar_cutout
 from backend.image_engine.base import (
     BaseMediaEngine,
     MediaGenerationCancelledError,
@@ -2111,22 +2113,37 @@ class KronosOrchestrator:
                 source_loop_path=temp_loop,
                 chat_id=chat_id,
             )
+            cutout_ready = False
+            if (
+                entity_kind == "character"
+                and str(target_asset.get("role") or "") != "upload"
+                and re.search(r"\b(?:avatar|modelo|sin\s+fondo)\b", user_prompt, re.IGNORECASE)
+            ):
+                bible_dir = self.settings.data_path / "series_bible"
+                bible_dir.mkdir(parents=True, exist_ok=True)
+                cut_rep = await extract_avatar_cutout(
+                    settings=self.settings,
+                    source_image_path=img_path,
+                    out_cutout_rgba=bible_dir / f"{entity.slug}_cutout.png",
+                    out_neutral_rgb=bible_dir / f"{entity.slug}_neutral.png",
+                )
+                cutout_ready = bool(cut_rep.get("ok"))
         finally:
             if tmp_dir is not None:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
-        kind_es = "Escenario" if entity_kind == "set" else "Personaje/Presentador"
+        kind_es = "Escenario" if entity_kind == "set" else "Personaje/Avatar"
         hint_es = (
             f"en el escenario {entity.name}"
             if entity_kind == "set"
-            else f"con {entity.name} o con mi presentador"
+            else f"con {entity.name} o selecciónalo en Estudio de Avatar"
         )
         assistant_msg = self.repo.add_message(
             chat_id=chat_id,
             role="assistant",
             content=(
                 f"{kind_es} '{entity.name}' guardado en la Biblia de Serie"
-                f"{' (retrato + bucle base listos)' if entity.presenter_loop_path else ''}. "
+                f"{' (recorte sin fondo listo)' if cutout_ready else (' (retrato + bucle base listos)' if entity.presenter_loop_path else '')}. "
                 f"Puedes reutilizarlo en cualquier chat escribiendo '{hint_es}'."
             ),
         )
@@ -2436,8 +2453,13 @@ class KronosOrchestrator:
             is_continuation = True
 
         is_video = modality == "video"
+        auto_avatar_studio = (
+            auto_route
+            and creative_format == "auto"
+            and detect_avatar_studio_auto_request(user_prompt)
+        )
         if (
-            creative_format == "avatar_studio"
+            (creative_format == "avatar_studio" or auto_avatar_studio)
             and not input_is_video
             and mask_asset_id is None
             and not self.settings.kronos_kaggle
@@ -2447,6 +2469,8 @@ class KronosOrchestrator:
                 raw_av_cfg if isinstance(raw_av_cfg, dict) else None,
                 user_prompt,
             )
+            if auto_avatar_studio and not avatar_cfg.avatar_slug:
+                avatar_cfg = avatar_cfg.model_copy(update={"create_new_reference": True})
             return await run_avatar_studio_pipeline(
                 self,
                 chat=chat,

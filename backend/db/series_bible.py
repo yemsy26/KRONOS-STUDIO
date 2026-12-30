@@ -61,7 +61,7 @@ _REUSE_SET_CUES: tuple[str, ...] = (
 _SAVE_ENTITY_RE = re.compile(
     r"\b(?:guarda(?:r)?|registra(?:r)?|recuerda)\s+"
     r"(?:(?:a\s+)?(?:este|esta|el|la)\s+)?"
-    r"(personaje|presentador(?:a)?|profesor(?:a)?|anfitri[oó]n(?:a)?|escenario|estudio|set)\s+"
+    r"(personaje|avatar|modelo|presentador(?:a)?|profesor(?:a)?|anfitri[oó]n(?:a)?|escenario|estudio|set)\s+"
     r"(?:como|llamad[oa])\s+[\"“«]?([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 ._-]{1,38})[\"”»]?",
     re.IGNORECASE,
 )

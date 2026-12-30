@@ -15,11 +15,13 @@ from backend.api.deps import AppContainer
 from backend.config import Settings, get_settings
 from backend.core.avatar_studio_pipeline import (
     AvatarStudioConfig,
+    detect_avatar_studio_auto_request,
     list_avatar_studio_presets,
     parse_avatar_studio_config,
     validate_avatar_studio_policy,
 )
 from backend.core.social_photo_pipeline import detect_social_photo_request
+from backend.db.series_bible import detect_explicit_save_entity_command
 from backend.image_engine.avatar_cutout import extract_avatar_cutout
 from backend.llm.agent_guard import resolve_autonomous_route
 from backend.llm.challenge_director import detect_viral_challenge_request
@@ -81,6 +83,16 @@ def test_avatar_studio_config_parsing_and_format_isolation() -> None:
     # Name inferred cleanly from Spanish chat text when field omitted
     cfg2 = parse_avatar_studio_config({}, "Crea un avatar llamado Camila Vega con vestido crema")
     assert cfg2.avatar_name.startswith("Camila Vega")
+
+    # Auto chat trigger matches explicit background-free avatar creation ONLY (never normal photos/edits)
+    assert detect_avatar_studio_auto_request("Crea un avatar sin fondo llamado Camila Vega") is True
+    assert detect_avatar_studio_auto_request("Genera una modelo sin fondo llamada Sofia") is True
+    assert detect_avatar_studio_auto_request("Crea una imagen de una mujer en la playa") is False
+    assert detect_avatar_studio_auto_request("Agrégale una blusa manteniendo lo demás igual") is False
+
+    # Chat save command now recognizes "avatar" and "modelo" as characters
+    assert detect_explicit_save_entity_command("Guarda este avatar como Camila Vega") == ("character", "Camila Vega")
+    assert detect_explicit_save_entity_command("Guarda esta modelo como Luna Solis") == ("character", "Luna Solis")
 
     # Other formats MUST NEVER hijack `creative_format="avatar_studio"`
     assert detect_social_photo_request("foto móvil de avatar", force_format="avatar_studio").enabled is False

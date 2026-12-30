@@ -370,11 +370,10 @@ async def run_social_photo_pipeline(
                     c_client = orch.get_llm_client(cand_prov)
                     await c_client.ensure_model_loaded(cand_model)
                     plan = await orch.translator.translate(
-                        llm_client=c_client,
+                        client=c_client,
                         model_id=cand_model,
                         user_prompt=prompt_for_llm,
                         profile_id="realism",
-                        mode=mode,
                         modality="image",
                         image_engine=chosen_engine,
                         input_image_path=resolved_ref_path,
