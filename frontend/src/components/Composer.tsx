@@ -36,6 +36,7 @@ import type {
   ImageEngineId,
   ImageEngineOption,
   LLMModelInfo,
+  LoraTrainingStatus,
   ModalityId,
   QualityPresetId,
   SeriesEntityRecord,
@@ -108,8 +109,12 @@ interface ComposerProps {
   avatarStudioConfig?: AvatarStudioParams;
   avatarStudioEntities?: SeriesEntityRecord[];
   avatarStudioPresets?: AvatarStudioPresetsPayload | null;
+  loraTrainingStatus?: LoraTrainingStatus | null;
   onAvatarStudioConfigChange?: (next: AvatarStudioParams) => void;
   onRefreshAvatarStudioEntities?: () => void;
+  onStartLoraTraining?: (slug: string, checkpointName?: string, steps?: number) => void;
+  onCancelLoraTraining?: () => void;
+  onAssignEntityLora?: (slug: string, loraFilename: string, checkpointName?: string) => void;
   profileId: string;
   imageEngine: ImageEngineId;
   videoEngine: VideoEngineId;
@@ -158,8 +163,12 @@ export function Composer({
   avatarStudioConfig,
   avatarStudioEntities = [],
   avatarStudioPresets = null,
+  loraTrainingStatus = null,
   onAvatarStudioConfigChange,
   onRefreshAvatarStudioEntities,
+  onStartLoraTraining,
+  onCancelLoraTraining,
+  onAssignEntityLora,
   profileId,
   imageEngine,
   videoEngine,
@@ -227,16 +236,28 @@ export function Composer({
     create_new_reference: false,
   };
   const selectedAvatarEntity = avatarStudioEntities.find((e) => e.slug === avCfg.avatar_slug) ?? null;
+  const loraBusy = Boolean(
+    loraTrainingStatus &&
+      (loraTrainingStatus.state === "preparing_dataset" ||
+        loraTrainingStatus.state === "training" ||
+        loraTrainingStatus.state === "saving"),
+  );
+  const explicitReady = Boolean(
+    selectedAvatarEntity && !avCfg.create_new_reference && selectedAvatarEntity.lora_ready,
+  );
   const avatarStudioReady =
     isAvatarStudio &&
-    avCfg.content_level !== "explicito" &&
-    (prompt.trim().length > 0 ||
-      Boolean(selectedAvatarEntity && !avCfg.create_new_reference) ||
-      avCfg.avatar_name.trim().length >= 2);
+    !loraBusy &&
+    (avCfg.content_level === "explicito"
+      ? explicitReady
+      : prompt.trim().length > 0 ||
+        Boolean(selectedAvatarEntity && !avCfg.create_new_reference) ||
+        avCfg.avatar_name.trim().length >= 2);
   const canSubmit =
     (isAvatarStudio ? avatarStudioReady : prompt.trim().length > 0) &&
     !isGenerating &&
     !isUploading &&
+    !loraBusy &&
     (autoMode ? true : modelId.length > 0 && (!isVideo || videoAvailable));
 
   return (
@@ -1090,7 +1111,8 @@ export function Composer({
                       .filter((ent) => ent.image_url)
                       .map((ent) => (
                         <option key={ent.slug} value={ent.slug}>
-                          {ent.name} {ent.has_cutout ? "(sin fondo)" : ""}
+                          {ent.name}
+                          {ent.lora_ready ? " · LoRA" : ent.has_cutout ? " (sin fondo)" : ""}
                         </option>
                       ))}
                   </select>
@@ -1142,7 +1164,7 @@ export function Composer({
                     [
                       { id: "leve", label: "Leve" },
                       { id: "sugerente", label: "Sugerente" },
-                      { id: "explicito", label: "Explícito (B2)" },
+                      { id: "explicito", label: "Explícito" },
                     ] as Array<{ id: AvatarContentLevel; label: string }>
                   ).map((lvl) => (
                     <button
@@ -1155,7 +1177,7 @@ export function Composer({
                       className={`rounded-md px-2 py-0.5 text-[10px] font-medium transition ${
                         avCfg.content_level === lvl.id
                           ? lvl.id === "explicito"
-                            ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40"
+                            ? "bg-fuchsia-500/25 text-fuchsia-200 ring-1 ring-fuchsia-500/45"
                             : "bg-rose-500/25 text-rose-200 ring-1 ring-rose-500/45"
                           : "text-slate-400 hover:text-slate-200"
                       }`}
@@ -1186,15 +1208,170 @@ export function Composer({
               </div>
             </div>
 
-            {avCfg.content_level === "explicito" ? (
+            {/* Phase B2 Live LoRA Training Bar */}
+            {loraBusy && loraTrainingStatus && (
+              <div className="space-y-1.5 rounded-lg border border-fuchsia-500/40 bg-fuchsia-500/10 px-2.5 py-2 text-[11px] text-fuchsia-100">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium">
+                    Entrenando LoRA ({loraTrainingStatus.avatar_name}): {loraTrainingStatus.message}
+                  </span>
+                  {onCancelLoraTraining && (
+                    <button
+                      type="button"
+                      onClick={onCancelLoraTraining}
+                      className="rounded-md border border-rose-400/50 bg-rose-500/20 px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-500/30"
+                    >
+                      Cancelar
+                    </button>
+                  )}
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-900">
+                  <div
+                    className="h-full bg-fuchsia-400 transition-all duration-300"
+                    style={{
+                      width: `${
+                        loraTrainingStatus.state === "preparing_dataset"
+                          ? Math.max(
+                              6,
+                              Math.round(
+                                (loraTrainingStatus.dataset_done /
+                                  Math.max(1, loraTrainingStatus.dataset_total)) *
+                                  45,
+                              ),
+                            )
+                          : Math.min(
+                              100,
+                              45 +
+                                Math.round(
+                                  (loraTrainingStatus.step /
+                                    Math.max(1, loraTrainingStatus.total_steps)) *
+                                    55,
+                                ),
+                            )
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Phase B2 Character LoRA & SDXL Checkpoint Strip (shown on Explicit OR when an existing avatar is selected) */}
+            {selectedAvatarEntity && !avCfg.create_new_reference && !loraBusy && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/90 bg-[#080a10] px-2.5 py-1.5 text-[10px]">
+                <div className="flex flex-wrap items-center gap-2">
+                  {selectedAvatarEntity.lora_ready ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-300">
+                      LoRA listo · {selectedAvatarEntity.lora_filename}
+                    </span>
+                  ) : (
+                    <span className="text-slate-400">
+                      Sin LoRA propio{avCfg.content_level === "explicito" ? " (obligatorio para Explícito)" : " (opcional para poses libres)"}
+                    </span>
+                  )}
+
+                  {(avatarStudioPresets?.sdxl_checkpoints?.length ?? 0) > 0 && (
+                    <select
+                      aria-label="Checkpoint SDXL para LoRA y nivel Explícito"
+                      disabled={isGenerating}
+                      value={
+                        avCfg.sdxl_checkpoint ||
+                        selectedAvatarEntity.lora_checkpoint ||
+                        avatarStudioPresets?.default_sdxl_checkpoint ||
+                        ""
+                      }
+                      onChange={(e) =>
+                        onAvatarStudioConfigChange({ ...avCfg, sdxl_checkpoint: e.target.value })
+                      }
+                      className="max-w-[200px] truncate rounded-md border border-slate-700 bg-[#0d1017] px-1.5 py-0.5 text-[10px] text-slate-200 outline-none"
+                      title="Checkpoint SDXL local (agrega tus checkpoints adultos en modelos_activos/checkpoints/)"
+                    >
+                      {(avatarStudioPresets?.sdxl_checkpoints ?? []).map((ck) => (
+                        <option key={ck} value={ck}>
+                          SDXL: {ck}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  {selectedAvatarEntity.lora_ready && avCfg.content_level === "explicito" && (
+                    <select
+                      aria-label="Fuerza del LoRA del avatar"
+                      disabled={isGenerating}
+                      value={String(avCfg.lora_strength ?? selectedAvatarEntity.lora_strength ?? 0.85)}
+                      onChange={(e) =>
+                        onAvatarStudioConfigChange({
+                          ...avCfg,
+                          lora_strength: Number(e.target.value),
+                        })
+                      }
+                      className="rounded-md border border-slate-700 bg-[#0d1017] px-1.5 py-0.5 text-[10px] text-slate-200 outline-none"
+                      title="Fuerza de identidad del LoRA (0.85 recomendado)"
+                    >
+                      <option value="0.75">Fuerza 0.75</option>
+                      <option value="0.85">Fuerza 0.85</option>
+                      <option value="1">Fuerza 1.0</option>
+                    </select>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {onAssignEntityLora && (avatarStudioPresets?.local_loras?.length ?? 0) > 0 && (
+                    <select
+                      aria-label="Vincular archivo LoRA local"
+                      disabled={isGenerating}
+                      value={selectedAvatarEntity.lora_filename || ""}
+                      onChange={(e) =>
+                        onAssignEntityLora(
+                          selectedAvatarEntity.slug,
+                          e.target.value,
+                          avCfg.sdxl_checkpoint || avatarStudioPresets?.default_sdxl_checkpoint,
+                        )
+                      }
+                      className="max-w-[165px] truncate rounded-md border border-slate-700 bg-[#0d1017] px-1.5 py-0.5 text-[10px] text-slate-300 outline-none"
+                      title="Vincular un .safetensors ya existente en modelos_activos/loras/"
+                    >
+                      <option value="">Vincular LoRA local...</option>
+                      {(avatarStudioPresets?.local_loras ?? []).map((lf) => (
+                        <option key={lf.filename} value={lf.filename}>
+                          {lf.filename} ({lf.size_mb} MB)
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  {onStartLoraTraining && (
+                    <button
+                      type="button"
+                      disabled={isGenerating}
+                      onClick={() =>
+                        onStartLoraTraining(
+                          selectedAvatarEntity.slug,
+                          avCfg.sdxl_checkpoint ||
+                            selectedAvatarEntity.lora_checkpoint ||
+                            avatarStudioPresets?.default_sdxl_checkpoint,
+                          280,
+                        )
+                      }
+                      className="rounded-md border border-fuchsia-500/45 bg-fuchsia-500/15 px-2 py-0.5 text-[10px] font-medium text-fuchsia-200 transition hover:bg-fuchsia-500/25 disabled:opacity-40"
+                      title="Genera 12 ángulos del avatar y entrena su LoRA SDXL local en 8 GB VRAM (~25-35 min)"
+                    >
+                      {selectedAvatarEntity.lora_ready ? "Re-entrenar LoRA" : "Entrenar LoRA (12 ángulos)"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {avCfg.content_level === "explicito" && (!selectedAvatarEntity || avCfg.create_new_reference) && (
               <div className="flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                 <span>
-                  Nivel <strong>Explícito</strong> reservado para <strong>Fase B2</strong> (requiere checkpoint SDXL adulto local + LoRA del avatar). Selecciona <strong>Leve</strong> o <strong>Sugerente</strong> para generar ahora.
+                  Primero crea tu avatar ficticio en nivel <strong>Leve</strong> sin fondo, selecciónalo arriba y pulsa <strong>Entrenar LoRA</strong> para desbloquear el nivel <strong>Explícito</strong> con identidad fija.
                 </span>
               </div>
-            ) : (
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            )}
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                 <div>
                   <input
                     type="text"
@@ -1244,7 +1421,11 @@ export function Composer({
                     onChange={(e) =>
                       onAvatarStudioConfigChange({ ...avCfg, outfit_es: e.target.value })
                     }
-                    placeholder="Vestimenta / ropa (ej. Vestido satinado...)"
+                    placeholder={
+                      avCfg.content_level === "explicito"
+                        ? "Vestimenta / sin ropa (opcional)"
+                        : "Vestimenta / ropa (ej. Vestido satinado...)"
+                    }
                     className="w-full rounded-lg border border-slate-800 bg-[#090b10] px-2.5 py-1 text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-rose-500/50"
                   />
                   <datalist id="kronos-avatar-outfits">
@@ -1257,7 +1438,6 @@ export function Composer({
                   </datalist>
                 </div>
               </div>
-            )}
           </div>
         )}
 

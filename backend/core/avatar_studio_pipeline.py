@@ -90,6 +90,10 @@ _LEVEL_STYLE_HINTS_EN: dict[str, str] = {
         "tasteful high-fashion glamour photography, soft dramatic editorial lighting, alluring confident pose, "
         "luxury boudoir or evening aesthetic, tasteful covered silhouette"
     ),
+    "explicito": (
+        "unrestricted artistic adult glamour photography of a consenting fictional adult character, "
+        "natural realistic human anatomy and skin texture, authentic 35mm full-frame lighting and depth"
+    ),
 }
 
 
@@ -104,6 +108,9 @@ class AvatarStudioConfig(BaseModel):
     outfit_es: str = ""
     aspect_ratio: AvatarAspectRatio = "4:5"
     create_new_reference: bool = False
+    sdxl_checkpoint: str = ""
+    lora_strength: float | None = None
+    use_lora_if_ready: bool = True
 
 
 def list_avatar_studio_presets() -> dict[str, Any]:
@@ -194,6 +201,10 @@ def parse_avatar_studio_config(
     pose_es = str(raw.get("pose_es") or "").strip()[:140]
     outfit_es = str(raw.get("outfit_es") or "").strip()[:160]
     create_new = bool(raw.get("create_new_reference"))
+    sdxl_ckpt = Path(str(raw.get("sdxl_checkpoint") or "")).name.strip() if raw.get("sdxl_checkpoint") else ""
+    raw_lstr = raw.get("lora_strength")
+    lora_str = max(0.1, min(1.5, float(raw_lstr))) if raw_lstr not in (None, "") else None
+    use_lora = bool(raw.get("use_lora_if_ready", True))
 
     # Infer name from prompt if user asked "crea un avatar llamado X" without filling the field
     if not slug and not name:
@@ -214,6 +225,9 @@ def parse_avatar_studio_config(
         outfit_es=outfit_es,
         aspect_ratio=ar,
         create_new_reference=create_new,
+        sdxl_checkpoint=sdxl_ckpt,
+        lora_strength=lora_str,
+        use_lora_if_ready=use_lora,
     )
 
 
@@ -222,8 +236,11 @@ def validate_avatar_studio_policy(
     config: AvatarStudioConfig,
     user_prompt: str,
     input_asset: dict[str, Any] | None,
+    matched_entity: SeriesEntity | None = None,
+    lora_ready: bool = False,
+    sdxl_ready: bool = True,
 ) -> None:
-    """Enforce fictional-adult-only boundary and clear Phase B2 gate for explicit content."""
+    """Enforce fictional-adult-only boundary and require trained/linked character LoRA for explicit level."""
     if input_asset is not None and str(input_asset.get("role") or "") == "upload":
         raise ValueError(
             "Estudio de Avatar funciona solo con avatares ficticios creados dentro de KRONOS STUDIO "
@@ -236,11 +253,21 @@ def validate_avatar_studio_policy(
             "Estudio de Avatar solo permite personajes ficticios adultos (mayores de edad)."
         )
     if config.content_level == "explicito":
-        raise ValueError(
-            "El nivel 'Explícito' corresponde a la Fase B2: requiere instalar localmente un checkpoint "
-            "SDXL para adultos y entrenar un LoRA del avatar para mantener su identidad. Usa 'Leve' o "
-            "'Sugerente' ahora en Fase B1."
-        )
+        if not sdxl_ready:
+            raise ValueError(
+                "El nivel 'Explícito' requiere al menos un checkpoint SDXL en `modelos_activos/checkpoints/`."
+            )
+        if matched_entity is None or config.create_new_reference:
+            raise ValueError(
+                "Para usar el nivel 'Explícito', primero crea tu avatar ficticio en nivel 'Leve' sin fondo "
+                "y luego entrena o vincula su LoRA desde el botón 'Entrenar LoRA'."
+            )
+        if not lora_ready:
+            raise ValueError(
+                f"El avatar '{matched_entity.name}' aún no tiene un LoRA entrenado/vinculado. "
+                "Pulsa 'Entrenar LoRA' en el panel Estudio de Avatar (o vincula un archivo .safetensors local) "
+                "para mantener su rostro exacto en nivel Explícito."
+            )
 
 
 def _resolve_avatar_entity(
@@ -282,9 +309,13 @@ def _compose_shoot_brief_es(config: AvatarStudioConfig, user_prompt: str, avatar
     if clean_extra and not clean_extra.lower().startswith("sesión estudio de avatar"):
         parts.append(f"Indicaciones adicionales: {clean_extra}")
     level_note = (
-        "Estilo editorial glamour elegante y sugerente (con buen gusto, iluminación cuidada)"
-        if config.content_level == "sugerente"
-        else "Estilo fotográfico editorial moderno y natural"
+        "Fotografía artística adulta sin censura de personaje ficticio mayor de edad, anatomía realista y natural"
+        if config.content_level == "explicito"
+        else (
+            "Estilo editorial glamour elegante y sugerente (con buen gusto, iluminación cuidada)"
+            if config.content_level == "sugerente"
+            else "Estilo fotográfico editorial moderno y natural"
+        )
     )
     parts.append(level_note)
     return f"Sesión fotográfica con el avatar ficticio adulto {avatar_name}. " + ". ".join(parts) + "."
@@ -306,12 +337,6 @@ async def run_avatar_studio_pipeline(
     """Execute Phase B1 `Estudio de Avatar`: create background-free fictional avatar OR shoot in new scene."""
     from backend.core.orchestrator import OrchestrationResult, _emit
 
-    validate_avatar_studio_policy(
-        config=avatar_config,
-        user_prompt=user_prompt,
-        input_asset=input_asset,
-    )
-
     chat_id = str(chat["id"])
     pipeline_t0 = time.perf_counter()
     width, height = _ASPECT_DIMS.get(avatar_config.aspect_ratio, (896, 1120))
@@ -320,17 +345,66 @@ async def run_avatar_studio_pipeline(
     matched_entity = _resolve_avatar_entity(saved_chars, avatar_config, user_prompt)
     is_new_avatar = matched_entity is None
 
+    sdxl_ckpts = orch.settings.list_local_sdxl_checkpoints()
+    lora_file_on_disk = (
+        orch.settings.comfyui_models_root / "loras" / matched_entity.lora_filename
+        if (matched_entity is not None and matched_entity.lora_filename)
+        else None
+    )
+    avatar_lora_ready = bool(lora_file_on_disk is not None and lora_file_on_disk.exists())
+
+    validate_avatar_studio_policy(
+        config=avatar_config,
+        user_prompt=user_prompt,
+        input_asset=input_asset,
+        matched_entity=matched_entity,
+        lora_ready=avatar_lora_ready,
+        sdxl_ready=bool(sdxl_ckpts),
+    )
+
     flux_ready = (
         orch.settings.comfyui_models_root / "unet" / orch.settings.flux_kontext_unet
     ).exists()
     z_ready = bool(orch.settings.detect_local_z_image_assets().get("available"))
     fast_loras = orch.settings.detect_local_fast_loras()
 
+    use_sdxl_lora_mode = bool(
+        not is_new_avatar
+        and avatar_lora_ready
+        and sdxl_ckpts
+        and (avatar_config.content_level == "explicito" or avatar_config.use_lora_if_ready and not flux_ready)
+    )
+    active_lora_name = matched_entity.lora_filename if (use_sdxl_lora_mode and matched_entity is not None) else ""
+    active_lora_trigger = (
+        (matched_entity.lora_trigger_word or f"krnav_{matched_entity.slug}")
+        if (use_sdxl_lora_mode and matched_entity is not None)
+        else ""
+    )
+    active_lora_strength = (
+        avatar_config.lora_strength
+        if avatar_config.lora_strength is not None
+        else (matched_entity.lora_strength if matched_entity is not None else 0.85)
+    )
+    selected_sdxl_ckpt = ""
+    if use_sdxl_lora_mode:
+        for cand_ckpt in (
+            avatar_config.sdxl_checkpoint,
+            matched_entity.lora_checkpoint if matched_entity is not None else "",
+            orch.settings.sdxl_default_checkpoint,
+            sdxl_ckpts[0] if sdxl_ckpts else "",
+        ):
+            if cand_ckpt and cand_ckpt in sdxl_ckpts:
+                selected_sdxl_ckpt = cand_ckpt
+                break
+
     if is_new_avatar:
         mode: Literal["t2i", "edit"] = "t2i"
         chosen_engine: Literal["flux_kontext", "z_image_turbo", "sdxl_checkpoint"] = (
             "z_image_turbo" if z_ready else ("flux_kontext" if flux_ready else "sdxl_checkpoint")
         )
+    elif use_sdxl_lora_mode:
+        mode = "t2i"
+        chosen_engine = "sdxl_checkpoint"
     else:
         mode = "edit"
         chosen_engine = "flux_kontext" if flux_ready else "sdxl_checkpoint"
@@ -442,7 +516,7 @@ async def run_avatar_studio_pipeline(
             bible_dir = orch.settings.data_path / "series_bible"
             bible_dir.mkdir(parents=True, exist_ok=True)
 
-            if not is_new_avatar and matched_entity is not None:
+            if not is_new_avatar and not use_sdxl_lora_mode and matched_entity is not None:
                 orig_ref = orch.series_bible.resolve_path(matched_entity.reference_image_path)
                 if orig_ref is None or not orig_ref.exists():
                     raise ValueError(f"La foto de referencia del avatar '{matched_entity.name}' no está en disco.")
@@ -512,7 +586,14 @@ async def run_avatar_studio_pipeline(
                 )
 
             plan: PromptPlan | None = None
-            attempts = brain_failover_chain or [(provider, model_id)]
+            attempts = list(brain_failover_chain or [(provider, model_id)])
+            if avatar_config.content_level == "explicito":
+                # Prioritize local abliterated/unrestricted LLM so explicit artistic descriptions are never refused
+                attempts.sort(
+                    key=lambda pair: 0
+                    if any(k in pair[1].lower() for k in ("abliterat", "uncensor"))
+                    else 1
+                )
             for cand_prov, cand_model in attempts:
                 try:
                     c_client = orch.get_llm_client(cand_prov)
@@ -524,7 +605,8 @@ async def run_avatar_studio_pipeline(
                         profile_id="realism",
                         modality="image",
                         image_engine=chosen_engine,
-                        input_image_path=resolved_ref_path,
+                        checkpoint_name=selected_sdxl_ckpt or None,
+                        input_image_path=None if use_sdxl_lora_mode else resolved_ref_path,
                         param_overrides={
                             "width": width,
                             "height": height,
@@ -599,6 +681,11 @@ async def run_avatar_studio_pipeline(
                         f"{pos_clean.rstrip('.')}, adult fictional person, completely plain uniform solid "
                         "light gray studio backdrop with zero props or furniture, even soft neutral daylight."
                     )
+            elif use_sdxl_lora_mode:
+                if active_lora_trigger and active_lora_trigger.lower() not in pos_clean.lower():
+                    pos_clean = f"{active_lora_trigger}, {pos_clean}"
+                if level_hint.split(",")[0].lower() not in pos_clean.lower():
+                    pos_clean = f"{pos_clean.rstrip('.')}, {level_hint}."
             else:
                 if "exact same" not in pos_clean.lower():
                     pos_clean = f"{_AVATAR_IDENTITY_LOCK_EN}{pos_clean}"
@@ -617,17 +704,28 @@ async def run_avatar_studio_pipeline(
                     "width": width,
                     "height": height,
                     "detailer_mode": "off",
-                    "use_fast_lora": use_flux_turbo if chosen_engine == "flux_kontext" else plan.params.use_fast_lora,
-                    "steps": 8 if use_flux_turbo else plan.params.steps,
+                    "use_fast_lora": (
+                        False
+                        if use_sdxl_lora_mode
+                        else (use_flux_turbo if chosen_engine == "flux_kontext" else plan.params.use_fast_lora)
+                    ),
+                    "steps": 28 if use_sdxl_lora_mode else (8 if use_flux_turbo else plan.params.steps),
+                    "guidance": 5.5 if use_sdxl_lora_mode else plan.params.guidance,
+                    "sampler_name": "dpmpp_2m_sde_gpu" if use_sdxl_lora_mode else plan.params.sampler_name,
+                    "scheduler": "karras" if use_sdxl_lora_mode else plan.params.scheduler,
+                    "pag_scale": 2.0 if use_sdxl_lora_mode else plan.params.pag_scale,
+                    "character_lora_name": active_lora_name,
+                    "character_lora_strength": active_lora_strength,
                 }
             )
             plan = plan.model_copy(
                 update={
                     "mode": mode,
                     "image_engine": chosen_engine,
+                    "checkpoint_name": selected_sdxl_ckpt or plan.checkpoint_name,
                     "positive_prompt": pos_clean,
                     "negative_prompt": neg_clean,
-                    "edit_instruction": pos_clean if not is_new_avatar else "",
+                    "edit_instruction": pos_clean if (not is_new_avatar and not use_sdxl_lora_mode) else "",
                     "auto_mask_boxes": [],
                     "auto_mask_label": "",
                     "params": tuned_params,
@@ -665,7 +763,7 @@ async def run_avatar_studio_pipeline(
                     plan=plan,
                     generation_id=gen_id,
                     output_dir=orch.settings.outputs_dir,
-                    input_image_path=resolved_ref_path,
+                    input_image_path=None if use_sdxl_lora_mode else resolved_ref_path,
                     progress_callback=progress_callback,
                 )
             finally:
@@ -765,6 +863,10 @@ async def run_avatar_studio_pipeline(
                 "is_new_avatar": is_new_avatar,
                 "cutout_ready": bool(cutout_rgba_path and cutout_rgba_path.exists()),
                 "cutout_report": cutout_report,
+                "used_character_lora": use_sdxl_lora_mode,
+                "character_lora_name": active_lora_name,
+                "character_lora_trigger": active_lora_trigger,
+                "sdxl_checkpoint": selected_sdxl_ckpt,
                 "engine": exec_res.engine_name,
                 "auto_routed": True,
                 "auto_route_reason": f"Estudio de Avatar ({avatar_config.content_level} · {avatar_config.aspect_ratio})",
@@ -784,7 +886,12 @@ async def run_avatar_studio_pipeline(
                 )
                 reply_text = (
                     f"Sesión de **{saved_avatar_name}** lista ({avatar_config.aspect_ratio} · nivel `{avatar_config.content_level}`"
-                    f"{f' · {tags}' if tags else ''}) conservando identidad desde referencia sin fondo."
+                    f"{f' · {tags}' if tags else ''}) "
+                    + (
+                        f"usando **SDXL + LoRA `{active_lora_name}`** (identidad fijada en cualquier pose/ángulo)."
+                        if use_sdxl_lora_mode
+                        else "conservando identidad desde referencia sin fondo."
+                    )
                 )
 
             assistant_msg = orch.repo.add_message(chat_id=chat_id, role="assistant", content=reply_text)

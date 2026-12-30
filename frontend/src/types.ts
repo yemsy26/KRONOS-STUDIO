@@ -21,6 +21,35 @@ export interface AvatarStudioParams {
   outfit_es: string;
   aspect_ratio: AvatarAspectRatio;
   create_new_reference: boolean;
+  sdxl_checkpoint?: string;
+  lora_strength?: number;
+}
+
+export interface LocalLoraOption {
+  filename: string;
+  size_mb: number;
+  is_kronos_avatar: boolean;
+}
+
+export interface LoraTrainingStatus {
+  job_id: string;
+  avatar_slug: string;
+  avatar_name: string;
+  state: "idle" | "preparing_dataset" | "training" | "saving" | "completed" | "failed" | "cancelled";
+  phase: string;
+  dataset_done: number;
+  dataset_total: number;
+  step: number;
+  total_steps: number;
+  loss: number;
+  eta_s: number;
+  vram_peak_mb: number;
+  checkpoint_name: string;
+  lora_filename: string;
+  trigger_word: string;
+  message: string;
+  error: string;
+  started_at: number;
 }
 
 export interface AvatarStudioPresetsPayload {
@@ -30,6 +59,10 @@ export interface AvatarStudioPresetsPayload {
   outfits_leve: string[];
   outfits_sugerente: string[];
   aspects: AvatarAspectRatio[];
+  sdxl_checkpoints?: string[];
+  default_sdxl_checkpoint?: string;
+  local_loras?: LocalLoraOption[];
+  lora_training?: LoraTrainingStatus;
 }
 export type ImageEngineId = "z_image_turbo" | "flux_kontext" | "sdxl_checkpoint";
 export type VideoEngineId = "wan22_ti2v_5b" | "wan22_a14b_cine";
@@ -379,6 +412,12 @@ export interface SeriesEntityRecord {
   image_url: string | null;
   has_cutout?: boolean;
   cutout_url?: string | null;
+  lora_filename?: string;
+  lora_trigger_word?: string;
+  lora_strength?: number;
+  lora_checkpoint?: string;
+  lora_ready?: boolean;
+  dataset_images_count?: number;
   has_presenter_loop: boolean;
   linked_voice_slug: string | null;
   episodes_count?: number;

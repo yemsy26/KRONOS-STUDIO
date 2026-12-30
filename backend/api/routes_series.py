@@ -18,6 +18,7 @@ from backend.audio_engine.voice_studio import (
     prepare_voice_sample_wav,
     transcribe_voice_sample_offline,
 )
+from backend.core.avatar_lora_pipeline import list_local_lora_files
 from backend.core.avatar_studio_pipeline import list_avatar_studio_presets
 from backend.db.chat_showrunner import (
     ChatSeriesShowrunner,
@@ -43,6 +44,21 @@ router = APIRouter(prefix="/api/series", tags=["series"])
 
 class AssignEntityVoiceRequest(BaseModel):
     voice_slug: str | None = None
+
+
+class AssignEntityLoraRequest(BaseModel):
+    lora_filename: str = Field(default="", max_length=160)
+    trigger_word: str = Field(default="", max_length=48)
+    strength: float = Field(default=0.85, ge=0.1, le=1.5)
+    checkpoint: str = Field(default="", max_length=180)
+
+
+class TrainEntityLoraRequest(BaseModel):
+    checkpoint_name: str = Field(default="", max_length=180)
+    steps: int = Field(default=280, ge=40, le=800)
+    rank: int = Field(default=16, ge=8, le=32)
+    resolution: int = Field(default=768, ge=512, le=1024)
+    angle_count: int = Field(default=12, ge=4, le=12)
 
 
 class UpdateEntityProfileRequest(BaseModel):
@@ -93,6 +109,16 @@ def _serialize_entity(container: ContainerDep, ent: SeriesEntity) -> dict[str, A
     cutout_path = container.settings.data_path / "series_bible" / f"{ent.slug}_cutout.png"
     data["has_cutout"] = cutout_path.exists()
     data["cutout_url"] = f"/api/series/entities/{ent.slug}/cutout" if cutout_path.exists() else None
+    lora_path = (
+        container.settings.comfyui_models_root / "loras" / ent.lora_filename
+        if ent.lora_filename
+        else None
+    )
+    data["lora_ready"] = bool(lora_path is not None and lora_path.exists())
+    ds_dir = container.settings.data_path / "series_bible" / "datasets" / ent.slug
+    data["dataset_images_count"] = (
+        len([p for p in ds_dir.glob("*.png")]) if ds_dir.exists() else 0
+    )
     data["has_presenter_loop"] = loop_path is not None
     data["linked_voice_slug"] = linked_voice or None
     data["episodes_count"] = ep_count
@@ -116,9 +142,90 @@ async def get_creator_persona_presets() -> dict[str, Any]:
 
 
 @router.get("/avatar-studio-presets")
-async def get_avatar_studio_presets() -> dict[str, Any]:
-    """Return Estudio de Avatar presets (levels, scenarios, poses, outfits, aspect ratios)."""
-    return list_avatar_studio_presets()
+async def get_avatar_studio_presets(container: ContainerDep) -> dict[str, Any]:
+    """Return Estudio de Avatar presets, local SDXL checkpoints, local LoRAs, and live LoRA trainer state."""
+    payload = list_avatar_studio_presets()
+    sdxl_ckpts = container.settings.list_local_sdxl_checkpoints()
+    local_loras = list_local_lora_files(container.settings)
+    for lvl in payload["levels"]:
+        if lvl["id"] == "explicito":
+            lvl["ready"] = bool(sdxl_ckpts)
+            lvl["desc_es"] = (
+                "SDXL + LoRA propio del avatar ficticio (entrena 1 clic o vincula un .safetensors local)."
+                if sdxl_ckpts
+                else "Requiere al menos un checkpoint SDXL en modelos_activos/checkpoints/."
+            )
+    payload["sdxl_checkpoints"] = sdxl_ckpts
+    payload["default_sdxl_checkpoint"] = (
+        container.settings.sdxl_default_checkpoint
+        if container.settings.sdxl_default_checkpoint in sdxl_ckpts
+        else (sdxl_ckpts[0] if sdxl_ckpts else "")
+    )
+    payload["local_loras"] = local_loras
+    payload["lora_training"] = container.lora_trainer.get_status()
+    return payload
+
+
+@router.get("/lora-training/status")
+async def get_lora_training_status(container: ContainerDep) -> dict[str, Any]:
+    """Return live progress of the local SDXL avatar LoRA trainer."""
+    return container.lora_trainer.get_status()
+
+
+@router.post("/lora-training/cancel")
+async def cancel_lora_training(container: ContainerDep) -> dict[str, Any]:
+    """Cancel any active local SDXL avatar LoRA training job cleanly."""
+    return container.lora_trainer.request_cancel()
+
+
+@router.post("/entities/{slug}/train-lora")
+async def start_entity_lora_training(
+    slug: str,
+    payload: TrainEntityLoraRequest,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    """Generate 12 multi-angle synthetic images & train a dedicated SDXL LoRA for a fictional adult avatar."""
+    try:
+        return container.lora_trainer.start_training(
+            container=container,
+            avatar_slug=slug,
+            checkpoint_name=payload.checkpoint_name,
+            steps=payload.steps,
+            rank=payload.rank,
+            resolution=payload.resolution,
+            angle_count=payload.angle_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.patch("/entities/{slug}/lora")
+async def assign_entity_lora(
+    slug: str,
+    payload: AssignEntityLoraRequest,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    """Link or unlink an existing local `.safetensors` LoRA file on a saved avatar entity."""
+    if payload.lora_filename.strip():
+        cand = container.settings.comfyui_models_root / "loras" / Path(payload.lora_filename).name
+        if not cand.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Archivo LoRA '{cand.name}' no encontrado en modelos_activos/loras/.",
+            )
+    try:
+        ent = container.series_bible.assign_lora_to_entity(
+            slug,
+            lora_filename=payload.lora_filename,
+            trigger_word=payload.trigger_word,
+            strength=payload.strength,
+            checkpoint=payload.checkpoint,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"entity": _serialize_entity(container, ent)}
 
 
 def _serialize_voice(container: ContainerDep, voice: SeriesVoice) -> dict[str, Any]:

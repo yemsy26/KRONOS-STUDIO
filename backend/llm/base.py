@@ -94,6 +94,8 @@ class GenerationParams(BaseModel):
     pag_scale: float = Field(default=0.0, ge=0.0, le=10.0)
     hires_polish: bool = False
     use_fast_lora: bool = False
+    character_lora_name: str = ""
+    character_lora_strength: float = Field(default=0.85, ge=0.0, le=1.5)
     detailer_mode: DetailerMode = "off"
     frames: int | None = Field(default=None, ge=17, le=121)
     fps: int | None = Field(default=None, ge=8, le=60)

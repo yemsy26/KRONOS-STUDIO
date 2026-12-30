@@ -54,13 +54,16 @@ def test_avatar_studio_policy_blocks_uploads_minors_and_phase_b2_explicit() -> N
             input_asset=None,
         )
 
-    # Explicit level clearly signals Phase B2 requirement (adult SDXL + LoRA)
+    # Explicit level requires a saved fictional avatar with a trained/linked LoRA
     cfg_exp = AvatarStudioConfig(avatar_slug="camila_vega", content_level="explicito")
-    with pytest.raises(ValueError, match="Fase B2"):
+    with pytest.raises(ValueError, match="Entrenar LoRA"):
         validate_avatar_studio_policy(
             config=cfg_exp,
             user_prompt="Sesión explícita",
             input_asset=None,
+            matched_entity=None,
+            lora_ready=False,
+            sdxl_ready=True,
         )
 
 

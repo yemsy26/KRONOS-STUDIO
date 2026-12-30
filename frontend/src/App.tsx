@@ -22,6 +22,7 @@ import type {
   GenerationProfile,
   ImageEngineId,
   ImageEngineOption,
+  LoraTrainingStatus,
   ModalityId,
   ModelsResponse,
   PipelineProgressEvent,
@@ -171,6 +172,7 @@ export function App() {
   const [creativeFormat, setCreativeFormat] = useState<CreativeFormatId>(readStoredCreativeFormat);
   const [avatarStudioEntities, setAvatarStudioEntities] = useState<SeriesEntityRecord[]>([]);
   const [avatarStudioPresets, setAvatarStudioPresets] = useState<AvatarStudioPresetsPayload | null>(null);
+  const [loraTrainingStatus, setLoraTrainingStatus] = useState<LoraTrainingStatus | null>(null);
   const [avatarStudioConfig, setAvatarStudioConfig] = useState<AvatarStudioParams>({
     avatar_slug: "",
     avatar_name: "",
@@ -180,12 +182,21 @@ export function App() {
     outfit_es: "",
     aspect_ratio: "4:5",
     create_new_reference: false,
+    sdxl_checkpoint: "",
+    lora_strength: 0.85,
   });
 
   const refreshAvatarStudioEntities = useCallback(async () => {
     try {
-      const ents = await api.listSeriesEntities();
+      const [ents, presets] = await Promise.all([
+        api.listSeriesEntities(),
+        api.getAvatarStudioPresets(),
+      ]);
       setAvatarStudioEntities(ents.filter((e) => e.kind === "character"));
+      setAvatarStudioPresets(presets);
+      if (presets.lora_training) {
+        setLoraTrainingStatus(presets.lora_training);
+      }
     } catch {
       // ignore non-fatal list errors
     }
@@ -194,13 +205,7 @@ export function App() {
   useEffect(() => {
     if (creativeFormat !== "avatar_studio") return;
     void refreshAvatarStudioEntities();
-    if (!avatarStudioPresets) {
-      void api
-        .getAvatarStudioPresets()
-        .then((p) => setAvatarStudioPresets(p))
-        .catch(() => undefined);
-    }
-  }, [creativeFormat, avatarStudioPresets, refreshAvatarStudioEntities]);
+  }, [creativeFormat, refreshAvatarStudioEntities]);
   const [manualProfileId, setManualProfileId] = useState<string>(readStoredManualProfile);
   const [imageEngine, setImageEngine] = useState<ImageEngineId>(readStoredEngine);
   const [videoEngine, setVideoEngine] = useState<VideoEngineId>(readStoredVideoEngine);
@@ -230,6 +235,77 @@ export function App() {
   const showNotice = useCallback((kind: "error" | "info", text: string) => {
     setNotice({ kind, text });
   }, []);
+
+  const loraTrainingActive = Boolean(
+    loraTrainingStatus &&
+      (loraTrainingStatus.state === "preparing_dataset" ||
+        loraTrainingStatus.state === "training" ||
+        loraTrainingStatus.state === "saving"),
+  );
+
+  useEffect(() => {
+    if (!loraTrainingActive) return;
+    const timer = window.setInterval(() => {
+      void api
+        .getLoraTrainingStatus()
+        .then((st) => {
+          setLoraTrainingStatus(st);
+          if (st.state === "completed" || st.state === "failed" || st.state === "cancelled") {
+            void refreshAvatarStudioEntities();
+            if (st.state === "completed") {
+              showNotice("info", st.message || "LoRA entrenado y vinculado al avatar.");
+            } else if (st.state === "failed" && st.error) {
+              showNotice("error", `Entrenamiento LoRA falló: ${st.error}`);
+            }
+          }
+        })
+        .catch(() => undefined);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [loraTrainingActive, refreshAvatarStudioEntities, showNotice]);
+
+  const handleStartLoraTraining = async (slug: string, checkpointName?: string, steps = 280) => {
+    setNotice(null);
+    try {
+      const st = await api.startEntityLoraTraining(slug, {
+        checkpoint_name: checkpointName || "",
+        steps,
+      });
+      setLoraTrainingStatus(st);
+      showNotice("info", st.message || "Entrenamiento LoRA iniciado en GPU local.");
+    } catch (err) {
+      showNotice("error", err instanceof Error ? err.message : "No se pudo iniciar entrenamiento LoRA.");
+    }
+  };
+
+  const handleCancelLoraTraining = async () => {
+    try {
+      const res = await api.cancelLoraTraining();
+      setLoraTrainingStatus(res.status);
+    } catch (err) {
+      showNotice("error", err instanceof Error ? err.message : "No se pudo cancelar el entrenamiento.");
+    }
+  };
+
+  const handleAssignEntityLora = async (slug: string, loraFilename: string, checkpointName?: string) => {
+    setNotice(null);
+    try {
+      await api.assignEntityLora(slug, {
+        lora_filename: loraFilename,
+        strength: avatarStudioConfig.lora_strength ?? 0.85,
+        checkpoint: checkpointName || "",
+      });
+      await refreshAvatarStudioEntities();
+      showNotice(
+        "info",
+        loraFilename
+          ? `LoRA '${loraFilename}' vinculado correctamente al avatar.`
+          : "LoRA desvinculado del avatar.",
+      );
+    } catch (err) {
+      showNotice("error", err instanceof Error ? err.message : "No se pudo vincular el LoRA.");
+    }
+  };
 
   const loadChats = useCallback(async (q = "") => {
     const list = await api.listChats(q);
@@ -1003,8 +1079,12 @@ export function App() {
           avatarStudioConfig={avatarStudioConfig}
           avatarStudioEntities={avatarStudioEntities}
           avatarStudioPresets={avatarStudioPresets}
+          loraTrainingStatus={loraTrainingStatus}
           onAvatarStudioConfigChange={setAvatarStudioConfig}
           onRefreshAvatarStudioEntities={() => void refreshAvatarStudioEntities()}
+          onStartLoraTraining={(slug, ckpt, steps) => void handleStartLoraTraining(slug, ckpt, steps)}
+          onCancelLoraTraining={() => void handleCancelLoraTraining()}
+          onAssignEntityLora={(slug, loraFile, ckpt) => void handleAssignEntityLora(slug, loraFile, ckpt)}
           profileId={profileId}
           imageEngine={imageEngine}
           videoEngine={videoEngine}

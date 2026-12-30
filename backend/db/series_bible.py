@@ -97,6 +97,10 @@ class SeriesEntity(BaseModel):
     niche_es: str = ""
     scenario_preset: str = ""
     platform_target: str = "TikTok"
+    lora_filename: str = ""
+    lora_trigger_word: str = ""
+    lora_strength: float = 0.85
+    lora_checkpoint: str = ""
     gender: Literal["female", "male", "neutral"] = "neutral"
     chat_id: str | None = None
     created_at: str = ""
@@ -189,6 +193,10 @@ class SeriesBibleStore:
             niche_es=str(row_d.get("niche_es") or ""),
             scenario_preset=str(row_d.get("scenario_preset") or ""),
             platform_target=str(row_d.get("platform_target") or "TikTok"),
+            lora_filename=str(row_d.get("lora_filename") or ""),
+            lora_trigger_word=str(row_d.get("lora_trigger_word") or ""),
+            lora_strength=float(row_d.get("lora_strength") if row_d.get("lora_strength") is not None else 0.85),
+            lora_checkpoint=str(row_d.get("lora_checkpoint") or ""),
             gender=gender,
             chat_id=row["chat_id"],
             created_at=str(row["created_at"] or ""),
@@ -224,6 +232,41 @@ class SeriesBibleStore:
                 (clean_slug,),
             ).fetchone()
         return self._row_to_entity(row) if row else None
+
+    def assign_lora_to_entity(
+        self,
+        slug: str,
+        *,
+        lora_filename: str,
+        trigger_word: str = "",
+        strength: float = 0.85,
+        checkpoint: str = "",
+    ) -> SeriesEntity:
+        """Bind or clear a local SDXL character LoRA `.safetensors` on a saved avatar entity."""
+        ent = self.get_by_slug(slug)
+        if ent is None:
+            raise ValueError(f"Personaje '{slug}' no encontrado en la Biblia.")
+        clean_file = Path(lora_filename).name.strip() if lora_filename.strip() else ""
+        clean_trig = (
+            re.sub(r"[^a-zA-Z0-9_-]+", "_", trigger_word.strip()).strip("_")[:48]
+            if trigger_word.strip()
+            else (f"krnav_{ent.slug}" if clean_file else "")
+        )
+        clamped_strength = max(0.1, min(1.5, float(strength)))
+        clean_ckpt = Path(checkpoint).name.strip() if checkpoint.strip() else ""
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE series_entities
+                SET lora_filename = ?, lora_trigger_word = ?, lora_strength = ?, lora_checkpoint = ?, updated_at = ?
+                WHERE slug = ?;
+                """,
+                (clean_file, clean_trig, clamped_strength, clean_ckpt, now, ent.slug),
+            )
+        updated = self.get_by_slug(ent.slug)
+        assert updated is not None
+        return updated
 
     def upsert_entity(
         self,

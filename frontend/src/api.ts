@@ -213,6 +213,42 @@ export const api = {
   getAvatarStudioPresets: async (): Promise<import("./types").AvatarStudioPresetsPayload> => {
     return requestJson<import("./types").AvatarStudioPresetsPayload>("/api/series/avatar-studio-presets");
   },
+  getLoraTrainingStatus: async (): Promise<import("./types").LoraTrainingStatus> => {
+    return requestJson<import("./types").LoraTrainingStatus>("/api/series/lora-training/status");
+  },
+  cancelLoraTraining: async (): Promise<{ cancelled: boolean; status: import("./types").LoraTrainingStatus }> => {
+    return requestJson<{ cancelled: boolean; status: import("./types").LoraTrainingStatus }>(
+      "/api/series/lora-training/cancel",
+      { method: "POST" },
+    );
+  },
+  startEntityLoraTraining: async (
+    entitySlug: string,
+    payload: { checkpoint_name?: string; steps?: number; rank?: number; resolution?: number; angle_count?: number },
+  ): Promise<import("./types").LoraTrainingStatus> => {
+    return requestJson<import("./types").LoraTrainingStatus>(
+      `/api/series/entities/${encodeURIComponent(entitySlug)}/train-lora`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+  assignEntityLora: async (
+    entitySlug: string,
+    payload: { lora_filename: string; trigger_word?: string; strength?: number; checkpoint?: string },
+  ): Promise<SeriesEntityRecord> => {
+    const data = await requestJson<{ entity: SeriesEntityRecord }>(
+      `/api/series/entities/${encodeURIComponent(entitySlug)}/lora`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    );
+    return data.entity;
+  },
   deleteSeriesEntity: (slug: string) =>
     requestJson<{ deleted: boolean; slug: string }>(
       `/api/series/entities/${encodeURIComponent(slug)}`,

@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal
 from fastapi import Depends, Request
 
 from backend.config import Settings, get_settings
+from backend.core.avatar_lora_pipeline import AvatarLoraTrainerManager
 from backend.core.orchestrator import KronosOrchestrator, OrchestrationResult
 from backend.core.vram_manager import VRAMManager
 from backend.db import ChatShowrunnerStore, Database, KronosRepository, SeriesBibleStore
@@ -207,8 +208,10 @@ class AppContainer:
             chat_showrunner=self.chat_showrunner,
         )
         self.jobs = JobStreamManager(self.orchestrator)
+        self.lora_trainer = AvatarLoraTrainerManager()
 
     async def shutdown(self) -> None:
+        self.lora_trainer.request_cancel()
         await self.jobs.shutdown()
         await self.translation_bridge.close()
         if isinstance(self.image_engine, ComfyUIClient):

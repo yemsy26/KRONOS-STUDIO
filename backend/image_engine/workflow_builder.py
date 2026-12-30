@@ -226,9 +226,31 @@ class FluxKontextWorkflowBuilder:
         if not ckpt:
             raise WorkflowValidationError("`checkpoint_name` is required for SDXL T2I workflow.")
 
+        char_lora = (plan.params.character_lora_name or "").strip()
+        char_lora_strength = max(0.0, min(1.5, float(plan.params.character_lora_strength or 0.85)))
+
         if plan.params.hires_polish:
             wf = self._load_template(self._sdxl_hires_path)
             wf["1"]["inputs"]["ckpt_name"] = ckpt
+            h_model_ref: list[Any] = ["1", 0]
+            h_clip_ref: list[Any] = ["1", 1]
+            if char_lora:
+                wf["35"] = {
+                    "class_type": "LoraLoader",
+                    "inputs": {
+                        "model": h_model_ref,
+                        "clip": h_clip_ref,
+                        "lora_name": char_lora,
+                        "strength_model": char_lora_strength,
+                        "strength_clip": char_lora_strength,
+                    },
+                    "_meta": {"title": "Character Identity LoRA"},
+                }
+                h_model_ref = ["35", 0]
+                h_clip_ref = ["35", 1]
+                wf["2"]["inputs"]["clip"] = h_clip_ref
+                wf["3"]["inputs"]["clip"] = h_clip_ref
+                wf["8"]["inputs"]["model"] = h_model_ref
             pag_scale = max(1.0, float(plan.params.pag_scale or 2.5))
             wf["8"]["inputs"]["scale"] = pag_scale
             wf["2"]["inputs"]["text"] = plan.positive_prompt
@@ -265,14 +287,16 @@ class FluxKontextWorkflowBuilder:
                 "VAEDecode",
                 "SaveImage",
             }
+            if char_lora:
+                required.add("LoraLoader")
             if enable_detailer and plan.params.detailer_mode != "off":
                 self._splice_detailer(
                     wf=wf,
                     plan=plan,
                     engine="sdxl",
                     image_ref=["12", 0],
-                    model_ref=["1", 0],
-                    clip_ref=["1", 1],
+                    model_ref=h_model_ref,
+                    clip_ref=h_clip_ref,
                     vae_ref=["1", 2],
                     positive_ref=["2", 0],
                     negative_ref=["3", 0],
@@ -287,12 +311,29 @@ class FluxKontextWorkflowBuilder:
         wf["1"]["inputs"]["ckpt_name"] = ckpt
         model_ref: list[Any] = ["1", 0]
         clip_ref: list[Any] = ["1", 1]
+        if char_lora:
+            wf["35"] = {
+                "class_type": "LoraLoader",
+                "inputs": {
+                    "model": model_ref,
+                    "clip": clip_ref,
+                    "lora_name": char_lora,
+                    "strength_model": char_lora_strength,
+                    "strength_clip": char_lora_strength,
+                },
+                "_meta": {"title": "Character Identity LoRA"},
+            }
+            model_ref = ["35", 0]
+            clip_ref = ["35", 1]
+            wf["2"]["inputs"]["clip"] = clip_ref
+            wf["3"]["inputs"]["clip"] = clip_ref
+            wf["5"]["inputs"]["model"] = model_ref
         if plan.params.use_fast_lora:
             wf["30"] = {
                 "class_type": "LoraLoader",
                 "inputs": {
-                    "model": ["1", 0],
-                    "clip": ["1", 1],
+                    "model": model_ref,
+                    "clip": clip_ref,
                     "lora_name": self.settings.sdxl_fast_lora,
                     "strength_model": 1.0,
                     "strength_clip": 1.0,
@@ -367,7 +408,7 @@ class FluxKontextWorkflowBuilder:
             "SaveImage",
             *accel_required,
         }
-        if plan.params.use_fast_lora:
+        if plan.params.use_fast_lora or char_lora:
             required.add("LoraLoader")
         if float(plan.params.pag_scale) > 0:
             required.add("PerturbedAttentionGuidance")

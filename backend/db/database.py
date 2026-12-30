@@ -85,6 +85,10 @@ class Database:
                 ("niche_es", "TEXT NOT NULL DEFAULT ''"),
                 ("scenario_preset", "TEXT NOT NULL DEFAULT ''"),
                 ("platform_target", "TEXT NOT NULL DEFAULT 'TikTok'"),
+                ("lora_filename", "TEXT NOT NULL DEFAULT ''"),
+                ("lora_trigger_word", "TEXT NOT NULL DEFAULT ''"),
+                ("lora_strength", "REAL NOT NULL DEFAULT 0.85"),
+                ("lora_checkpoint", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in ent_cols:
                     conn.execute(
