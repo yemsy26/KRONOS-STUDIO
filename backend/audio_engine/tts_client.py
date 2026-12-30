@@ -46,6 +46,10 @@ class LocalTTSClient:
         return self.settings.comfyui_models_root / "tts" / "qwen3_tts_voicedesign"
 
     @property
+    def qwen_base_dir(self) -> Path:
+        return self.settings.comfyui_models_root / "tts" / "qwen3_tts_base"
+
+    @property
     def f5_spanish_dir(self) -> Path:
         return self.settings.comfyui_models_root / "tts" / "f5_spanish"
 
@@ -64,17 +68,20 @@ class LocalTTSClient:
     def detect_capabilities(self) -> dict[str, Any]:
         py_ok = self.runtime_python.exists()
         qwen_ready = py_ok and (self.qwen_tts_dir / "model.safetensors").exists()
+        qwen_base_ready = py_ok and (self.qwen_base_dir / "model.safetensors").exists()
         vocos_ok = self.f5_vocos_dir.exists() and (
             (self.f5_vocos_dir / "pytorch_model.bin").exists()
             or (self.f5_vocos_dir / "model.safetensors").exists()
         )
         f5_ready = py_ok and self.f5_spanish_ckpt.exists() and self.f5_spanish_vocab.exists() and vocos_ok
         return {
-            "available": qwen_ready or f5_ready,
+            "available": qwen_ready or qwen_base_ready or f5_ready,
             "qwen3_voicedesign_ready": qwen_ready,
+            "qwen3_voiceclone_ready": qwen_base_ready,
             "f5_spanish_ready": f5_ready,
             "runtime_python": str(self.runtime_python),
             "qwen_tts_dir": str(self.qwen_tts_dir),
+            "qwen_base_dir": str(self.qwen_base_dir),
             "f5_spanish_dir": str(self.f5_spanish_dir),
         }
 
@@ -87,6 +94,7 @@ class LocalTTSClient:
         timeout_sec: float | None = None,
         fast_batch_mode: bool = False,
         repair_attempt: int = 0,
+        prefer_qwen_clone: bool = False,
     ) -> list[SynthesizedLine]:
         """Synthesize all dialogue lines in `script` into WAV files inside `output_dir`."""
         if not script.dialogue_lines:
@@ -122,6 +130,8 @@ class LocalTTSClient:
 
             job_payload = {
                 "qwen_model_dir": str(self.qwen_tts_dir),
+                "qwen_base_dir": str(self.qwen_base_dir),
+                "prefer_qwen_clone": bool(prefer_qwen_clone),
                 "f5_spanish_ckpt": str(self.f5_spanish_ckpt),
                 "f5_spanish_vocab": str(self.f5_spanish_vocab),
                 "f5_vocos_dir": str(self.f5_vocos_dir),

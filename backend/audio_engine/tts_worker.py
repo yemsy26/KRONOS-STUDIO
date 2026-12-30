@@ -83,6 +83,10 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
     qwen_dir = Path(str(job.get("qwen_model_dir") or ""))
     qwen_ready = qwen_dir.exists() and (qwen_dir / "model.safetensors").exists()
 
+    qwen_base_dir = Path(str(job.get("qwen_base_dir") or ""))
+    qwen_base_ready = qwen_base_dir.exists() and (qwen_base_dir / "model.safetensors").exists()
+    prefer_qwen_clone = bool(job.get("prefer_qwen_clone")) and qwen_base_ready
+
     f5_ckpt = Path(str(job.get("f5_spanish_ckpt") or ""))
     f5_vocab = Path(str(job.get("f5_spanish_vocab") or ""))
     f5_vocos = Path(str(job.get("f5_vocos_dir") or ""))
@@ -91,10 +95,10 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
     )
     f5_ready = f5_ckpt.exists() and f5_vocab.exists() and f5_vocos_ok
 
-    if not qwen_ready and not f5_ready:
+    if not qwen_ready and not qwen_base_ready and not f5_ready:
         return {
             "ok": False,
-            "error": f"No TTS weights found at {qwen_dir} or {f5_ckpt}",
+            "error": f"No TTS weights found at {qwen_dir}, {qwen_base_dir} or {f5_ckpt}",
             "lines": [],
         }
 
@@ -106,9 +110,11 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
     raw_lines: list[dict[str, Any]] = list(job.get("lines") or [])
 
     # Partition lines:
-    # - Speakers with an existing reference clip -> F5-TTS Spanish clone directly (if Spanish & f5_ready)
-    # - Brand-new speakers -> first line designed by Qwen3-TTS, then subsequent lines cloned by F5-TTS!
+    # - When `prefer_qwen_clone` & Qwen3-TTS-1.7B-Base ready -> neural LLM voice cloning (highest human realism!)
+    # - Otherwise speakers with an existing reference clip -> F5-TTS Spanish clone (ultra-fast for 150-line chat stories!)
+    # - Brand-new speakers -> first line designed by Qwen3-TTS VoiceDesign, then subsequent lines cloned!
     qwen_queue: list[dict[str, Any]] = []
+    qwen_clone_queue: list[dict[str, Any]] = []
     f5_queue: list[dict[str, Any]] = []
     seen_new_speakers: set[str] = set()
 
@@ -119,11 +125,15 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
         is_spanish = ("span" in lang) or ("espa" in lang) or lang in ("es", "es-es", "es-mx", "es-419")
         has_saved_ref = _valid_ref(voice_refs.get(sid)) is not None
 
-        if f5_ready and is_spanish and (has_saved_ref or sid in seen_new_speakers):
+        if prefer_qwen_clone and (has_saved_ref or sid in seen_new_speakers):
+            qwen_clone_queue.append(item)
+        elif f5_ready and is_spanish and (has_saved_ref or sid in seen_new_speakers):
             f5_queue.append(item)
         elif qwen_ready:
             qwen_queue.append(item)
             seen_new_speakers.add(sid)
+        elif qwen_base_ready and has_saved_ref:
+            qwen_clone_queue.append(item)
         elif f5_ready and has_saved_ref:
             f5_queue.append(item)
 
@@ -197,6 +207,83 @@ def _run_hybrid_tts(job: dict[str, Any]) -> dict[str, Any]:
                     session_refs[sid] = (out_wav, text)
         finally:
             del qwen_model
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    # Phase 1.5: Qwen3-TTS-12Hz-1.7B-Base neural LLM voice cloning (maximum natural human prosody!)
+    if qwen_clone_queue and qwen_base_ready:
+        import numpy as np
+        from qwen_tts import Qwen3TTSModel
+
+        dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
+        base_model = Qwen3TTSModel.from_pretrained(
+            str(qwen_base_dir),
+            device_map=device,
+            dtype=dtype,
+            attn_implementation="sdpa",
+        )
+        try:
+            cached_clone_prompts: dict[str, Any] = {}
+            repair = bool(job.get("repair"))
+            repair_attempt = int(job.get("repair_attempt") or (1 if repair else 0))
+            for item in qwen_clone_queue:
+                sid = str(item["speaker_id"])
+                text = str(item["text"]).strip()
+                out_wav = Path(str(item["output_wav"]))
+                out_wav.parent.mkdir(parents=True, exist_ok=True)
+                ref = session_refs.get(sid)
+                if ref is None:
+                    if f5_ready:
+                        f5_queue.append(item)
+                    continue
+                ref_wav, ref_txt = ref
+                cast_info = cast_map.get(sid) or {}
+                language = str(item.get("language") or cast_info.get("language") or "Spanish")
+                try:
+                    if sid not in cached_clone_prompts:
+                        cached_clone_prompts[sid] = base_model.create_voice_clone_prompt(
+                            ref_audio=str(ref_wav),
+                            ref_text=ref_txt,
+                            x_vector_only_mode=False,
+                        )
+                    seed_tag = f"qclone_{sid}_{item.get('repair_seed', item['index'])}" + (
+                        f"_repair{repair_attempt}" if repair_attempt > 0 else ""
+                    )
+                    seed = _speaker_seed(seed_tag)
+                    torch.manual_seed(seed)
+                    if torch.cuda.is_available():
+                        torch.cuda.manual_seed_all(seed)
+
+                    wavs, sr = base_model.generate_voice_clone(
+                        text=text,
+                        language=language,
+                        voice_clone_prompt=cached_clone_prompts[sid],
+                        do_sample=True,
+                        temperature=0.68 if repair else 0.75,
+                        top_p=0.9,
+                    )
+                    wav = _trim_edge_silence(wavs[0], int(sr))
+                    arr_w = np.asarray(wav, dtype=np.float32)
+                    peak_w = float(np.max(np.abs(arr_w))) if arr_w.size else 0.0
+                    if peak_w > 0.88:
+                        arr_w = arr_w * (0.88 / peak_w)
+                    sf.write(str(out_wav), arr_w, int(sr))
+                    dur_s = round(len(arr_w) / float(sr), 3)
+                    idx = int(item["index"])
+                    results_by_idx[idx] = {
+                        "index": idx,
+                        "speaker_id": sid,
+                        "output_wav": str(out_wav),
+                        "sample_rate": int(sr),
+                        "duration_s": dur_s,
+                        "start_s": float(item.get("start_s", 0.0)),
+                        "engine": "qwen3_tts_voiceclone",
+                    }
+                except Exception:  # noqa: BLE001 - safe fallback to F5-TTS
+                    if f5_ready:
+                        f5_queue.append(item)
+        finally:
+            del base_model
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 

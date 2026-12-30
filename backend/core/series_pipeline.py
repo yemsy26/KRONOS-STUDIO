@@ -578,7 +578,8 @@ async def run_hybrid_series_pipeline(
                             script=audio_script,
                             output_dir=tts_dir,
                             voice_references=voice_refs,
-                            fast_batch_mode=True,
+                            fast_batch_mode=False,
+                            prefer_qwen_clone=True,
                         )
                     except TypeError:
                         synthesized = await orch.tts_client.synthesize_script(
@@ -714,8 +715,9 @@ async def run_hybrid_series_pipeline(
                                         ),
                                         output_dir=retry_dir,
                                         voice_references=voice_refs,
-                                        fast_batch_mode=True,
+                                        fast_batch_mode=False,
                                         repair_attempt=repair_pass,
+                                        prefer_qwen_clone=True,
                                     )
                                 except TypeError:
                                     retry_out = await orch.tts_client.synthesize_script(
@@ -1502,7 +1504,10 @@ async def run_hybrid_series_pipeline(
 
             sfx_path: Path | None = None
             sfx_events_count = 0
-            if plan.wants_sfx and all_windows:
+            is_organic_creator_persona = bool(
+                saved_char is not None and (saved_char.persona_archetype or saved_char.niche_es)
+            )
+            if plan.wants_sfx and all_windows and not is_organic_creator_persona:
                 cand_sfx = series_tmp / "editorial_sfx.wav"
                 sfx_kinds = (["cover_intro"] if cover_intro_clip is not None else []) + [
                     b.kind for b in plan.beats

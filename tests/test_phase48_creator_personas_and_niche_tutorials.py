@@ -225,6 +225,7 @@ async def test_persona_roleplay_and_niche_anti_repetition_injected_into_director
     assert llm.system_prompts
     sys_p = llm.system_prompts[0]
     assert "CREATOR PERSONA ROLEPLAY" in sys_p
+    assert "REGLAS DE HABLA HUMANA REAL" in sys_p
     assert "Tímido y auténtico" in sys_p
     assert "Finanzas personales para jóvenes" in sys_p
     assert "Cómo evitar gastos hormiga" in sys_p

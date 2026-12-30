@@ -734,8 +734,11 @@ async def plan_series_episode(
             persona_guidance = (
                 "CREATOR PERSONA ROLEPLAY (OBLIGATORIO — ADOPTA 100% ESTE PAPEL EN CADA FRASE DE `narration_es`):\n"
                 + "\n".join(f"- {ln}" for ln in p_lines)
-                + "\nEscribe `narration_es` en español latino natural y limpio (sin siglas en inglés como OMG/OK/WTF, sin puntos suspensivos excesivos), "
-                "manteniendo la voz personal y humana del personaje en todos los bloques.\n"
+                + "\nREGLAS DE HABLA HUMANA REAL (CRÍTICO PARA CERO TONO IA):\n"
+                "- Habla de tú a tú frente a cámara como una persona real en TikTok/Reels, jamás como conferencia ni folleto corporativo.\n"
+                "- PROHIBIDO usar frases robóticas o de manual como: 'Hola a todos', 'hoy hablaremos de', 'El primer paso es', 'El segundo paso es', 'Es fundamental', 'En conclusión', 'En este video aprenderás' o 'Espero que te haya servido'.\n"
+                "- Arranca directo con un gancho humano natural en primera/segunda persona (ej. 'Hay algo que casi nadie admite...', 'Si te pasa esto, pon atención...', 'Nadie te dice esta parte...').\n"
+                "- Alterna frases cortas y naturales en español latino cotidiano limpio (sin siglas en inglés como OMG/OK/WTF, sin puntos suspensivos excesivos).\n"
             )
 
     if saved_character is not None and saved_character.visual_prompt_en:
