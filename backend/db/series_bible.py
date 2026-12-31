@@ -60,9 +60,21 @@ _REUSE_SET_CUES: tuple[str, ...] = (
 
 _SAVE_ENTITY_RE = re.compile(
     r"\b(?:guarda(?:r)?|registra(?:r)?|recuerda)\s+"
-    r"(?:(?:a\s+)?(?:este|esta|el|la)\s+)?"
+    r"(?:(?:a\s+)?(?:este|esta|el|la|un|una)\s+)?"
     r"(personaje|avatar|modelo|presentador(?:a)?|profesor(?:a)?|anfitri[oó]n(?:a)?|escenario|estudio|set)\s+"
-    r"(?:como|llamad[oa])\s+[\"“«]?([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 ._-]{1,38})[\"”»]?",
+    r"(?:como|llamad[oa]|(?:con|de)\s+(?:el\s+)?nombre(?:\s+de)?)\s+"
+    r"[\"“«]?([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 ._-]{1,38})[\"”»]?",
+    re.IGNORECASE,
+)
+
+# When the user attaches/edits an existing image and says "crea un avatar con nombre Jessica"
+# or "convierte esto en avatar llamado Jessica", treat it as saving that image as an avatar.
+_CREATE_ENTITY_FROM_IMAGE_RE = re.compile(
+    r"^\s*(?:por\s+favor\s+)?(?:crea(?:me|r)?|haz(?:me)?|genera(?:me)?|convierte(?:lo|la|me)?\s+(?:esto\s+)?en|usa\s+(?:esta\s+imagen\s+)?como)\s+"
+    r"(?:un|una|el|la|este|esta)?\s*"
+    r"(personaje|avatar|modelo|presentador(?:a)?|escenario|estudio|set)\s+"
+    r"(?:(?:como|llamad[oa]|(?:con|de)\s+(?:el\s+)?nombre(?:\s+de)?)\s+)?"
+    r"[\"“«]?([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 ._-]{1,32})[\"”»]?\s*[.!?]*\s*$",
     re.IGNORECASE,
 )
 
@@ -144,14 +156,24 @@ class SeriesEpisode(BaseModel):
     created_at: str = ""
 
 
-def detect_explicit_save_entity_command(prompt: str) -> tuple[EntityKind, str] | None:
-    """Detect chat commands like 'guarda este personaje como Profesor Kronos'."""
-    match = _SAVE_ENTITY_RE.search(prompt or "")
+def detect_explicit_save_entity_command(
+    prompt: str,
+    *,
+    has_input_image: bool = False,
+) -> tuple[EntityKind, str] | None:
+    """Detect chat commands like 'guarda este personaje como Profesor Kronos' or
+    (when editing/attaching an image) 'crea un avatar con nombre Jessica'."""
+    text = (prompt or "").strip()
+    match = _SAVE_ENTITY_RE.search(text)
+    if not match and has_input_image and len(text) <= 90:
+        match = _CREATE_ENTITY_FROM_IMAGE_RE.search(text)
     if not match:
         return None
     raw_kind = _strip_accents(match.group(1))
     raw_name = re.sub(r"\s+", " ", match.group(2)).strip(" .,;:!?")
     if len(raw_name) < 2:
+        return None
+    if raw_name.lower() in {"sin fondo", "nuevo", "nueva", "adulto", "adulta", "ficticio", "ficticia"}:
         return None
     kind: EntityKind = "set" if raw_kind in ("escenario", "estudio", "set") else "character"
     return kind, raw_name

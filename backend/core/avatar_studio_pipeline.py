@@ -67,6 +67,67 @@ def detect_avatar_studio_auto_request(user_prompt: str) -> bool:
     """Strictly detect explicit background-free avatar creation commands in Auto mode without touching normal images."""
     return bool(_AVATAR_STUDIO_AUTO_RE.search(user_prompt or ""))
 
+
+_ADULT_OR_GLAMOUR_CUES_RE = re.compile(
+    r"\b(?:bikini|lencer[ií]a|encaje|boudoir|sensual|sexy|er[oó]tic[oa]|desnud[oa]|topless|"
+    r"sin\s+ropa|expl[ií]cit[oa]|adult[oa]\s+sin\s+censura|provocativ[oa]|tang[oa]|cors[eé]|"
+    r"ropa\s+interior|en\s+cama|suite\s+de\s+hotel|playa.*traje\s+de\s+ba[nñ]o|traje\s+de\s+ba[nñ]o)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_trained_avatar_shoot_request(
+    user_prompt: str,
+    saved_entities: list[SeriesEntity],
+    settings: Any,
+) -> AvatarStudioConfig | None:
+    """In Auto mode, automatically route image prompts mentioning a LoRA-trained avatar to Estudio de Avatar.
+
+    This ensures writing e.g. 'Camila Vega en una playa en bikini' in Auto mode uses Camila's
+    trained Character LoRA + appropriate SDXL checkpoint instead of plain T2I inventing a random face.
+    """
+    text = (user_prompt or "").strip()
+    if not text:
+        return None
+    low = _strip_accents(text)
+    loras_dir = settings.comfyui_models_root / "loras"
+    candidates: list[SeriesEntity] = []
+    for ent in saved_entities:
+        if ent.kind != "character" or not ent.lora_filename:
+            continue
+        if not (loras_dir / ent.lora_filename).exists():
+            continue
+        ent_name = _strip_accents(ent.name).strip()
+        if not ent_name:
+            continue
+        if re.search(rf"(?<!\w){re.escape(ent_name)}(?!\w)", low):
+            candidates.append(ent)
+    if not candidates:
+        return None
+    # Pick longest exact entity name match first
+    candidates.sort(key=lambda e: len(e.name), reverse=True)
+    picked = candidates[0]
+
+    is_adult_or_glamour = bool(_ADULT_OR_GLAMOUR_CUES_RE.search(text))
+    level: AvatarContentLevel = "explicito" if is_adult_or_glamour else "leve"
+    ar: AvatarAspectRatio = "4:5"
+    if re.search(r"\b(?:9:16|vertical|cuerpo\s+completo|de\s+cabeza\s+a\s+pies)\b", low):
+        ar = "9:16"
+    elif re.search(r"\b(?:16:9|horizontal|panor[aá]mic[oa])\b", low):
+        ar = "16:9"
+    elif re.search(r"\b(?:1:1|cuadrad[oa])\b", low):
+        ar = "1:1"
+
+    return AvatarStudioConfig(
+        avatar_slug=picked.slug,
+        avatar_name=picked.name,
+        content_level=level,
+        aspect_ratio=ar,
+        create_new_reference=False,
+        lora_strength=picked.lora_strength or 0.85,
+        use_lora_if_ready=True,
+    )
+
 _AVATAR_STUDIO_OPTICS_EN = (
     "photorealistic editorial photography captured on 35mm full-frame camera, natural skin texture "
     "and realistic pores, authentic ambient lighting and grounded shadows matching the location, "
@@ -403,7 +464,7 @@ async def run_avatar_studio_pipeline(
         not is_new_avatar
         and avatar_lora_ready
         and sdxl_ckpts
-        and (avatar_config.content_level == "explicito" or avatar_config.use_lora_if_ready and not flux_ready)
+        and (avatar_config.content_level == "explicito" or avatar_config.use_lora_if_ready)
     )
     active_lora_name = matched_entity.lora_filename if (use_sdxl_lora_mode and matched_entity is not None) else ""
     active_lora_trigger = (

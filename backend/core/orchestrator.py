@@ -53,6 +53,7 @@ from backend.config import Settings, get_settings
 from backend.core.avatar_lora_pipeline import detect_train_lora_command
 from backend.core.avatar_studio_pipeline import (
     detect_avatar_studio_auto_request,
+    detect_trained_avatar_shoot_request,
     parse_avatar_studio_config,
     run_avatar_studio_pipeline,
 )
@@ -2362,7 +2363,10 @@ class KronosOrchestrator:
                     total_duration_ms=total_ms_l,
                 )
 
-        save_entity_cmd = detect_explicit_save_entity_command(user_prompt)
+        save_entity_cmd = detect_explicit_save_entity_command(
+            user_prompt,
+            has_input_image=(input_image_path is not None and not input_is_video),
+        )
         if (
             save_entity_cmd is not None
             and not mask_asset_id
@@ -2519,19 +2523,51 @@ class KronosOrchestrator:
             and creative_format == "auto"
             and detect_avatar_studio_auto_request(user_prompt)
         )
+        auto_trained_avatar_cfg = (
+            detect_trained_avatar_shoot_request(user_prompt, known_entities, self.settings)
+            if (
+                auto_route
+                and creative_format == "auto"
+                and not auto_avatar_studio
+                and not is_video
+                and input_image_path is None
+                and not input_is_video
+                and mask_asset_id is None
+                and not self.settings.kronos_kaggle
+                and not detect_chat_story_request(
+                    user_prompt,
+                    force_format="auto",
+                    has_input_media=False,
+                    has_mask=False,
+                ).enabled
+                and not detect_viral_challenge_request(
+                    user_prompt,
+                    force_format="auto",
+                ).enabled
+                and not detect_series_or_educational_request(
+                    user_prompt,
+                    has_input_media=False,
+                    known_entity_names=known_entity_names,
+                ).enabled
+            )
+            else None
+        )
         if (
-            (creative_format == "avatar_studio" or auto_avatar_studio)
+            (creative_format == "avatar_studio" or auto_avatar_studio or auto_trained_avatar_cfg is not None)
             and not input_is_video
             and mask_asset_id is None
             and not self.settings.kronos_kaggle
         ):
-            raw_av_cfg = effective_overrides.get("avatar_studio")
-            avatar_cfg = parse_avatar_studio_config(
-                raw_av_cfg if isinstance(raw_av_cfg, dict) else None,
-                user_prompt,
-            )
-            if auto_avatar_studio and not avatar_cfg.avatar_slug:
-                avatar_cfg = avatar_cfg.model_copy(update={"create_new_reference": True})
+            if auto_trained_avatar_cfg is not None and creative_format == "auto":
+                avatar_cfg = auto_trained_avatar_cfg
+            else:
+                raw_av_cfg = effective_overrides.get("avatar_studio")
+                avatar_cfg = parse_avatar_studio_config(
+                    raw_av_cfg if isinstance(raw_av_cfg, dict) else None,
+                    user_prompt,
+                )
+                if auto_avatar_studio and not avatar_cfg.avatar_slug:
+                    avatar_cfg = avatar_cfg.model_copy(update={"create_new_reference": True})
             return await run_avatar_studio_pipeline(
                 self,
                 chat=chat,

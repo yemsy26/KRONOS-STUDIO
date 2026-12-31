@@ -188,6 +188,28 @@ def test_lora_rest_endpoints_and_local_lora_listing(tmp_path: Path) -> None:
         )
         == "custom_sdxl.safetensors"
     )
+    from backend.core.avatar_studio_pipeline import detect_trained_avatar_shoot_request
+    from backend.db.series_bible import SeriesEntity
+
+    trained_ent = SeriesEntity(
+        id="e-camila",
+        name="Camila Vega",
+        slug="camila_vega",
+        kind="character",
+        lora_filename="kronos_avatar_camila_vega.safetensors",
+        lora_trigger_word="krnav_camila_vega",
+        lora_strength=0.85,
+    )
+    auto_cfg = detect_trained_avatar_shoot_request(
+        "Camila Vega de cuerpo completo en una playa tropical en bikini negro",
+        [trained_ent],
+        settings,
+    )
+    assert auto_cfg is not None
+    assert auto_cfg.avatar_slug == "camila_vega"
+    assert auto_cfg.content_level == "explicito"
+    assert auto_cfg.aspect_ratio == "9:16"
+    assert detect_trained_avatar_shoot_request("Una playa sin mencionar avatar", [trained_ent], settings) is None
 
     container = AppContainer(settings=settings)
     app = create_app(container=container)

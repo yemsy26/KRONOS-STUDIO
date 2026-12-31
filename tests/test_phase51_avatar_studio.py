@@ -93,9 +93,14 @@ def test_avatar_studio_config_parsing_and_format_isolation() -> None:
     assert detect_avatar_studio_auto_request("Crea una imagen de una mujer en la playa") is False
     assert detect_avatar_studio_auto_request("Agrégale una blusa manteniendo lo demás igual") is False
 
-    # Chat save command now recognizes "avatar" and "modelo" as characters
+    # Chat save command now recognizes "avatar", "modelo", and "crea un avatar con nombre X" when an image is attached
     assert detect_explicit_save_entity_command("Guarda este avatar como Camila Vega") == ("character", "Camila Vega")
     assert detect_explicit_save_entity_command("Guarda esta modelo como Luna Solis") == ("character", "Luna Solis")
+    assert detect_explicit_save_entity_command("crea un avatar con nombre jessica", has_input_image=True) == (
+        "character",
+        "jessica",
+    )
+    assert detect_explicit_save_entity_command("crea un avatar con nombre jessica", has_input_image=False) is None
 
     # Other formats MUST NEVER hijack `creative_format="avatar_studio"`
     assert detect_social_photo_request("foto móvil de avatar", force_format="avatar_studio").enabled is False
