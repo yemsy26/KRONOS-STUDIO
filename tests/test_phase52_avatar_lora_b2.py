@@ -269,3 +269,49 @@ def test_lora_rest_endpoints_and_local_lora_listing(tmp_path: Path) -> None:
         # Status & cancel endpoints respond cleanly
         assert client.get("/api/series/lora-training/status").status_code == 200
         assert client.post("/api/series/lora-training/cancel").json()["cancelled"] is False
+
+
+def test_lora_kohya_export_format_compatibility() -> None:
+    """Ensure LoRA exporter emits ComfyUI-native Kohya keys (`lora_unet_*.lora_down/up.weight` + `.alpha`)."""
+    import importlib.util
+
+    worker_path = Path(__file__).resolve().parent.parent / "backend" / "image_engine" / "lora_trainer_worker.py"
+    spec = importlib.util.spec_from_file_location("lora_trainer_worker_mod", worker_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class _FakeTensor:
+        def __init__(self, shape: tuple[int, ...]) -> None:
+            self.shape = shape
+            self.ndim = len(shape)
+
+        def detach(self) -> _FakeTensor:
+            return self
+
+        def to(self, **_kwargs: object) -> _FakeTensor:
+            return self
+
+        def contiguous(self) -> _FakeTensor:
+            return self
+
+    # Verify both `.lora.down.weight` and `.lora_A.weight` with optional `unet.` / `base_model.model.` prefixes
+    raw = {
+        "unet.base_model.model.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_k.lora.down.weight": _FakeTensor(
+            (16, 640)
+        ),
+        "unet.base_model.model.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_k.lora.up.weight": _FakeTensor(
+            (640, 16)
+        ),
+        "up_blocks.0.attentions.2.transformer_blocks.0.attn2.to_out.0.lora_A.weight": _FakeTensor((16, 1280)),
+        "up_blocks.0.attentions.2.transformer_blocks.0.attn2.to_out.0.lora_B.weight": _FakeTensor((1280, 16)),
+    }
+    try:
+        out = mod.diffusers_unet_lora_to_kohya(raw, rank=16)
+    except ModuleNotFoundError:
+        pytest.skip("torch not installed in lightweight app venv")
+    k1 = "lora_unet_down_blocks_1_attentions_0_transformer_blocks_0_attn1_to_k"
+    k2 = "lora_unet_up_blocks_0_attentions_2_transformer_blocks_0_attn2_to_out_0"
+    assert f"{k1}.lora_down.weight" in out and f"{k1}.lora_up.weight" in out and f"{k1}.alpha" in out
+    assert f"{k2}.lora_down.weight" in out and f"{k2}.lora_up.weight" in out and f"{k2}.alpha" in out
+    assert not any(".lora.down." in k or "base_model" in k for k in out)

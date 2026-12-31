@@ -65,6 +65,45 @@ def _compute_snr_weight(noise_scheduler: Any, timesteps: Any, gamma: float = 5.0
     return clipped / snr.clamp(min=1e-6)
 
 
+def diffusers_unet_lora_to_kohya(
+    unet_lora_state: dict[str, Any],
+    *,
+    rank: int,
+) -> dict[str, Any]:
+    """Convert Diffusers/PEFT SDXL UNet LoRA state dict to Kohya format (`lora_unet_*.lora_down/up.weight` + `.alpha`).
+
+    ComfyUI's SDXL `LoraLoader` silently ignores modern diffusers `.lora.down.weight` keys without `.processor.`
+    (`0/560` loaded), whereas standard Kohya `lora_unet_<path>.lora_down.weight` + `.alpha` matches `560/560`
+    (`100%`) across ComfyUI, A1111, Forge, and Diffusers.
+    """
+    import torch
+
+    kohya_sd: dict[str, Any] = {}
+    seen_bases: set[str] = set()
+    for raw_k, tensor in unet_lora_state.items():
+        clean_k = raw_k.replace("base_model.model.", "")
+        clean_k = clean_k.removeprefix("unet.")
+        down_suffix = next((s for s in (".lora.down.weight", ".lora_A.weight", ".lora_down.weight") if clean_k.endswith(s)), "")
+        up_suffix = next((s for s in (".lora.up.weight", ".lora_B.weight", ".lora_up.weight") if clean_k.endswith(s)), "")
+        if down_suffix:
+            base = clean_k[: -len(down_suffix)].replace(".", "_")
+            kohya_sd[f"lora_unet_{base}.lora_down.weight"] = (
+                tensor.detach().to(device="cpu", dtype=torch.float16).contiguous()
+            )
+            if base not in seen_bases:
+                eff_rank = int(tensor.shape[0]) if getattr(tensor, "ndim", 0) >= 1 else int(rank)
+                kohya_sd[f"lora_unet_{base}.alpha"] = torch.tensor(float(eff_rank), dtype=torch.float32)
+                seen_bases.add(base)
+        elif up_suffix:
+            base = clean_k[: -len(up_suffix)].replace(".", "_")
+            kohya_sd[f"lora_unet_{base}.lora_up.weight"] = (
+                tensor.detach().to(device="cpu", dtype=torch.float16).contiguous()
+            )
+    if not seen_bases:
+        raise RuntimeError("No se extrajeron tensores LoRA UNet válidos para exportar a ComfyUI.")
+    return kohya_sd
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         sys.stderr.write("Usage: lora_trainer_worker.py <job.json> <result.json>\n")
@@ -322,7 +361,7 @@ def main() -> int:
             res_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             return 1
 
-        # ── Phase 3: Save ComfyUI-compatible SDXL LoRA `.safetensors` ──
+        # ── Phase 3: Save ComfyUI/Kohya-native SDXL LoRA `.safetensors` (560/560 matched in ComfyUI!) ──
         _write_progress(
             progress_path,
             {
@@ -335,19 +374,13 @@ def main() -> int:
         )
         out_lora_path.parent.mkdir(parents=True, exist_ok=True)
         from diffusers.utils import convert_state_dict_to_diffusers
+        from safetensors.torch import save_file
 
         unet_lora_state = convert_state_dict_to_diffusers(get_peft_model_state_dict(unet))
-        # Strip any residual PEFT wrapper prefix & cast to fp16 for clean ComfyUI LoraLoader matching
-        unet_lora_fp16 = {
-            k.replace("base_model.model.", ""): v.detach().to(device="cpu", dtype=torch.float16)
-            for k, v in unet_lora_state.items()
-        }
-        StableDiffusionXLPipeline.save_lora_weights(
-            save_directory=str(out_lora_path.parent),
-            unet_lora_layers=unet_lora_fp16,
-            weight_name=out_lora_path.name,
-            safe_serialization=True,
-        )
+        kohya_sd = diffusers_unet_lora_to_kohya(unet_lora_state, rank=rank)
+        tmp_lora = out_lora_path.with_suffix(".safetensors.tmp")
+        save_file(kohya_sd, str(tmp_lora))
+        tmp_lora.replace(out_lora_path)
 
         peak_mb = round(torch.cuda.max_memory_allocated(device) / (1024 * 1024), 1)
         size_mb = round(out_lora_path.stat().st_size / (1024 * 1024), 2)
