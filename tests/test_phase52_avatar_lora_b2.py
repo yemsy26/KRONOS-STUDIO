@@ -315,3 +315,48 @@ def test_lora_kohya_export_format_compatibility() -> None:
     assert f"{k1}.lora_down.weight" in out and f"{k1}.lora_up.weight" in out and f"{k1}.alpha" in out
     assert f"{k2}.lora_down.weight" in out and f"{k2}.lora_up.weight" in out and f"{k2}.alpha" in out
     assert not any(".lora.down." in k or "base_model" in k for k in out)
+
+
+def test_avatar_identity_anchor_name_strip_and_detailer_preservation() -> None:
+    """Ensure eye color, hair color, skin tone & ethnicity stay locked in SDXL+LoRA and FaceDetailer crops."""
+    from backend.core.avatar_studio_pipeline import (
+        extract_avatar_identity_anchor_en,
+        strip_avatar_name_for_lora,
+    )
+    from backend.llm.agent_guard import build_detailer_region_prompts
+
+    # Jessica: locks fair skin, golden blonde hair, crystal blue-green eyes — drops swimsuit!
+    a_jessica = extract_avatar_identity_anchor_en(
+        "Adult 24-year-old fair-skinned blonde woman with crystal blue-green eyes, "
+        "long silky golden blonde hair, minimalist black one-piece swimsuit",
+        gender="female",
+    )
+    assert "fair skin" in a_jessica
+    assert "long golden blonde hair" in a_jessica
+    assert "crystal blue-green eyes" in a_jessica
+    assert "swimsuit" not in a_jessica
+
+    # Sakura: locks Asian woman, light skin, blonde hair — drops marble floor!
+    a_sakura = extract_avatar_identity_anchor_en(
+        "young asian female with blonde hair and light skin, standing barefoot on white marble floor",
+        gender="female",
+    )
+    assert "Asian woman" in a_sakura
+    assert "blonde hair" in a_sakura
+    assert "light skin" in a_sakura
+    assert "marble" not in a_sakura
+
+    # Raw name 'Sakura' stripped so CLIP dark-hair Japanese prior doesn't fight krnav_sakura
+    stripped = strip_avatar_name_for_lora("Sakura, standing in a bright mall", "sakura", "krnav_sakura")
+    assert "sakura" not in stripped.lower()
+    assert "bright mall" in stripped.lower()
+
+    # FaceDetailer regional prompt keeps eye color, hair color & skin tone!
+    reg = build_detailer_region_prompts(
+        positive_prompt=f"krnav_jessica, {a_jessica}, standing on beach at golden hour",
+        profile_id="realism",
+    )
+    fp = reg["face_positive"].lower()
+    assert "crystal blue-green eyes" in fp
+    assert "long golden blonde hair" in fp
+    assert "fair skin" in fp

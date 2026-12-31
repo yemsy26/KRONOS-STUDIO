@@ -400,8 +400,124 @@ def _resolve_avatar_entity(
     return None
 
 
-def _compose_shoot_brief_es(config: AvatarStudioConfig, user_prompt: str, avatar_name: str) -> str:
+_HAIR_COLOR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:long\s+)?(?:silky\s+)?(?:golden\s+blonde|honey\s+blonde)\s+hair\b", re.IGNORECASE), "long golden blonde hair"),
+    (re.compile(r"\bplatinum\s+blonde\s+hair\b", re.IGNORECASE), "platinum blonde hair"),
+    (re.compile(r"\bash\s+blonde\s+hair\b", re.IGNORECASE), "ash blonde hair"),
+    (re.compile(r"\b(?:long\s+)?blonde\s+hair\b|\bblonde\s+(?:woman|female|model)\b", re.IGNORECASE), "blonde hair"),
+    (re.compile(r"\b(?:wavy|undulating|curly)\s+brown\s+hair\b", re.IGNORECASE), "wavy brown hair"),
+    (re.compile(r"\blight\s+brown\s+hair\b", re.IGNORECASE), "light brown hair"),
+    (re.compile(r"\bdark\s+brown\s+hair\b", re.IGNORECASE), "dark brown hair"),
+    (re.compile(r"\b(?:chestnut|brunette|brown)\s+hair\b|\bbrunette\b", re.IGNORECASE), "brown hair"),
+    (re.compile(r"\b(?:jet\s+)?black\s+hair\b", re.IGNORECASE), "black hair"),
+    (re.compile(r"\b(?:auburn|copper|ginger|red)\s+hair\b|\bredhead\b", re.IGNORECASE), "red hair"),
+    (re.compile(r"\b(?:silver|white|grey|gray)\s+hair\b", re.IGNORECASE), "silver hair"),
+    (re.compile(r"\bpink\s+hair\b", re.IGNORECASE), "pink hair"),
+)
+
+_EYE_COLOR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bcrystal\s+blue[- ]green\s+eyes\b", re.IGNORECASE), "crystal blue-green eyes"),
+    (re.compile(r"\bblue[- ]green\s+eyes\b|\bgreen[- ]blue\s+eyes\b|\bteal\s+eyes\b", re.IGNORECASE), "blue-green eyes"),
+    (re.compile(r"\b(?:bright\s+|light\s+|ice\s+|crystal\s+)?blue\s+eyes\b", re.IGNORECASE), "blue eyes"),
+    (re.compile(r"\b(?:emerald\s+|bright\s+|light\s+)?green\s+eyes\b", re.IGNORECASE), "green eyes"),
+    (re.compile(r"\bhazel\s+eyes\b", re.IGNORECASE), "hazel eyes"),
+    (re.compile(r"\bamber\s+eyes\b|\bhoney\s+eyes\b", re.IGNORECASE), "amber eyes"),
+    (re.compile(r"\b(?:grey|gray)\s+eyes\b", re.IGNORECASE), "gray eyes"),
+    (re.compile(r"\blight\s+eyes\b", re.IGNORECASE), "light eyes"),
+    (re.compile(r"\b(?:dark\s+)?brown\s+eyes\b", re.IGNORECASE), "brown eyes"),
+    (re.compile(r"\bdark\s+eyes\b", re.IGNORECASE), "dark eyes"),
+)
+
+_SKIN_TONE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bporcelain\s+skin\b", re.IGNORECASE), "porcelain skin"),
+    (re.compile(r"\bfair[- ]skinned\b|\bfair\s+skin\b|\bpale\s+skin\b", re.IGNORECASE), "fair skin"),
+    (re.compile(r"\blight\s+skin\b", re.IGNORECASE), "light skin"),
+    (re.compile(r"\bolive\s+skin\b", re.IGNORECASE), "olive skin"),
+    (re.compile(r"\b(?:warm\s+|sun[- ]kissed\s+|golden\s+)?tan(?:ned)?\s+skin\b", re.IGNORECASE), "warm tan skin"),
+    (re.compile(r"\b(?:deep\s+|dark\s+|rich\s+)?brown\s+skin\b", re.IGNORECASE), "brown skin"),
+)
+
+_ETHNICITY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:east\s+)?asian\b|\bjapanese\b|\bkorean\b|\bchinese\b", re.IGNORECASE), "Asian"),
+    (re.compile(r"\blatina\b|\blatino\b|\bhispanic\b|\bdominican\b|\bcolombian\b|\bmexican\b", re.IGNORECASE), "Latina"),
+    (re.compile(r"\beuropean\b|\bslavic\b|\brussian\b|\bnordic\b|\bcaucasian\b", re.IGNORECASE), "European"),
+    (re.compile(r"\bafrican\b|\bblack\s+(?:woman|man|female|male)\b|\bafro\b", re.IGNORECASE), "African"),
+    (re.compile(r"\bmiddle\s+eastern\b|\barab\b|\bmediterranean\b", re.IGNORECASE), "Mediterranean"),
+    (re.compile(r"\bindian\b|\bsouth\s+asian\b", re.IGNORECASE), "South Asian"),
+)
+
+
+def extract_avatar_identity_anchor_en(visual_prompt_en: str, gender: str = "neutral") -> str:
+    """Extract permanent physical traits (ethnicity, hair color, eye color, skin tone) without old outfits/backdrops.
+
+    Keeping these permanent traits anchored in both LoRA dataset synthesis and SDXL+LoRA/FaceDetailer prompts
+    prevents hair color and eye color from drifting under sunset/indoor lighting or CLIP name priors (e.g. 'Sakura').
+    """
+    src = (visual_prompt_en or "").strip()
+    if not src:
+        return ""
+    low = src.lower()
+
+    is_male = gender == "male" or (
+        gender != "female" and bool(re.search(r"\b(?:man|male|gentleman)\b", low)) and not re.search(r"\b(?:woman|female)\b", low)
+    )
+    noun = "man" if is_male else "woman"
+
+    ethnicity = next((label for pat, label in _ETHNICITY_PATTERNS if pat.search(src)), "")
+    if ethnicity == "Latina" and is_male:
+        ethnicity = "Latino"
+    hair = next((label for pat, label in _HAIR_COLOR_PATTERNS if pat.search(src)), "")
+    eyes = next((label for pat, label in _EYE_COLOR_PATTERNS if pat.search(src)), "")
+    skin = next((label for pat, label in _SKIN_TONE_PATTERNS if pat.search(src)), "")
+    has_freckles = bool(re.search(r"\bfreckles?\b", low))
+
     parts: list[str] = []
+    if ethnicity:
+        parts.append(f"young adult {ethnicity} {noun}")
+    else:
+        parts.append(f"young adult {noun}")
+    if skin:
+        parts.append(skin)
+    if hair:
+        parts.append(hair)
+    if eyes:
+        parts.append(eyes)
+    if has_freckles:
+        parts.append("natural light freckles")
+
+    # Only return an anchor if we extracted at least one concrete physical trait beyond generic noun
+    if len(parts) <= 1:
+        return ""
+    return ", ".join(parts)
+
+
+def strip_avatar_name_for_lora(prompt: str, avatar_name: str, trigger_word: str) -> str:
+    """Remove raw character name (e.g. 'Sakura') in SDXL+LoRA prompts so CLIP name priors don't override hair/eye color."""
+    out = (prompt or "").strip()
+    clean_name = (avatar_name or "").strip()
+    if not out or not clean_name or len(clean_name) < 3:
+        return out
+    if clean_name.lower() == (trigger_word or "").strip().lower():
+        return out
+    # Replace standalone occurrences of the character's raw name with empty or trigger cleanly
+    replaced = re.sub(rf"(?<!\w){re.escape(clean_name)}(?!\w)", "", out, flags=re.IGNORECASE)
+    replaced = re.sub(r"\s*,\s*,+", ", ", replaced)
+    replaced = re.sub(r"\s{2,}", " ", replaced)
+    return replaced.strip(" ,")
+
+
+def _compose_shoot_brief_es(
+    config: AvatarStudioConfig,
+    user_prompt: str,
+    avatar_name: str,
+    *,
+    identity_anchor_en: str = "",
+) -> str:
+    parts: list[str] = []
+    if identity_anchor_en:
+        parts.append(
+            f"Rasgos físicos fijos obligatorios del personaje (NO cambiar nunca color de cabello, ojos ni piel): {identity_anchor_en}"
+        )
     if config.scene_es:
         parts.append(f"Escenario/lugar: {config.scene_es}")
     if config.pose_es:
@@ -516,7 +632,12 @@ async def run_avatar_studio_pipeline(
     active_lora_strength = (
         avatar_config.lora_strength
         if avatar_config.lora_strength is not None
-        else (matched_entity.lora_strength if matched_entity is not None else 0.85)
+        else (matched_entity.lora_strength if (matched_entity is not None and matched_entity.lora_strength) else 0.90)
+    )
+    identity_anchor_en = (
+        extract_avatar_identity_anchor_en(matched_entity.visual_prompt_en, matched_entity.gender)
+        if matched_entity is not None
+        else ""
     )
     selected_sdxl_ckpt = ""
     if use_sdxl_lora_mode:
@@ -650,40 +771,11 @@ async def run_avatar_studio_pipeline(
                 orig_ref = orch.series_bible.resolve_path(matched_entity.reference_image_path)
                 if orig_ref is None or not orig_ref.exists():
                     raise ValueError(f"La foto de referencia del avatar '{matched_entity.name}' no está en disco.")
-                cached_neutral = bible_dir / f"{matched_entity.slug}_neutral.png"
+                # Always pass the pristine original portrait to FLUX.1 Kontext so MobileSAM never clips
+                # blonde/fine hair strands; keep transparent cutout strictly as a downloadable asset.
+                resolved_ref_path = orig_ref
                 cached_cutout = bible_dir / f"{matched_entity.slug}_cutout.png"
-                if cached_neutral.exists() and cached_neutral.stat().st_size > 1024:
-                    resolved_ref_path = cached_neutral
-                    cutout_rgba_path = cached_cutout if cached_cutout.exists() else None
-                else:
-                    st_cut = await begin_stage(
-                        "avatar_cutout",
-                        f"Aislando referencia limpia sin fondo de {matched_entity.name} (CPU · 0 VRAM)...",
-                    )
-                    cutout_report = await extract_avatar_cutout(
-                        settings=orch.settings,
-                        source_image_path=orig_ref,
-                        out_cutout_rgba=cached_cutout,
-                        out_neutral_rgb=cached_neutral,
-                    )
-                    if cutout_report.get("ok") and cached_neutral.exists():
-                        resolved_ref_path = cached_neutral
-                        cutout_rgba_path = cached_cutout
-                        await end_stage(
-                            st_cut,
-                            "avatar_cutout",
-                            f"Silueta aislada sin fondo para {matched_entity.name} (SAM={'sí' if cutout_report.get('used_sam') else 'base'}).",
-                            details=cutout_report,
-                        )
-                    else:
-                        resolved_ref_path = orig_ref
-                        await end_stage(
-                            st_cut,
-                            "avatar_cutout",
-                            "Usando referencia base del avatar.",
-                            status="skipped",
-                            details=cutout_report,
-                        )
+                cutout_rgba_path = cached_cutout if cached_cutout.exists() else None
 
             # ── Step 1: Plan Studio Prompt via local LLM/VLM (unload before ComfyUI) ──
             orch._check_cancelled(gen_id)
@@ -732,6 +824,7 @@ async def run_avatar_studio_pipeline(
                     avatar_config,
                     user_prompt,
                     matched_entity.name if matched_entity else "Avatar",
+                    identity_anchor_en=identity_anchor_en,
                 )
 
             plan: PromptPlan | None = None
@@ -831,8 +924,24 @@ async def run_avatar_studio_pipeline(
                         "light gray studio backdrop with zero props or furniture, even soft neutral daylight."
                     )
             elif use_sdxl_lora_mode:
+                if matched_entity is not None:
+                    pos_clean = strip_avatar_name_for_lora(pos_clean, matched_entity.name, active_lora_trigger)
+                # Strip accidental LLM filler like "humanoid female figure"
+                pos_clean = re.sub(r"\bhumanoid\s+female\s+figure\b", "adult woman", pos_clean, flags=re.IGNORECASE)
+                prefix_bits: list[str] = []
                 if active_lora_trigger and active_lora_trigger.lower() not in pos_clean.lower():
-                    pos_clean = f"{active_lora_trigger}, {pos_clean}"
+                    prefix_bits.append(active_lora_trigger)
+                if identity_anchor_en:
+                    # Anchor permanent hair/eye/skin traits up front so SDXL + FaceDetailer never drift
+                    missing_traits = [
+                        t.strip()
+                        for t in identity_anchor_en.split(",")
+                        if t.strip() and t.strip().lower() not in pos_clean.lower()
+                    ]
+                    if missing_traits:
+                        prefix_bits.append(", ".join(missing_traits))
+                if prefix_bits:
+                    pos_clean = f"{', '.join(prefix_bits)}, {pos_clean}"
                 if level_hint.split(",")[0].lower() not in pos_clean.lower():
                     pos_clean = f"{pos_clean.rstrip('.')}, {level_hint}."
             else:

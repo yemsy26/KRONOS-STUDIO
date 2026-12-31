@@ -46,8 +46,11 @@ def _prepare_square_tensor(image_path: Path, resolution: int) -> tuple[Any, tupl
         ow, oh = rgb.size
         side = min(ow, oh)
         left = (ow - side) // 2
-        # Upper-biased vertical crop (20% from top) preserves faces/heads on portrait images
-        top = int((oh - side) * 0.20) if oh > ow else 0
+        # Keep top of head, hair crown, and eyes fully intact on portrait and full-body 9:16 images
+        if oh > ow:
+            top = 0 if (oh / max(1, ow)) >= 1.35 else int((oh - side) * 0.08)
+        else:
+            top = 0
         cropped = rgb.crop((left, top, left + side, top + side)).resize((resolution, resolution), Image.LANCZOS)
         arr = np.asarray(cropped, dtype=np.float32) / 127.5 - 1.0
         tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)  # [1, 3, H, W]

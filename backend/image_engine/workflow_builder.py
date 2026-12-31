@@ -1259,12 +1259,13 @@ class FluxKontextWorkflowBuilder:
             "inputs": {"model_name": self.settings.detailer_face_model},
             "_meta": {"title": "YOLO Face Detector"},
         }
+        has_char_lora = bool((plan.params.character_lora_name or "").strip())
         wf["21"] = _make_detailer_node(
             src_image=image_ref,
             detector_id="20",
             guide_size=640 if is_flux else 768,
             steps=10 if is_flux else (14 if is_anatomy_repair else 12),
-            denoise=0.38 if is_flux else (0.45 if is_anatomy_repair else 0.40),
+            denoise=0.38 if is_flux else (0.45 if is_anatomy_repair else (0.28 if has_char_lora else 0.40)),
             seed_offset=101,
             bbox_threshold=0.5,
             bbox_dilation=16,

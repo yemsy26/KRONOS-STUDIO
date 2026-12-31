@@ -95,6 +95,13 @@ def main() -> int:
             fh = max(20.0, fy2 - fy1)
             anchor_xy = (int(fcx), int(fcy))
             pos_pts.append([fcx, fcy])
+            # Protect hair crown and left/right hair volume so blonde/light hair is never clipped by MobileSAM
+            hair_top = max(6.0, fy1 - 0.35 * fh)
+            pos_pts.append([fcx, hair_top])
+            if fx1 - 0.25 * fw > 12.0:
+                pos_pts.append([fx1 - 0.25 * fw, fcy])
+            if fx2 + 0.25 * fw < w - 12.0:
+                pos_pts.append([fx2 + 0.25 * fw, fcy])
             for mult in (0.9, 2.0, 3.2):
                 py = fy2 + mult * fh
                 if py < h * 0.94:

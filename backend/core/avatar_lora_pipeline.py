@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel
 
 from backend.config import Settings
+from backend.core.avatar_studio_pipeline import extract_avatar_identity_anchor_en
 from backend.db.series_bible import SeriesEntity
 from backend.image_engine.avatar_cutout import extract_avatar_cutout
 from backend.llm.base import GenerationParams, PromptPlan
@@ -261,6 +262,7 @@ class AvatarLoraTrainerManager:
                 avatar_slug=ent.slug,
                 avatar_name=ent.name,
                 ref_path=ref_path,
+                identity_anchor_en=extract_avatar_identity_anchor_en(ent.visual_prompt_en, ent.gender),
                 checkpoint_name=chosen_ckpt,
                 trigger_word=trigger,
                 lora_filename=lora_filename,
@@ -279,6 +281,7 @@ class AvatarLoraTrainerManager:
         avatar_slug: str,
         avatar_name: str,
         ref_path: Path,
+        identity_anchor_en: str,
         checkpoint_name: str,
         trigger_word: str,
         lora_filename: str,
@@ -297,20 +300,17 @@ class AvatarLoraTrainerManager:
 
         async with orch.vram.gpu_lock:
             try:
-                # Step 1: Ensure background-free neutral reference exists (CPU, 0 VRAM)
+                # Step 1: Always feed the pristine un-carved original portrait (`ref_path`) to FLUX.1 Kontext
+                # so MobileSAM cutouts can NEVER clip blonde/fine hair strands out of the training dataset!
                 effective_ref = ref_path
-                if neutral_ref.exists() and neutral_ref.stat().st_size > 1024:
-                    effective_ref = neutral_ref
-                else:
-                    self._status.message = f"Aislando referencia limpia sin fondo de {avatar_name}..."
-                    cut_rep = await extract_avatar_cutout(
-                        settings=settings,
-                        source_image_path=ref_path,
-                        out_cutout_rgba=cutout_ref,
-                        out_neutral_rgb=neutral_ref,
-                    )
-                    if cut_rep.get("ok") and neutral_ref.exists():
-                        effective_ref = neutral_ref
+                if not cutout_ref.exists() or cutout_ref.stat().st_size <= 1024:
+                    with contextlib.suppress(Exception):
+                        await extract_avatar_cutout(
+                            settings=settings,
+                            source_image_path=ref_path,
+                            out_cutout_rgba=cutout_ref,
+                            out_neutral_rgb=neutral_ref,
+                        )
 
                 # Step 2: Generate missing multi-angle identity-locked dataset images with FLUX.1 Kontext Dev
                 recipes = TRAINING_ANGLE_RECIPES[:angle_count]
@@ -339,11 +339,18 @@ class AvatarLoraTrainerManager:
                             self._status.message = (
                                 f"Generando ángulo {idx}/{len(recipes)} del dataset de {avatar_name} (FLUX Kontext)..."
                             )
+                            trait_lock = (
+                                f" MUST keep exact permanent physical traits: {identity_anchor_en} — "
+                                "never alter hair color, eye color, ethnicity, or skin tone."
+                                if identity_anchor_en
+                                else ""
+                            )
                             pos = (
-                                "Keep the EXACT same adult fictional person from the clean neutral reference: "
-                                "preserve identical facial structure, eyes, nose, lips, eyebrows, hairstyle, skin tone, "
-                                f"and body proportions. Place this exact person in: {desc_en}, photorealistic 35mm photography, "
-                                "natural skin texture, crisp focus, no text, no watermark."
+                                "Keep the EXACT same adult fictional person from the reference photo: "
+                                "preserve identical facial structure, exact eye color, nose, lips, eyebrows, "
+                                f"exact hair color and hairstyle, skin tone, and body proportions.{trait_lock} "
+                                f"Completely replace the original background and dress naturally in modest fitted studio attire for: "
+                                f"{desc_en}, photorealistic 35mm photography, natural skin texture, crisp focus, no text, no watermark."
                             )
                             plan = PromptPlan(
                                 modality="image",
@@ -413,7 +420,7 @@ class AvatarLoraTrainerManager:
                     "steps": steps,
                     "rank": rank,
                     "resolution": resolution,
-                    "learning_rate": 1e-4,
+                    "learning_rate": 1.2e-4,
                     "grad_accum": 2,
                     "progress_file": str(prog_file),
                     "cancel_file": str(self._cancel_file) if self._cancel_file else "",
@@ -474,7 +481,7 @@ class AvatarLoraTrainerManager:
                     avatar_slug,
                     lora_filename=lora_filename,
                     trigger_word=trigger_word,
-                    strength=0.85,
+                    strength=0.90,
                     checkpoint=checkpoint_name,
                 )
                 self._status.state = "completed"

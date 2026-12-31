@@ -1529,23 +1529,49 @@ def build_detailer_region_prompts(
     is_anime = profile_id in ("anime", "real_to_anime")
     pos_low = positive_prompt.lower()
 
-    # Extract concise identity/lighting tokens if present so crop stays faithful to subject
+    # Extract concise identity/lighting tokens (including eye color, hair color, skin tone & ethnicity)
+    # so FaceDetailer crops reinforce exact identity traits instead of repainting them to generic defaults.
     traits: list[str] = []
     for token in (
+        "crystal blue-green eyes",
+        "blue-green eyes",
+        "blue eyes",
+        "green eyes",
+        "hazel eyes",
+        "amber eyes",
+        "gray eyes",
+        "light eyes",
+        "brown eyes",
+        "dark eyes",
+        "long golden blonde hair",
+        "golden blonde hair",
+        "platinum blonde hair",
+        "ash blonde hair",
+        "blonde hair",
+        "wavy brown hair",
+        "light brown hair",
+        "dark brown hair",
+        "brown hair",
+        "black hair",
+        "red hair",
+        "silver hair",
+        "pink hair",
+        "porcelain skin",
+        "fair skin",
+        "light skin",
+        "olive skin",
+        "warm tan skin",
+        "brown skin",
+        "freckles",
         "asian",
         "russian",
         "european",
         "latina",
         "african",
-        "blonde hair",
-        "black hair",
-        "brown hair",
-        "red hair",
         "young woman",
         "young man",
         "woman",
         "man",
-        "girl",
         "smiling",
         "glasses",
         "natural daylight",
@@ -1553,9 +1579,9 @@ def build_detailer_region_prompts(
         "soft window light",
         "warm indoor lighting",
     ):
-        if token in pos_low and token not in traits:
+        if token in pos_low and not any(token in existing for existing in traits):
             traits.append(token)
-        if len(traits) >= 4:
+        if len(traits) >= 8:
             break
     trait_prefix = f"{', '.join(traits)}, " if traits else ""
 
