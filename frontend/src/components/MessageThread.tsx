@@ -11,6 +11,8 @@ import {
   ImagePlus,
   Layers,
   Maximize2,
+  Pencil,
+  RotateCcw,
   Sparkles,
   Trash2,
   UserPlus,
@@ -97,6 +99,8 @@ interface MessageThreadProps {
   liveEvents: PipelineProgressEvent[];
   isCancelling: boolean;
   onCancelGeneration: () => void;
+  onResendPrompt: (promptText: string, inputAsset?: AssetRecord | null) => void;
+  onLoadPromptToComposer: (promptText: string, inputAsset?: AssetRecord | null) => void;
   onUseOutputAsReference: (asset: AssetRecord) => void;
   onSaveOutputAsAvatar: (asset: AssetRecord, name: string) => Promise<void>;
   onAnimateOutputImage: (asset: AssetRecord) => void;
@@ -117,6 +121,8 @@ export function MessageThread({
   liveEvents,
   isCancelling,
   onCancelGeneration,
+  onResendPrompt,
+  onLoadPromptToComposer,
   onUseOutputAsReference,
   onSaveOutputAsAvatar,
   onAnimateOutputImage,
@@ -129,6 +135,17 @@ export function MessageThread({
 }: MessageThreadProps) {
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [copiedUserMsgId, setCopiedUserMsgId] = useState<string | null>(null);
+
+  const copyUserPrompt = async (msgId: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedUserMsgId(msgId);
+      window.setTimeout(() => setCopiedUserMsgId((cur) => (cur === msgId ? null : cur)), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -178,55 +195,104 @@ export function MessageThread({
             </div>
           </div>
         ) : (
-          messages.map((msg) =>
+          messages.map((msg, idx) =>
             msg.role === "user" ? (
-              <div key={msg.id} className="flex justify-end">
-                <div className="max-w-2xl rounded-2xl border border-amber-500/25 bg-amber-500/[0.08] px-4 py-3 text-sm text-slate-100">
-                  {msg.input_asset && (
-                    <div className="mb-2.5 flex items-center gap-3 rounded-xl border border-slate-800 bg-[#090b10]/80 p-2">
-                      {msg.input_asset.asset_type === "video" ? (
-                        <video
-                          src={msg.input_asset.url}
-                          muted
-                          playsInline
-                          preload="metadata"
-                          className="h-16 w-24 rounded-lg bg-black object-cover ring-1 ring-fuchsia-500/40"
-                        />
-                      ) : (
-                        <img
-                          src={msg.input_asset.url}
-                          alt={msg.input_asset.original_filename ?? "Referencia"}
-                          onClick={() => setLightboxUrl(msg.input_asset!.url)}
-                          className="h-16 w-16 cursor-zoom-in rounded-lg object-cover ring-1 ring-slate-700"
-                        />
+              (() => {
+                const nextMsg = messages[idx + 1];
+                const isUnanswered = !nextMsg || nextMsg.role === "user";
+                return (
+                  <div key={msg.id} className="group flex flex-col items-end gap-1">
+                    <div className="max-w-2xl rounded-2xl border border-amber-500/25 bg-amber-500/[0.08] px-4 py-3 text-sm text-slate-100">
+                      {msg.input_asset && (
+                        <div className="mb-2.5 flex items-center gap-3 rounded-xl border border-slate-800 bg-[#090b10]/80 p-2">
+                          {msg.input_asset.asset_type === "video" ? (
+                            <video
+                              src={msg.input_asset.url}
+                              muted
+                              playsInline
+                              preload="metadata"
+                              className="h-16 w-24 rounded-lg bg-black object-cover ring-1 ring-fuchsia-500/40"
+                            />
+                          ) : (
+                            <img
+                              src={msg.input_asset.url}
+                              alt={msg.input_asset.original_filename ?? "Referencia"}
+                              onClick={() => setLightboxUrl(msg.input_asset!.url)}
+                              className="h-16 w-16 cursor-zoom-in rounded-lg object-cover ring-1 ring-slate-700"
+                            />
+                          )}
+                          <div className="min-w-0 text-xs">
+                            <span
+                              className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                msg.input_asset.asset_type === "video"
+                                  ? "bg-fuchsia-500/15 text-fuchsia-200"
+                                  : "bg-amber-500/15 text-amber-300"
+                              }`}
+                            >
+                              {msg.input_asset.asset_type === "video"
+                                ? "Continuar desde clip"
+                                : "Imagen adjunta"}
+                            </span>
+                            <p className="mt-1 truncate text-slate-300">
+                              {msg.input_asset.original_filename ??
+                                (msg.input_asset.asset_type === "video" ? "clip.mp4" : "referencia.png")}
+                            </p>
+                            {msg.input_asset.width && msg.input_asset.height && (
+                              <p className="text-[10px] text-slate-500 tabular-nums">
+                                {msg.input_asset.width}×{msg.input_asset.height} px
+                              </p>
+                            )}
+                          </div>
+                        </div>
                       )}
-                      <div className="min-w-0 text-xs">
-                        <span
-                          className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                            msg.input_asset.asset_type === "video"
-                              ? "bg-fuchsia-500/15 text-fuchsia-200"
-                              : "bg-amber-500/15 text-amber-300"
-                          }`}
-                        >
-                          {msg.input_asset.asset_type === "video"
-                            ? "Continuar desde clip"
-                            : "Imagen adjunta"}
-                        </span>
-                        <p className="mt-1 truncate text-slate-300">
-                          {msg.input_asset.original_filename ??
-                            (msg.input_asset.asset_type === "video" ? "clip.mp4" : "referencia.png")}
-                        </p>
-                        {msg.input_asset.width && msg.input_asset.height && (
-                          <p className="text-[10px] text-slate-500 tabular-nums">
-                            {msg.input_asset.width}×{msg.input_asset.height} px
-                          </p>
-                        )}
-                      </div>
+                      <p className="whitespace-pre-wrap text-[13px] leading-relaxed">{msg.content}</p>
                     </div>
-                  )}
-                  <p className="whitespace-pre-wrap text-[13px] leading-relaxed">{msg.content}</p>
-                </div>
-              </div>
+                    <div
+                      className={`flex items-center gap-1 pr-1 transition-opacity ${
+                        isUnanswered ? "opacity-100" : "opacity-60 group-hover:opacity-100"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => void copyUserPrompt(msg.id, msg.content)}
+                        title="Copiar mandato"
+                        aria-label="Copiar mandato"
+                        className="rounded-lg border border-slate-800 bg-[#10141d] p-1.5 text-slate-400 transition hover:border-slate-700 hover:text-slate-100"
+                      >
+                        {copiedUserMsgId === msg.id ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isGenerating}
+                        onClick={() => onLoadPromptToComposer(msg.content, msg.input_asset)}
+                        title="Editar mandato en el cuadro"
+                        aria-label="Editar mandato en el cuadro"
+                        className="rounded-lg border border-slate-800 bg-[#10141d] p-1.5 text-slate-400 transition hover:border-slate-700 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isGenerating}
+                        onClick={() => onResendPrompt(msg.content, msg.input_asset)}
+                        title="Reenviar mandato"
+                        aria-label="Reenviar mandato"
+                        className={`rounded-lg border p-1.5 transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                          isUnanswered
+                            ? "border-amber-500/45 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                            : "border-slate-800 bg-[#10141d] text-slate-400 hover:border-amber-500/40 hover:text-amber-300"
+                        }`}
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()
             ) : (
               <AssistantGenerationCard
                 key={msg.id}

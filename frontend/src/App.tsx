@@ -1,4 +1,4 @@
-import { AlertCircle, Upload, X } from "lucide-react";
+import { AlertCircle, RotateCcw, Upload, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { Composer } from "./components/Composer";
@@ -229,12 +229,17 @@ export function App() {
   const [isUploading, setIsUploading] = useState(false);
   const [isFreeingVram, setIsFreeingVram] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
-  const [notice, setNotice] = useState<{ kind: "error" | "info"; text: string } | null>(null);
+  const [notice, setNotice] = useState<{ kind: "error" | "info"; text: string; retryable?: boolean } | null>(null);
 
   const sseRef = useRef<EventSource | null>(null);
+  const lastSubmittedRef = useRef<{
+    prompt: string;
+    inputAsset: AssetRecord | null;
+    maskAsset: AssetRecord | null;
+  } | null>(null);
 
-  const showNotice = useCallback((kind: "error" | "info", text: string) => {
-    setNotice({ kind, text });
+  const showNotice = useCallback((kind: "error" | "info", text: string, retryable = false) => {
+    setNotice({ kind, text, retryable });
   }, []);
 
   const loraTrainingActive = Boolean(
@@ -441,10 +446,22 @@ export function App() {
             })
             .catch(() => undefined);
         }
-        if (kind === "error" && message) {
-          showNotice("error", message);
-        } else if (kind === "cancelled") {
-          showNotice("info", "Generación cancelada y GPU liberada.");
+        if (kind === "error" || kind === "cancelled") {
+          const last = lastSubmittedRef.current;
+          if (last) {
+            setPrompt((prev) => (prev.trim() ? prev : last.prompt));
+            if (last.inputAsset) {
+              setAttachedAsset((prev) => prev ?? last.inputAsset);
+            }
+            if (last.maskAsset) {
+              setMaskAsset((prev) => prev ?? last.maskAsset);
+            }
+          }
+          if (kind === "error" && message) {
+            showNotice("error", message, Boolean(last));
+          } else if (kind === "cancelled") {
+            showNotice("info", "Generación cancelada y GPU liberada. Mandato restaurado en el cuadro.", Boolean(last));
+          }
         }
       };
 
@@ -782,14 +799,26 @@ export function App() {
     }
   };
 
-  const handleSubmitGeneration = async () => {
+  const handleSubmitGeneration = async (override?: {
+    prompt?: string;
+    inputAsset?: AssetRecord | null;
+    maskAsset?: AssetRecord | null;
+  }) => {
     if (!activeChatId) return;
+    const isOverride = Boolean(override);
+    const effectiveInputAsset = isOverride ? (override?.inputAsset ?? null) : attachedAsset;
+    const effectiveMaskAsset = isOverride ? (override?.maskAsset ?? null) : maskAsset;
     const isAvatarStudio =
-      autoMode && !animateLocked && attachedAsset?.asset_type !== "video" && creativeFormat === "avatar_studio";
-    if (!isAvatarStudio && !prompt.trim()) return;
+      !isOverride &&
+      autoMode &&
+      !animateLocked &&
+      effectiveInputAsset?.asset_type !== "video" &&
+      creativeFormat === "avatar_studio";
+    const rawPrompt = isOverride ? (override?.prompt ?? "").trim() : prompt.trim();
+    if (!isAvatarStudio && !rawPrompt) return;
     setNotice(null);
 
-    let currentPrompt = prompt.trim();
+    let currentPrompt = rawPrompt;
     if (isAvatarStudio && !currentPrompt) {
       const picked = avatarStudioEntities.find((e) => e.slug === avatarStudioConfig.avatar_slug);
       if (picked && !avatarStudioConfig.create_new_reference) {
@@ -807,8 +836,13 @@ export function App() {
         currentPrompt = `Crear avatar ficticio adulto sin fondo llamado ${nm}`;
       }
     }
-    const currentAsset = isAvatarStudio ? null : attachedAsset;
-    const currentMask = isAvatarStudio ? null : maskAsset;
+    const currentAsset = isAvatarStudio ? null : effectiveInputAsset;
+    const currentMask = isAvatarStudio ? null : effectiveMaskAsset;
+    lastSubmittedRef.current = {
+      prompt: currentPrompt,
+      inputAsset: currentAsset,
+      maskAsset: currentMask,
+    };
 
     try {
       const effectiveModality: ModalityId = autoMode
@@ -877,17 +911,23 @@ export function App() {
         creative_format: effectiveFormat,
         params: Object.keys(mergedParams).length > 0 ? mergedParams : undefined,
       });
-      setPrompt("");
-      setAttachedAsset(null);
-      setMaskAsset(null);
-      setAnimateLocked(false);
+      if (!isOverride) {
+        setPrompt("");
+        setAttachedAsset(null);
+        setMaskAsset(null);
+        setAnimateLocked(false);
+      }
       attachJobStream(job);
       // Refresh thread quickly so user message appears right away
       window.setTimeout(() => {
         void loadThread(activeChatId).catch(() => undefined);
       }, 250);
     } catch (err) {
-      showNotice("error", err instanceof Error ? err.message : "No se pudo iniciar la generación.");
+      showNotice(
+        "error",
+        err instanceof Error ? err.message : "No se pudo iniciar la generación.",
+        Boolean(lastSubmittedRef.current),
+      );
     }
   };
 
@@ -1004,13 +1044,37 @@ export function App() {
               <AlertCircle className="h-3.5 w-3.5 shrink-0" />
               <span>{notice.text}</span>
             </div>
-            <button
-              type="button"
-              onClick={() => setNotice(null)}
-              className="rounded p-0.5 opacity-70 hover:opacity-100"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+            <div className="flex items-center gap-1">
+              {notice.retryable && lastSubmittedRef.current && activeJob === null && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const last = lastSubmittedRef.current;
+                    if (last) {
+                      void handleSubmitGeneration({
+                        prompt: last.prompt,
+                        inputAsset: last.inputAsset,
+                        maskAsset: last.maskAsset,
+                      });
+                    }
+                  }}
+                  className="rounded p-1 opacity-85 hover:bg-white/10 hover:opacity-100"
+                  title="Reenviar último mandato"
+                  aria-label="Reenviar último mandato"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                className="rounded p-0.5 opacity-70 hover:opacity-100"
+                title="Cerrar aviso"
+                aria-label="Cerrar aviso"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -1023,6 +1087,16 @@ export function App() {
           liveEvents={liveEvents}
           isCancelling={isCancelling}
           onCancelGeneration={() => void handleCancel()}
+          onResendPrompt={(text, asset) =>
+            void handleSubmitGeneration({ prompt: text, inputAsset: asset ?? null, maskAsset: null })
+          }
+          onLoadPromptToComposer={(text, asset) => {
+            setPrompt(text);
+            if (asset) {
+              setAttachedAsset(asset);
+              setMaskAsset(null);
+            }
+          }}
           onUseOutputAsReference={(asset) => {
             setModality("image");
             setAnimateLocked(false);
