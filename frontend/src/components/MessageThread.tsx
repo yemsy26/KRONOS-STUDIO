@@ -428,7 +428,10 @@ function AssistantGenerationCard({
     !isVideo &&
     !isZImage &&
     !isLoraTrainer &&
-    (gen?.engine_name === "comfyui_sdxl" || gen?.params?.image_engine === "sdxl_checkpoint");
+    (gen?.engine_name === "comfyui_sdxl" ||
+      gen?.engine_name === "comfyui_sdxl_checkpoint" ||
+      gen?.params?.image_engine === "sdxl_checkpoint" ||
+      gen?.params?.engine === "comfyui_sdxl");
   const engineShortName = isLoraTrainer
     ? "Entrenador LoRA SDXL"
     : isHybridSeries

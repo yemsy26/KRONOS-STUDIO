@@ -54,6 +54,7 @@ from backend.core.avatar_lora_pipeline import detect_train_lora_command
 from backend.core.avatar_studio_pipeline import (
     detect_avatar_studio_auto_request,
     detect_trained_avatar_shoot_request,
+    is_explicit_new_avatar_creation,
     parse_avatar_studio_config,
     run_avatar_studio_pipeline,
 )
@@ -2518,19 +2519,13 @@ class KronosOrchestrator:
             is_continuation = True
 
         is_video = modality == "video"
-        auto_avatar_studio = (
-            auto_route
-            and creative_format == "auto"
-            and input_image_path is None
-            and not input_is_video
-            and detect_avatar_studio_auto_request(user_prompt)
-        )
+        explicit_new_avatar = is_explicit_new_avatar_creation(user_prompt)
         auto_trained_avatar_cfg = (
             detect_trained_avatar_shoot_request(user_prompt, known_entities, self.settings)
             if (
                 auto_route
                 and creative_format == "auto"
-                and not auto_avatar_studio
+                and not explicit_new_avatar
                 and not is_video
                 and input_image_path is None
                 and not input_is_video
@@ -2554,6 +2549,14 @@ class KronosOrchestrator:
             )
             else None
         )
+        auto_avatar_studio = (
+            auto_route
+            and creative_format == "auto"
+            and auto_trained_avatar_cfg is None
+            and input_image_path is None
+            and not input_is_video
+            and detect_avatar_studio_auto_request(user_prompt)
+        )
         if (
             (creative_format == "avatar_studio" or auto_avatar_studio or auto_trained_avatar_cfg is not None)
             and not input_is_video
@@ -2568,7 +2571,7 @@ class KronosOrchestrator:
                     raw_av_cfg if isinstance(raw_av_cfg, dict) else None,
                     user_prompt,
                 )
-                if auto_avatar_studio and not avatar_cfg.avatar_slug:
+                if auto_avatar_studio and explicit_new_avatar and not avatar_cfg.avatar_slug:
                     avatar_cfg = avatar_cfg.model_copy(update={"create_new_reference": True})
             return await run_avatar_studio_pipeline(
                 self,

@@ -96,10 +96,21 @@ def test_avatar_studio_config_parsing_and_format_isolation() -> None:
     assert cfg3.aspect_ratio == "9:16"
 
     # Auto chat trigger matches explicit avatar creation (with or without "sin fondo") without touching normal photos/edits
+    from backend.core.avatar_studio_pipeline import is_explicit_new_avatar_creation
+
     assert detect_avatar_studio_auto_request("Crea un avatar sin fondo llamado Camila Vega") is True
+    assert is_explicit_new_avatar_creation("Crea un avatar sin fondo llamado Camila Vega") is True
     assert detect_avatar_studio_auto_request("Quiero crear un avatar llamado Elena, rubia ojos verdes") is True
+    assert is_explicit_new_avatar_creation("Quiero crear un avatar llamado Elena, rubia ojos verdes") is True
     assert detect_avatar_studio_auto_request("Crea un avatar con nombre Jessica de cuerpo completo") is True
     assert detect_avatar_studio_auto_request("Genera una modelo sin fondo llamada Sofia") is True
+    # Reusing a past "Sesión Estudio de Avatar con Jessica: ..." prompt MUST NOT trigger brand-new avatar creation!
+    assert (
+        is_explicit_new_avatar_creation(
+            "Sesión Estudio de Avatar con Jessica: Calle europea empedrada de día, De pie relajada mirando a cámara"
+        )
+        is False
+    )
     assert detect_avatar_studio_auto_request("Crea una imagen de una mujer en la playa") is False
     assert detect_avatar_studio_auto_request("Agrégale una blusa manteniendo lo demás igual") is False
 

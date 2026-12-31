@@ -56,6 +56,14 @@ _MINOR_BLOCK_RE = re.compile(
     re.IGNORECASE,
 )
 
+_AVATAR_STUDIO_CREATE_RE = re.compile(
+    r"\b(?:(?:quiero\s+)?(?:crea(?:me|r)?|genera(?:me|r)?|haz(?:me)?|hacer|dise[nñ]a(?:me|r)?|armar?|arma(?:me)?)\s+"
+    r"(?:un|una)?\s*(?:nuev[oa]\s+)?(?:avatar(?:\s+sin\s+fondo)?|modelo\s+(?:fictici[oa]|sin\s+fondo|en\s+estudio|virtual))|"
+    r"nuev[oa]\s+avatar|"
+    r"avatar\s+sin\s+fondo)\b",
+    re.IGNORECASE,
+)
+
 _AVATAR_STUDIO_AUTO_RE = re.compile(
     r"\b(?:estudio\s+de\s+avatar|"
     r"(?:quiero\s+)?(?:crea(?:me|r)?|genera(?:me|r)?|haz(?:me)?|hacer|dise[nñ]a(?:me|r)?|armar?|arma(?:me)?)\s+"
@@ -66,8 +74,13 @@ _AVATAR_STUDIO_AUTO_RE = re.compile(
 )
 
 
+def is_explicit_new_avatar_creation(user_prompt: str) -> bool:
+    """Return True only when the user explicitly asks to create a brand-new avatar (not a shoot with an existing one)."""
+    return bool(_AVATAR_STUDIO_CREATE_RE.search(user_prompt or ""))
+
+
 def detect_avatar_studio_auto_request(user_prompt: str) -> bool:
-    """Detect explicit avatar creation commands in Auto mode (with or without 'sin fondo') without touching normal photos/edits."""
+    """Detect explicit avatar studio/creation commands in Auto mode without touching normal photos/edits."""
     return bool(_AVATAR_STUDIO_AUTO_RE.search(user_prompt or ""))
 
 
