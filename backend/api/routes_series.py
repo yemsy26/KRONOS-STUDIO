@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -38,6 +39,7 @@ from backend.db.series_bible import (
     VoiceSourceKind,
     slugify_entity_name,
 )
+from backend.image_engine.avatar_cutout import extract_avatar_cutout
 
 router = APIRouter(prefix="/api/series", tags=["series"])
 
@@ -51,6 +53,12 @@ class AssignEntityLoraRequest(BaseModel):
     trigger_word: str = Field(default="", max_length=48)
     strength: float = Field(default=0.85, ge=0.1, le=1.5)
     checkpoint: str = Field(default="", max_length=180)
+
+
+class SaveEntityFromAssetRequest(BaseModel):
+    asset_id: str = Field(min_length=4, max_length=64)
+    name: str = Field(min_length=2, max_length=48)
+    gender: Literal["female", "male", "neutral"] = "neutral"
 
 
 class TrainEntityLoraRequest(BaseModel):
@@ -174,6 +182,55 @@ async def get_lora_training_status(container: ContainerDep) -> dict[str, Any]:
 async def cancel_lora_training(container: ContainerDep) -> dict[str, Any]:
     """Cancel any active local SDXL avatar LoRA training job cleanly."""
     return container.lora_trainer.request_cancel()
+
+
+@router.post("/entities/from-asset")
+async def save_entity_from_asset(
+    payload: SaveEntityFromAssetRequest,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    """Save an existing KRONOS-generated image directly into Biblia -> Elenco as a fictional avatar."""
+    asset = container.repo.get_asset(payload.asset_id)
+    if asset is None or asset.get("asset_type") != "image":
+        raise HTTPException(status_code=404, detail="Imagen generada no encontrada.")
+    if str(asset.get("role") or "") == "upload":
+        raise HTTPException(
+            status_code=400,
+            detail="Solo se pueden guardar como avatar ficticio imágenes generadas dentro de KRONOS STUDIO.",
+        )
+    img_path = container.orchestrator.resolve_asset_path(asset)
+    if not img_path.exists():
+        raise HTTPException(status_code=404, detail="Archivo de imagen no encontrado en disco.")
+
+    origin = container.repo.get_asset_origin_generation(str(asset["id"]))
+    visual_prompt = str((origin or {}).get("positive_prompt") or "").strip()
+
+    ent = container.series_bible.upsert_entity(
+        name=payload.name.strip(),
+        kind="character",
+        gender=payload.gender,
+        visual_prompt_en=visual_prompt,
+        source_image_path=img_path,
+        voice_speaker_id="avatar_studio",
+        chat_id=str(asset.get("chat_id") or "") or None,
+    )
+    bible_dir = container.settings.data_path / "series_bible"
+    bible_dir.mkdir(parents=True, exist_ok=True)
+    cutout_p = bible_dir / f"{ent.slug}_cutout.png"
+    neutral_p = bible_dir / f"{ent.slug}_neutral.png"
+    cut_rep = await extract_avatar_cutout(
+        settings=container.settings,
+        source_image_path=img_path,
+        out_cutout_rgba=cutout_p,
+        out_neutral_rgb=neutral_p,
+    )
+    if "gray" in visual_prompt.lower() or "gris" in visual_prompt.lower() or "studio" in visual_prompt.lower():
+        # Preserve pristine studio portrait as neutral reference so hair/fingers are never clipped
+        shutil.copy2(img_path, neutral_p)
+    return {
+        "entity": _serialize_entity(container, ent),
+        "cutout_ok": bool(cut_rep.get("ok")),
+    }
 
 
 @router.post("/entities/{slug}/train-lora")

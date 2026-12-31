@@ -13,6 +13,7 @@ import {
   Maximize2,
   Sparkles,
   Trash2,
+  UserPlus,
   Wand2,
   X,
 } from "lucide-react";
@@ -97,6 +98,7 @@ interface MessageThreadProps {
   isCancelling: boolean;
   onCancelGeneration: () => void;
   onUseOutputAsReference: (asset: AssetRecord) => void;
+  onSaveOutputAsAvatar: (asset: AssetRecord, name: string) => Promise<void>;
   onAnimateOutputImage: (asset: AssetRecord) => void;
   onContinueVideoScene: (asset: AssetRecord) => void;
   onStitchVideoScene: (asset: AssetRecord) => void;
@@ -116,6 +118,7 @@ export function MessageThread({
   isCancelling,
   onCancelGeneration,
   onUseOutputAsReference,
+  onSaveOutputAsAvatar,
   onAnimateOutputImage,
   onContinueVideoScene,
   onStitchVideoScene,
@@ -238,6 +241,7 @@ export function MessageThread({
                 }
                 onInspectUrl={setLightboxUrl}
                 onUseOutputAsReference={onUseOutputAsReference}
+                onSaveOutputAsAvatar={onSaveOutputAsAvatar}
                 onAnimateOutputImage={onAnimateOutputImage}
                 onContinueVideoScene={onContinueVideoScene}
                 onStitchVideoScene={onStitchVideoScene}
@@ -294,6 +298,7 @@ function AssistantGenerationCard({
   profileLabel,
   onInspectUrl,
   onUseOutputAsReference,
+  onSaveOutputAsAvatar,
   onAnimateOutputImage,
   onContinueVideoScene,
   onStitchVideoScene,
@@ -307,6 +312,7 @@ function AssistantGenerationCard({
   profileLabel: string;
   onInspectUrl: (url: string) => void;
   onUseOutputAsReference: (asset: AssetRecord) => void;
+  onSaveOutputAsAvatar: (asset: AssetRecord, name: string) => Promise<void>;
   onAnimateOutputImage: (asset: AssetRecord) => void;
   onContinueVideoScene: (asset: AssetRecord) => void;
   onStitchVideoScene: (asset: AssetRecord) => void;
@@ -319,6 +325,9 @@ function AssistantGenerationCard({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deletingAsset, setDeletingAsset] = useState(false);
+  const [showSaveAvatarForm, setShowSaveAvatarForm] = useState(false);
+  const [avatarNameDraft, setAvatarNameDraft] = useState("");
+  const [savingAvatar, setSavingAvatar] = useState(false);
   const gen: GenerationRecord | null = message.generation;
   const syncChecks = Array.isArray(gen?.params.sync_checks) ? gen.params.sync_checks : [];
   const voices = Array.isArray(gen?.params.voice_checks) ? gen.params.voice_checks : [];
@@ -583,6 +592,68 @@ function AssistantGenerationCard({
                     <ImagePlus className="h-3.5 w-3.5" />
                     Editar esta imagen
                   </button>
+                  {!showSaveAvatarForm ? (
+                    <button
+                      type="button"
+                      disabled={savingAvatar}
+                      onClick={() => {
+                        setShowSaveAvatarForm(true);
+                        setAvatarNameDraft("");
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+                      title="Guardar esta imagen generada como Avatar en Biblia → Elenco (con recorte sin fondo, listo para Auto o entrenar LoRA)"
+                    >
+                      <UserPlus className="h-3.5 w-3.5" />
+                      Guardar como Avatar
+                    </button>
+                  ) : (
+                    <div className="inline-flex items-center gap-1 rounded-lg border border-rose-500/45 bg-rose-500/10 px-1.5 py-0.5">
+                      <input
+                        type="text"
+                        autoFocus
+                        disabled={savingAvatar}
+                        value={avatarNameDraft}
+                        onChange={(e) => setAvatarNameDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && avatarNameDraft.trim().length >= 2) {
+                            e.preventDefault();
+                            setSavingAvatar(true);
+                            void onSaveOutputAsAvatar(gen.output_asset!, avatarNameDraft.trim()).finally(() => {
+                              setSavingAvatar(false);
+                              setShowSaveAvatarForm(false);
+                            });
+                          } else if (e.key === "Escape") {
+                            setShowSaveAvatarForm(false);
+                          }
+                        }}
+                        placeholder="Nombre del avatar..."
+                        className="w-32 bg-transparent px-1 py-0.5 text-[11px] text-rose-100 placeholder-rose-300/60 outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingAvatar || avatarNameDraft.trim().length < 2}
+                        onClick={() => {
+                          setSavingAvatar(true);
+                          void onSaveOutputAsAvatar(gen.output_asset!, avatarNameDraft.trim()).finally(() => {
+                            setSavingAvatar(false);
+                            setShowSaveAvatarForm(false);
+                          });
+                        }}
+                        className="rounded bg-rose-500/30 px-2 py-0.5 text-[10px] font-semibold text-rose-100 hover:bg-rose-500/45 disabled:opacity-40"
+                      >
+                        {savingAvatar ? "Guardando..." : "Guardar"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingAvatar}
+                        onClick={() => setShowSaveAvatarForm(false)}
+                        className="rounded p-0.5 text-rose-300 hover:text-rose-100"
+                        title="Cancelar"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  )}
                   {videoAvailable && (
                     <button
                       type="button"

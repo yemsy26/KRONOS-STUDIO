@@ -211,6 +211,26 @@ def test_lora_rest_endpoints_and_local_lora_listing(tmp_path: Path) -> None:
     assert auto_cfg.aspect_ratio == "9:16"
     assert detect_trained_avatar_shoot_request("Una playa sin mencionar avatar", [trained_ent], settings) is None
 
+    # Pre-LoRA studio avatar (e.g. Jessica saved via Estudio de Avatar) also auto-routes in Auto mode,
+    # while non-avatar Chat Story cast (e.g. Teo) is never hijacked.
+    jessica_ent = SeriesEntity(
+        id="e-jessica",
+        name="Jessica",
+        slug="jessica",
+        kind="character",
+        voice_speaker_id="avatar_studio",
+    )
+    teo_ent = SeriesEntity(id="e-teo", name="Teo", slug="teo", kind="character")
+    auto_j = detect_trained_avatar_shoot_request(
+        "Foto de Jessica en un café elegante con vestido crema",
+        [jessica_ent, teo_ent],
+        settings,
+    )
+    assert auto_j is not None
+    assert auto_j.avatar_slug == "jessica"
+    assert auto_j.content_level == "leve"
+    assert detect_trained_avatar_shoot_request("Foto de Teo en un parque", [jessica_ent, teo_ent], settings) is None
+
     container = AppContainer(settings=settings)
     app = create_app(container=container)
     with TestClient(app) as client:

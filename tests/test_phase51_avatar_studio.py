@@ -83,20 +83,34 @@ def test_avatar_studio_config_parsing_and_format_isolation() -> None:
     assert cfg.content_level == "sugerente"
     assert cfg.aspect_ratio == "9:16"
 
-    # Name inferred cleanly from Spanish chat text when field omitted
+    # Name & aspect ratio inferred cleanly from Spanish chat text when fields omitted
     cfg2 = parse_avatar_studio_config({}, "Crea un avatar llamado Camila Vega con vestido crema")
-    assert cfg2.avatar_name.startswith("Camila Vega")
+    assert cfg2.avatar_name == "Camila Vega"
+    assert cfg2.aspect_ratio == "4:5"
 
-    # Auto chat trigger matches explicit background-free avatar creation ONLY (never normal photos/edits)
+    cfg3 = parse_avatar_studio_config(
+        {},
+        "Quiero crear un avatar con nombre Elena, mujer rubia de cuerpo completo en traje de baño negro",
+    )
+    assert cfg3.avatar_name == "Elena"
+    assert cfg3.aspect_ratio == "9:16"
+
+    # Auto chat trigger matches explicit avatar creation (with or without "sin fondo") without touching normal photos/edits
     assert detect_avatar_studio_auto_request("Crea un avatar sin fondo llamado Camila Vega") is True
+    assert detect_avatar_studio_auto_request("Quiero crear un avatar llamado Elena, rubia ojos verdes") is True
+    assert detect_avatar_studio_auto_request("Crea un avatar con nombre Jessica de cuerpo completo") is True
     assert detect_avatar_studio_auto_request("Genera una modelo sin fondo llamada Sofia") is True
     assert detect_avatar_studio_auto_request("Crea una imagen de una mujer en la playa") is False
     assert detect_avatar_studio_auto_request("Agrégale una blusa manteniendo lo demás igual") is False
 
-    # Chat save command now recognizes "avatar", "modelo", and "crea un avatar con nombre X" when an image is attached
+    # Chat save command now recognizes "avatar", "modelo", and "crea/quiero crear un avatar con nombre X" when an image is attached
     assert detect_explicit_save_entity_command("Guarda este avatar como Camila Vega") == ("character", "Camila Vega")
     assert detect_explicit_save_entity_command("Guarda esta modelo como Luna Solis") == ("character", "Luna Solis")
     assert detect_explicit_save_entity_command("crea un avatar con nombre jessica", has_input_image=True) == (
+        "character",
+        "jessica",
+    )
+    assert detect_explicit_save_entity_command("quiero crear un avatar llamado jessica", has_input_image=True) == (
         "character",
         "jessica",
     )
@@ -166,6 +180,44 @@ def test_avatar_studio_presets_endpoint_and_entity_cutout_metadata(tmp_path: Pat
         r_cut = client.get(ent_row["cutout_url"])
         assert r_cut.status_code == 200
         assert r_cut.headers["content-type"] == "image/png"
+
+        # 1-click Save Avatar from generated output asset works and blocks external uploads
+        chat = container.repo.create_chat(title="Test", brain_provider="ollama", brain_model="qwen3-vl:8b-instruct")
+        out_file = settings.data_path / "outputs" / "gen_jessica.png"
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (128, 128), (220, 220, 220)).save(out_file)
+        out_asset = container.repo.create_asset(
+            chat_id=chat["id"],
+            role="output",
+            asset_type="image",
+            file_path="outputs/gen_jessica.png",
+            original_filename="gen_jessica.png",
+            mime_type="image/png",
+            width=128,
+            height=128,
+        )
+        r_save = client.post(
+            "/api/series/entities/from-asset",
+            json={"asset_id": out_asset["id"], "name": "Jessica"},
+        )
+        assert r_save.status_code == 200
+        assert r_save.json()["entity"]["slug"] == "jessica"
+
+        up_asset = container.repo.create_asset(
+            chat_id=chat["id"],
+            role="upload",
+            asset_type="image",
+            file_path="outputs/gen_jessica.png",
+            original_filename="real_person.png",
+            mime_type="image/png",
+            width=128,
+            height=128,
+        )
+        r_block = client.post(
+            "/api/series/entities/from-asset",
+            json={"asset_id": up_asset["id"], "name": "RealPerson"},
+        )
+        assert r_block.status_code == 400
 
 
 def test_real_cpu_avatar_cutout_worker_on_existing_portrait(tmp_path: Path) -> None:

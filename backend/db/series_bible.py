@@ -67,13 +67,14 @@ _SAVE_ENTITY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# When the user attaches/edits an existing image and says "crea un avatar con nombre Jessica"
-# or "convierte esto en avatar llamado Jessica", treat it as saving that image as an avatar.
+# When the user attaches/edits an existing image and says "crea un avatar con nombre Jessica",
+# "quiero crear un avatar llamado Jessica", or "convierte esto en avatar Jessica", treat it as saving that image.
 _CREATE_ENTITY_FROM_IMAGE_RE = re.compile(
-    r"^\s*(?:por\s+favor\s+)?(?:crea(?:me|r)?|haz(?:me)?|genera(?:me)?|convierte(?:lo|la|me)?\s+(?:esto\s+)?en|usa\s+(?:esta\s+imagen\s+)?como)\s+"
+    r"^\s*(?:por\s+favor\s+)?(?:quiero\s+)?(?:crea(?:me|r)?|haz(?:me)?|hacer|genera(?:me|r)?|convierte(?:lo|la|me)?\s+(?:esto\s+|esta\s+(?:imagen|foto)\s+)?en|usa(?:r)?\s+(?:esta\s+(?:imagen|foto)\s+)?como)\s+"
     r"(?:un|una|el|la|este|esta)?\s*"
     r"(personaje|avatar|modelo|presentador(?:a)?|escenario|estudio|set)\s+"
-    r"(?:(?:como|llamad[oa]|(?:con|de)\s+(?:el\s+)?nombre(?:\s+de)?)\s+)?"
+    r"(?:(?:con|de)\s+esta\s+(?:imagen|foto)\s+)?"
+    r"(?:(?:como|llamad[oa]|que\s+se\s+llame|(?:con|de|bajo)\s+(?:el\s+)?nombre(?:\s+de)?)\s+)?"
     r"[\"“«]?([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 ._-]{1,32})[\"”»]?\s*[.!?]*\s*$",
     re.IGNORECASE,
 )

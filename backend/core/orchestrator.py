@@ -2521,6 +2521,8 @@ class KronosOrchestrator:
         auto_avatar_studio = (
             auto_route
             and creative_format == "auto"
+            and input_image_path is None
+            and not input_is_video
             and detect_avatar_studio_auto_request(user_prompt)
         )
         auto_trained_avatar_cfg = (

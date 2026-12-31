@@ -235,6 +235,20 @@ export const api = {
       },
     );
   },
+  saveEntityFromAsset: async (payload: {
+    asset_id: string;
+    name: string;
+    gender?: "female" | "male" | "neutral";
+  }): Promise<{ entity: SeriesEntityRecord; cutout_ok: boolean }> => {
+    return requestJson<{ entity: SeriesEntityRecord; cutout_ok: boolean }>(
+      "/api/series/entities/from-asset",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    );
+  },
   assignEntityLora: async (
     entitySlug: string,
     payload: { lora_filename: string; trigger_word?: string; strength?: number; checkpoint?: string },

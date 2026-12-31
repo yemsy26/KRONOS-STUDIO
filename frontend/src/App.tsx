@@ -1030,6 +1030,28 @@ export function App() {
             setMaskAsset(null);
             showNotice("info", "Imagen cargada como referencia. Puedes pintar máscara para editar solo una zona.");
           }}
+          onSaveOutputAsAvatar={async (asset, name) => {
+            setNotice(null);
+            try {
+              const res = await api.saveEntityFromAsset({ asset_id: asset.id, name });
+              await refreshAvatarStudioEntities();
+              setAvatarStudioConfig((prev) => ({
+                ...prev,
+                avatar_slug: res.entity.slug,
+                avatar_name: "",
+                create_new_reference: false,
+              }));
+              showNotice(
+                "info",
+                `Avatar '${res.entity.name}' guardado en Biblia → Elenco${res.cutout_ok ? " (sin fondo listo)" : ""}. Ya puedes usarlo en Auto o escribir 'Entrena el LoRA de ${res.entity.name}'.`,
+              );
+            } catch (err) {
+              showNotice(
+                "error",
+                err instanceof Error ? err.message : "No se pudo guardar la imagen como avatar.",
+              );
+            }
+          }}
           onAnimateOutputImage={(asset) => {
             setModality("video");
             setAnimateLocked(true);

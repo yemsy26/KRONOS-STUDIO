@@ -57,14 +57,17 @@ _MINOR_BLOCK_RE = re.compile(
 )
 
 _AVATAR_STUDIO_AUTO_RE = re.compile(
-    r"\b(?:estudio\s+de\s+avatar|(?:crea|genera|haz)(?:me)?\s+(?:un|una)\s+(?:avatar|modelo)\s+(?:sin\s+fondo|en\s+estudio)|"
+    r"\b(?:estudio\s+de\s+avatar|"
+    r"(?:quiero\s+)?(?:crea(?:me|r)?|genera(?:me|r)?|haz(?:me)?|hacer|dise[nñ]a(?:me|r)?|armar?|arma(?:me)?)\s+"
+    r"(?:un|una)?\s*(?:nuev[oa]\s+)?(?:avatar(?:\s+sin\s+fondo)?|modelo\s+(?:fictici[oa]|sin\s+fondo|en\s+estudio|virtual))|"
+    r"nuev[oa]\s+avatar|"
     r"avatar\s+sin\s+fondo)\b",
     re.IGNORECASE,
 )
 
 
 def detect_avatar_studio_auto_request(user_prompt: str) -> bool:
-    """Strictly detect explicit background-free avatar creation commands in Auto mode without touching normal images."""
+    """Detect explicit avatar creation commands in Auto mode (with or without 'sin fondo') without touching normal photos/edits."""
     return bool(_AVATAR_STUDIO_AUTO_RE.search(user_prompt or ""))
 
 
@@ -81,35 +84,43 @@ def detect_trained_avatar_shoot_request(
     saved_entities: list[SeriesEntity],
     settings: Any,
 ) -> AvatarStudioConfig | None:
-    """In Auto mode, automatically route image prompts mentioning a LoRA-trained avatar to Estudio de Avatar.
+    """In Auto mode, automatically route image prompts mentioning a saved Studio/LoRA avatar to Estudio de Avatar.
 
-    This ensures writing e.g. 'Camila Vega en una playa en bikini' in Auto mode uses Camila's
-    trained Character LoRA + appropriate SDXL checkpoint instead of plain T2I inventing a random face.
+    - If the avatar has a trained LoRA on disk -> uses fast SDXL + LoRA + FaceDetailer (and auto-selects adult SDXL on adult/glamour cues).
+    - If the avatar is a saved Avatar Studio character (has cutout or voice_speaker_id='avatar_studio') without a LoRA yet ->
+      uses FLUX.1 Kontext identity-locked studio shooting automatically without manual dropdown switching.
+    - Leaves non-avatar Bible characters (e.g. Chat Story cast Cami/Teo/Luqui or tutorial presenters) untouched.
     """
     text = (user_prompt or "").strip()
     if not text:
         return None
     low = _strip_accents(text)
     loras_dir = settings.comfyui_models_root / "loras"
-    candidates: list[SeriesEntity] = []
+    bible_dir = settings.data_path / "series_bible"
+    candidates: list[tuple[int, SeriesEntity, bool]] = []
     for ent in saved_entities:
-        if ent.kind != "character" or not ent.lora_filename:
+        if ent.kind != "character":
             continue
-        if not (loras_dir / ent.lora_filename).exists():
+        has_lora = bool(ent.lora_filename and (loras_dir / ent.lora_filename).exists())
+        is_studio_avatar = bool(
+            ent.voice_speaker_id == "avatar_studio" or (bible_dir / f"{ent.slug}_cutout.png").exists()
+        )
+        if not has_lora and not is_studio_avatar:
             continue
         ent_name = _strip_accents(ent.name).strip()
         if not ent_name:
             continue
         if re.search(rf"(?<!\w){re.escape(ent_name)}(?!\w)", low):
-            candidates.append(ent)
+            candidates.append((len(ent.name) + (100 if has_lora else 0), ent, has_lora))
     if not candidates:
         return None
-    # Pick longest exact entity name match first
-    candidates.sort(key=lambda e: len(e.name), reverse=True)
-    picked = candidates[0]
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, picked, has_lora = candidates[0]
 
     is_adult_or_glamour = bool(_ADULT_OR_GLAMOUR_CUES_RE.search(text))
-    level: AvatarContentLevel = "explicito" if is_adult_or_glamour else "leve"
+    level: AvatarContentLevel = (
+        "explicito" if (is_adult_or_glamour and has_lora) else ("sugerente" if is_adult_or_glamour else "leve")
+    )
     ar: AvatarAspectRatio = "4:5"
     if re.search(r"\b(?:9:16|vertical|cuerpo\s+completo|de\s+cabeza\s+a\s+pies)\b", low):
         ar = "9:16"
@@ -251,12 +262,19 @@ def parse_avatar_studio_config(
         if level_raw in ("leve", "sugerente", "explicito")
         else "leve"
     )
-    ar_raw = str(raw.get("aspect_ratio") or "4:5").strip()
-    ar: AvatarAspectRatio = (
-        ar_raw  # type: ignore[assignment]
-        if ar_raw in ("4:5", "9:16", "1:1", "16:9")
-        else "4:5"
-    )
+    ar_raw = str(raw.get("aspect_ratio") or "").strip()
+    if ar_raw in ("4:5", "9:16", "1:1", "16:9"):
+        ar: AvatarAspectRatio = ar_raw  # type: ignore[assignment]
+    else:
+        low_p = _strip_accents(user_prompt or "")
+        if re.search(r"\b(?:9:16|vertical|cuerpo\s+completo|de\s+cabeza\s+a\s+pies|pies\s+descalzos)\b", low_p):
+            ar = "9:16"
+        elif re.search(r"\b(?:16:9|horizontal|panoramic[oa])\b", low_p):
+            ar = "16:9"
+        elif re.search(r"\b(?:1:1|cuadrad[oa])\b", low_p):
+            ar = "1:1"
+        else:
+            ar = "4:5"
     slug = str(raw.get("avatar_slug") or "").strip()
     name = str(raw.get("avatar_name") or "").strip()[:48]
     scene_es = str(raw.get("scene_es") or "").strip()[:180]
@@ -268,15 +286,25 @@ def parse_avatar_studio_config(
     lora_str = max(0.1, min(1.5, float(raw_lstr))) if raw_lstr not in (None, "") else None
     use_lora = bool(raw.get("use_lora_if_ready", True))
 
-    # Infer name from prompt if user asked "crea un avatar llamado X" without filling the field
+    # Infer name from prompt if user asked "crea un avatar llamado X" / "con nombre X" without filling the field
     if not slug and not name:
         m_name = re.search(
-            r"\b(?:avatar|modelo|personaje)\s+(?:llamad[oa]|nombre)\s+[\"“«]?([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 ]{1,30})[\"”»]?",
+            r"\b(?:llamad[oa]|que\s+se\s+llame|(?:con|de|bajo)\s+(?:el\s+)?nombre(?:\s+de)?|nombre)\s+"
+            r"[\"“«]?([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 ]{0,28})[\"”»]?",
             user_prompt or "",
             re.IGNORECASE,
         )
         if m_name:
-            name = m_name.group(1).strip(" .,;:!?")
+            cand = m_name.group(1).strip(" .,;:!?")
+            # Trim trailing descriptive phrases like "Elena con vestido crema" or "Jessica mujer rubia"
+            cand = re.split(
+                r"\s+(?:con|de|en|que|para|vestid[oa]|usando|mujer|hombre|chica|rubi[oa]|moren[oa]|pelo|ojos|piel|cuerpo)\b",
+                cand,
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0].strip(" .,;:!?")
+            if len(cand) >= 2:
+                name = cand[:40]
 
     return AvatarStudioConfig(
         avatar_slug=slug,
@@ -660,9 +688,28 @@ async def run_avatar_studio_pipeline(
             if is_new_avatar:
                 base_desc = (user_prompt or "").strip() or "mujer latina adulta de 26 años, rasgos armónicos, estilo moderno"
                 outfit_line = f" Vestimenta: {avatar_config.outfit_es}." if avatar_config.outfit_es else ""
-                pose_line = f" Pose: {avatar_config.pose_es}." if avatar_config.pose_es else " De pie de tres cuartos mirando a cámara, postura natural y relajada."
+                wants_full_body = bool(
+                    re.search(
+                        r"\b(?:cuerpo\s+completo|cabeza\s+a\s+pies|pies\s+descalzos|de\s+pies\s+a\s+cabeza)\b",
+                        _strip_accents(f"{base_desc} {avatar_config.pose_es}"),
+                    )
+                )
+                pose_line = (
+                    f" Pose: {avatar_config.pose_es}."
+                    if avatar_config.pose_es
+                    else (
+                        " De pie completamente de frente mirando a cámara, postura recta natural."
+                        if wants_full_body
+                        else " De pie de tres cuartos mirando a cámara, postura natural y relajada."
+                    )
+                )
+                framing_es = (
+                    "Fotografía de estudio de cuerpo completo de cabeza a pies"
+                    if wants_full_body
+                    else "Retrato de estudio de cuerpo tres cuartos"
+                )
                 prompt_for_llm = (
-                    f"Retrato de estudio de cuerpo tres cuartos de un personaje ficticio adulto (24-30 años): {base_desc}."
+                    f"{framing_es} de un personaje ficticio adulto (24-30 años): {base_desc}."
                     f"{outfit_line}{pose_line} "
                     "Fondo de estudio completamente liso, uniforme y limpio de color gris claro neutro sin muebles ni objetos, "
                     "iluminación frontal suave y pareja para extraer silueta sin fondo."
